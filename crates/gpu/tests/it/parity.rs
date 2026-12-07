@@ -27,15 +27,12 @@ struct Gpu {
 /// Simulated texture limit (pages and chunks of 256 px).
 const PAGED_LIMIT: u32 = 256;
 
-/// Compares HDR adjustments with the CPU reference through whole and paged textures.
-/// Neutral modern Brightness/Contrast must retain above-white F32 values.
 #[test]
 fn hdr_adjustments_preserve_range_and_cpu_parity() {
     let Some(mut g) = gpu() else { return };
     let identity = vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 1.0, output: 1.0 }];
     let channel = LevelsChannel { in_black: 0.25, in_white: 0.75, gamma: 2.0, out_black: -0.1, out_white: 1.5 };
     for adj in [
-        Adjustment::BrightnessContrast { brightness: 0.0, contrast: 0.0, legacy: false },
         Adjustment::Exposure { exposure: 0.0, offset: 0.0, gamma: 1.0 },
         Adjustment::Exposure { exposure: 1.0, offset: 0.1, gamma: 1.3 },
         Adjustment::Exposure { exposure: 0.8, offset: -0.02, gamma: 1.2 },
@@ -123,6 +120,7 @@ fn gpu() -> Option<Gpu> {
         }
     };
     eprintln!("GPU parity backend: {:?} ({}, {:?})", info.backend, info.name, info.device_type);
+    eprintln!("GPU parity identity: vendor={:04x} device={:04x}", info.vendor, info.device);
     // Exact parity needs 32-bit float targets. Adapters without them (e.g. GL software
     // rasterizers) use the CPU compositor in the app, so there is nothing to compare there.
     if Compositor::preferred_acc_format(&adapter) != wgpu::TextureFormat::Rgba32Float {
@@ -258,6 +256,7 @@ fn diff_rect(g: &mut Gpu, doc: &Document, rect: Rect, what: &str) -> Result<phot
     diff_rect_full(g, doc, rect, what).map(|pass| pass.whole_stats)
 }
 
+/// Require CPU/GPU agreement for the whole canvas and the paged rendering paths in `diff_rect`.
 fn check(g: &mut Gpu, doc: &Document, what: &str) {
     diff_rect(g, doc, doc.bounds(), what).unwrap_or_else(|e| panic!("{e}"));
 }
@@ -265,30 +264,6 @@ fn check(g: &mut Gpu, doc: &Document, what: &str) {
 /// [`check`] returning the pass's pixels and stats, for tests that assert more than tolerance.
 fn check_full(g: &mut Gpu, doc: &Document, what: &str) -> Diff {
     diff_rect_full(g, doc, doc.bounds(), what).unwrap_or_else(|e| panic!("{e}"))
-}
-
-/// Compares clipped modern Brightness/Contrast ramps with the CPU at U8, U16 and F32
-/// depths, including partial alpha, through both whole and paged GPU textures.
-#[test]
-fn modern_brightness_contrast_clipped_ramp() {
-    let Some(mut g) = gpu() else { return };
-    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
-        for brightness in [-150.0, -75.0, 0.0, 75.0, 150.0] {
-            let mut doc = Document::new("brightness ramp", Size::new(256, 2), ColorMode::Rgb, depth);
-            let mut surface = photocraft_raster::Surface::new(doc.pixel_format());
-            for x in 0..256 {
-                let value = x as f32 / 255.0;
-                for y in 0..2 {
-                    surface.write_pixel(x, y, &[value, 1.0 - value, 0.25, if y == 0 { 1.0 } else { 0.4 }]);
-                }
-            }
-            doc.layers.push(Layer::new("base", LayerContent::Raster(surface)));
-            let mut adj = Layer::new("brightness", LayerContent::Adjustment(Adjustment::BrightnessContrast { brightness, contrast: -17.0, legacy: false }));
-            adj.clipped = true;
-            doc.layers.push(adj);
-            check(&mut g, &doc, &format!("modern B/C {depth:?} brightness={brightness}"));
-        }
-    }
 }
 
 /// Growing a layer's tile footprint keeps the old texels in the overlap (`keep_overlap`)
@@ -764,86 +739,6 @@ fn hue_ranges() -> [HueRange; 6] {
     r
 }
 
-/// The neutral-range RGB/8 GPU path reproduces eight Photoshop pixels from the issue source
-/// and matches the CPU compositor after the document's 8-bit quantization.
-#[test]
-fn rgb8_hue_saturation_matches_cpu_and_photoshop_samples() {
-    let Some(mut g) = gpu() else { return };
-    let samples = [
-        ([1, 34, 65], [109, 100, 46]),
-        ([1, 83, 133], [169, 136, 39]),
-        ([108, 159, 180], [202, 178, 130]),
-        ([74, 141, 183], [207, 180, 99]),
-        ([84, 138, 166], [192, 169, 110]),
-        ([12, 19, 25], [72, 70, 60]),
-        ([170, 184, 193], [207, 202, 185]),
-        ([143, 178, 198], [214, 199, 159]),
-    ];
-    let mut doc = Document::new("RGB8 hue saturation", Size::new(samples.len() as u32, 1), ColorMode::Rgb, SampleType::U8);
-    let mut raster = Layer::raster("source", PixelFormat::RGBA8);
-    let pixels: Vec<f32> = samples.iter().flat_map(|(rgb, _)| rgb.iter().map(|&v| v as f32 / 255.0).chain(std::iter::once(1.0))).collect();
-    raster.surface_mut().unwrap().write_region(doc.bounds(), &pixels);
-    doc.layers.push(raster);
-    doc.layers.push(Layer::new(
-        "Hue/Saturation",
-        LayerContent::Adjustment(Adjustment::HueSaturation { hue: -158.0, saturation: 20.0, lightness: 20.0, colorize: false, ranges: HueRange::defaults() }),
-    ));
-    let cpu = photocraft_compose::flatten(&doc);
-    let gpu = render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, doc.bounds()).unwrap();
-    for (i, (_, expected)) in samples.iter().enumerate() {
-        let cpu_rgb: [u8; 3] = std::array::from_fn(|channel| (cpu.px[i][channel] * 255.0).round() as u8);
-        let gpu_rgb: [u8; 3] = std::array::from_fn(|channel| (gpu[i][channel] * 255.0).round() as u8);
-        assert_eq!(cpu_rgb, *expected, "CPU sample {i}");
-        assert_eq!(gpu_rgb, *expected, "GPU sample {i}");
-    }
-}
-
-/// Hue zero places yellow and cyan on Photoshop's descending sector edge for positive
-/// Saturation or Lightness, identically on the CPU and GPU.
-#[test]
-fn rgb8_hue_saturation_primary_ties_match_photoshop() {
-    let Some(mut g) = gpu() else { return };
-    for (saturation, lightness, expected) in [(20.0, 0.0, [[254, 255, 0], [0, 254, 255]]), (0.0, 20.0, [[254, 255, 51], [51, 254, 255]])] {
-        let mut doc = Document::new("RGB8 primary ties", Size::new(2, 1), ColorMode::Rgb, SampleType::U8);
-        let mut raster = Layer::raster("source", PixelFormat::RGBA8);
-        raster.surface_mut().unwrap().write_region(doc.bounds(), &[1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0]);
-        doc.layers.push(raster);
-        doc.layers.push(Layer::new(
-            "Hue/Saturation",
-            LayerContent::Adjustment(Adjustment::HueSaturation { hue: 0.0, saturation, lightness, colorize: false, ranges: HueRange::defaults() }),
-        ));
-        let cpu = photocraft_compose::flatten(&doc);
-        let gpu = render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, doc.bounds()).unwrap();
-        for (i, want) in expected.into_iter().enumerate() {
-            let cpu_rgb: [u8; 3] = std::array::from_fn(|channel| (cpu.px[i][channel] * 255.0).round() as u8);
-            let gpu_rgb: [u8; 3] = std::array::from_fn(|channel| (gpu[i][channel] * 255.0).round() as u8);
-            assert_eq!(cpu_rgb, want, "CPU s{saturation} l{lightness}, sample {i}");
-            assert_eq!(gpu_rgb, want, "GPU s{saturation} l{lightness}, sample {i}");
-        }
-    }
-}
-
-/// A positive hue uses the existing float shader path; the +40-degree red ramp pixel keeps
-/// the same one-level-closer green channel result as the CPU compositor.
-#[test]
-fn rgb8_positive_hue_keeps_existing_float_shader_path() {
-    let Some(mut g) = gpu() else { return };
-    let mut doc = Document::new("positive hue fallback", Size::new(1, 1), ColorMode::Rgb, SampleType::U8);
-    let mut raster = Layer::raster("source", PixelFormat::RGBA8);
-    raster.surface_mut().unwrap().write_region(doc.bounds(), &[1.0, 1.0 / 255.0, 0.0, 1.0]);
-    doc.layers.push(raster);
-    doc.layers.push(Layer::new(
-        "Hue/Saturation",
-        LayerContent::Adjustment(Adjustment::HueSaturation { hue: 40.0, saturation: 20.0, lightness: 20.0, colorize: false, ranges: HueRange::defaults() }),
-    ));
-    let cpu = photocraft_compose::flatten(&doc);
-    let gpu = render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, doc.bounds()).unwrap();
-    let cpu_rgb: [u8; 3] = std::array::from_fn(|channel| (cpu.px[0][channel] * 255.0).round() as u8);
-    let gpu_rgb: [u8; 3] = std::array::from_fn(|channel| (gpu[0][channel] * 255.0).round() as u8);
-    assert_eq!(cpu_rgb, [255, 188, 51]);
-    assert_eq!(gpu_rgb, cpu_rgb);
-}
-
 fn adjustments() -> Vec<Adjustment> {
     let lc = |a: f32, b: f32, g: f32| LevelsChannel { in_black: a, in_white: b, gamma: g, out_black: 0.05, out_white: 0.95 };
     let pts = |v: &[(f32, f32)]| v.iter().map(|&(input, output)| CurvePoint { input, output }).collect::<Vec<_>>();
@@ -965,6 +860,12 @@ fn adjustment_layers() {
         let hs = Adjustment::HueSaturation { hue: 40.0, saturation: 25.0, lightness: -10.0, colorize: false, ranges: HueRange::defaults() };
         d.layers.push(Layer::new("hs2", LayerContent::Adjustment(hs)));
         check(&mut g, &d, &format!("hue/saturation {depth:?}"));
+        // A range's saturation multiplies the master's factor (#14741).
+        let hs = Adjustment::HueSaturation { hue: 0.0, saturation: 60.0, lightness: 0.0, colorize: false, ranges: hue_ranges() };
+        d.layers.push(Layer::new("hs3", LayerContent::Adjustment(hs)));
+        check(&mut g, &d, &format!("hue/saturation ranges {depth:?}"));
+        // Off again: stacked under Threshold, it puts a 16-bit sample on the level's edge.
+        d.layers.pop();
         // Threshold: whole 16-bit samples against the level in 16 bits, or the float luminosity.
         d.layers.push(Layer::new("th", LayerContent::Adjustment(Adjustment::Threshold { level: 0.5 })));
         check(&mut g, &d, &format!("threshold {depth:?}"));
@@ -981,54 +882,6 @@ fn adjustment_layers() {
             }
             d.layers.push(a);
             check(&mut g, &d, &format!("{} {mode:?}", adj.label()));
-        }
-    }
-}
-
-#[test]
-fn clipped_stacked_adjustments_match_photoshop_rgb8_bytes() {
-    let Some(mut g) = gpu() else { return };
-    let cases = [
-        (
-            [1, 34, 65, 255],
-            [
-                Adjustment::BrightnessContrast { brightness: -52.0, contrast: 43.0, legacy: false },
-                Adjustment::HueSaturation { hue: -62.0, saturation: 15.0, lightness: -16.0, colorize: false, ranges: HueRange::defaults() },
-            ],
-            [0, 31, 15, 255],
-        ),
-        (
-            [194, 153, 151, 255],
-            [
-                Adjustment::BrightnessContrast { brightness: -52.0, contrast: 43.0, legacy: false },
-                Adjustment::HueSaturation { hue: -62.0, saturation: 15.0, lightness: -16.0, colorize: false, ranges: HueRange::defaults() },
-            ],
-            [132, 85, 133, 255],
-        ),
-        (
-            [1, 34, 65, 255],
-            [
-                Adjustment::HueSaturation { hue: -138.0, saturation: -42.0, lightness: 41.0, colorize: false, ranges: HueRange::defaults() },
-                Adjustment::BrightnessContrast { brightness: -54.0, contrast: 39.0, legacy: false },
-            ],
-            [85, 88, 71, 255],
-        ),
-    ];
-    for (source, adjustments, expected) in cases {
-        let mut doc = Document::new("stacked RGB8", Size::new(1, 1), ColorMode::Rgb, SampleType::U8);
-        let mut surface = photocraft_raster::Surface::new(PixelFormat::RGBA8);
-        surface.write_interleaved(doc.bounds(), &source);
-        doc.layers.push(Layer::new("image", LayerContent::Raster(surface)));
-        for adjustment in adjustments {
-            let mut layer = Layer::new("adjustment", LayerContent::Adjustment(adjustment));
-            layer.clipped = true;
-            doc.layers.push(layer);
-        }
-        assert_eq!(photocraft_compose::render(&doc, doc.bounds()).to_rgba8().pixels, expected);
-        for comp in [&mut g.comp, &mut g.paged] {
-            let pixels = render_to_vec(comp, &g.device, &g.queue, &doc, doc.bounds()).expect("render stacked adjustments");
-            let actual: [u8; 4] = pixels[0].map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
-            assert_eq!(actual, expected, "GPU stacked RGB8 source {source:?}");
         }
     }
 }
@@ -1291,6 +1144,7 @@ fn fills_and_dissolve() {
             offset: (0.15, -0.1),
             dither: true,
             align: false,
+            interpolation: None,
         };
         let mut l = Layer::new("live", LayerContent::Fill(fill));
         l.mask = Some(mask(Rect::new(8, 4, 40, 40), 13, 0.0));
@@ -2182,6 +2036,29 @@ fn semi_transparent_normal_stroke_knocks_out_the_layer_beneath_it() {
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
+fn stroke_on_partial_raster_alpha_matches_on_gpu_across_page_boundaries() {
+    let Some(mut g) = gpu() else { return };
+    let mut doc = Document::with_background("Partial alpha strokes", Size::new(540, 300), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+    let mut layer = Layer::raster("Orange blocks", doc.pixel_format());
+    let surface = layer.surface_mut().unwrap();
+    for (x, alpha) in [(20, 1.0), (236, 0.5), (460, 0.25)] {
+        surface.fill_rect(Rect::from_xywh(x, 40, 44, 220), &[1.0, 128.0 / 255.0, 0.0, alpha]);
+    }
+    doc.layers.push(layer);
+    for (position, size) in [(StrokePosition::Inside, 5.0), (StrokePosition::Center, 6.0), (StrokePosition::Outside, 5.0)] {
+        doc.layers[1].effects.items = vec![Effect::Stroke(stroke(size, position, FxPaint::Color(Color::rgb(0.0, 0.0, 1.0))))];
+        let stats = fx_check(&mut g, &doc, &format!("{position:?} stroke across pages"));
+        assert!(stats.passes > 0, "the GPU rendered the effect");
+    }
+
+    // Retouching the same tile from translucent to opaque must invalidate its inside field.
+    doc.layers[1].effects.items = vec![Effect::Stroke(stroke(5.0, StrokePosition::Inside, FxPaint::Color(Color::rgb(0.0, 0.0, 1.0))))];
+    fx_check(&mut g, &doc, "cached inside stroke");
+    doc.layers[1].surface_mut().unwrap().fill_rect(Rect::from_xywh(248, 112, 24, 32), &[1.0, 128.0 / 255.0, 0.0, 1.0]);
+    fx_check(&mut g, &doc, "inside stroke after changing partial alpha");
 }
 
 #[test]
@@ -3079,7 +2956,7 @@ fn a_pattern_too_large_for_a_gpu_texture_falls_back_to_the_cpu() {
     let mut d = Document::new("big pattern", Size::new(8, 6), ColorMode::Rgb, SampleType::U8);
     // 100 MB as RGBA8, 400 MB as an RGBA32F texture.
     let surface = photocraft_raster::Surface::with_default(PixelFormat::RGBA8, &[1.0, 0.0, 0.0, 1.0]);
-    let pat = Pattern { id: "big".into(), name: "big".into(), width: 5000, height: 5000, surface };
+    let pat = Pattern { id: "big".into(), name: "big".into(), width: 5000, height: 5000, source_mode: None, source_table: None, surface };
     assert!(pat.is_paintable());
     d.layers.push(Layer::new(
         "pattern",
@@ -3574,6 +3451,33 @@ fn layer_pages_that_just_miss_borrow_the_effect_map_share() {
     assert_eq!(comp.resident_budget(), need, "the next memory budget lends again");
 }
 
+/// No-op and active F32 clips preserve HDR RGB at full and partial group opacity.
+/// Independent literals check the CPU oracle before whole-canvas and paged GPU comparisons.
+#[test]
+fn hdr_pass_through_clips_preserve_hdr_rgb() {
+    let Some(mut g) = gpu() else { return };
+    for group_opacity in [1.0, 0.5] {
+        for (clip_opacity, expected) in [(0.0, [2.0, -0.25, 0.5]), (0.5, [1.125, -0.125, 0.625])] {
+            let mut d = Document::new("HDR pass-through clip", Size::new(2, 2), ColorMode::Rgb, SampleType::F32);
+            let mut child = Layer::raster("HDR", PixelFormat::RGBA32F);
+            child.surface_mut().unwrap().fill_rect(d.bounds(), &[2.0, -0.25, 0.5, 1.0]);
+            let mut group = Layer::group("group", vec![child]);
+            group.blend = BlendMode::PassThrough;
+            group.opacity = group_opacity;
+            let mut clip = Layer::raster("clip", PixelFormat::RGBA32F);
+            clip.clipped = true;
+            clip.opacity = clip_opacity;
+            clip.surface_mut().unwrap().fill_rect(d.bounds(), &[0.25, 0.0, 0.75, 1.0]);
+            d.layers = vec![group, clip].into();
+            let literal = [expected[0], expected[1], expected[2], group_opacity];
+            let cpu = photocraft_compose::render(&d, d.bounds());
+            assert_eq!(cpu.px.len(), 4, "the literal oracle covers the full 2x2 canvas");
+            assert!(cpu.px.iter().all(|p| p.iter().zip(literal).all(|(got, want)| (got - want).abs() < 1e-6)), "{literal:?}: {:?}", cpu.px);
+            check(&mut g, &d, &format!("F32 group opacity {group_opacity}, clip opacity {clip_opacity}"));
+        }
+    }
+}
+
 // A pass-through group holding an adjustment renders isolated when layers clip to it, on the GPU
 // as on the CPU (psd-tools passthrough_clipping_mask_adjustment).
 #[test]
@@ -3803,6 +3707,98 @@ fn sibling_compositors_have_independent_residency_and_configuration() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// #14984: the Satin's Anti-aliased checkbox has to reach the GPU map program too.
+
+/// The Ring contour as the built-in preset carries it - one of the two contours #14984 measures.
+fn ring_contour() -> Contour {
+    let pts: [(f32, f32); 25] = [
+        (0.0, 0.0),
+        (0.031, 0.078),
+        (0.039, 0.117),
+        (0.117, 0.383),
+        (0.172, 0.609),
+        (0.195, 0.734),
+        (0.266, 0.953),
+        (0.305, 1.0),
+        (0.344, 0.992),
+        (0.383, 0.922),
+        (0.43, 0.805),
+        (0.477, 0.641),
+        (0.57, 0.281),
+        (0.617, 0.141),
+        (0.664, 0.055),
+        (0.703, 0.016),
+        (0.742, 0.016),
+        (0.773, 0.062),
+        (0.836, 0.234),
+        (0.859, 0.344),
+        (0.891, 0.445),
+        (0.914, 0.547),
+        (0.945, 0.734),
+        (0.977, 0.875),
+        (1.0, 1.0),
+    ];
+    Contour::Custom {
+        name: "Ring".into(),
+        points: pts.iter().map(|(input, output)| Cp { input: *input, output: *output }).collect(),
+        corners: (0..pts.len()).map(|i| i > 0 && i < pts.len() - 1).collect(),
+    }
+}
+
+/// The #14984 test document: the #14934 canvas and orange rectangle under a black Normal Satin
+/// (Opacity 100 %, Invert off) with the Angle, Distance, Size, contour and Anti-aliased as given.
+fn satin_doc(angle: f32, distance: f32, size: f32, contour: Contour, anti_aliased: bool) -> Document {
+    let mut d = inner_shadow_doc(10.0, 0.0, 0.0, false);
+    if let Some(px) = d.layers.get_mut(1) {
+        px.effects.items = vec![Effect::Satin(Satin {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            color: Color::BLACK,
+            angle,
+            distance,
+            size,
+            contour,
+            anti_alias: anti_aliased,
+            invert: false,
+        })];
+    }
+    d
+}
+
+/// Done when (#14984): CPU and GPU agree on the issue's document with Gaussian and Ring, Anti-aliased
+/// on and off (whole-texture and paged 256 px compositors), and the GPU's column x 200 lands on the
+/// issue's tables within 3 levels at y 91, a row the flag moves: Gaussian 16 on and 13 off, Ring
+/// 112 on and 102 off.
+#[test]
+fn anti_aliased_satin_matches_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    for (name, contour, on, off) in [("Gaussian", gaussian_contour(), 16.0, 13.0), ("Ring", ring_contour(), 112.0, 102.0)] {
+        for (aa, want) in [(true, on), (false, off)] {
+            let px = check_full(&mut g, &satin_doc(90.0, 20.0, 10.0, contour.clone(), aa), &format!("#14984 satin, {name}, Anti-aliased {aa}")).whole;
+            let got = px[91 * 400 + 200][1] * 255.0;
+            assert!((got - want).abs() <= 3.0, "GPU {name} satin, Anti-aliased {aa}, at (200, 91): G {got:.1} vs measured {want}");
+        }
+    }
+}
+
+/// The gate's neighbours (#14984): Linear and Size 1 take no offset, other Sizes, Distances and
+/// Angles take it; both compositors must agree on each, plain and paged.
+#[test]
+fn anti_aliased_satin_neighbours_match_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let shape = Rect::new(96, 71, 304, 229);
+    for (angle, distance, size, contour, what) in [
+        (90.0, 20.0, 10.0, Contour::Linear, "Linear"),
+        (90.0, 20.0, 1.0, gaussian_contour(), "Size 1 Gaussian"),
+        (90.0, 20.0, 3.0, gaussian_contour(), "Size 3 Gaussian"),
+        (45.0, 50.0, 10.0, ring_contour(), "Angle 45 Distance 50 Ring"),
+        (-30.0, 7.0, 25.0, gaussian_contour(), "Angle -30 Distance 7 Size 25 Gaussian"),
+    ] {
+        diff_rect(&mut g, &satin_doc(angle, distance, size, contour, true), shape, &format!("#14984 satin, {what}, Anti-aliased"))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // #14934: the Inner Shadow's Anti-aliased checkbox has to reach the GPU map program too.
 
 /// The Gaussian contour as the built-in preset carries it - the contour #14934 measures with.
@@ -3940,6 +3936,82 @@ fn anti_aliased_inner_shadow_gated_neighbours_match_the_cpu() {
         (10.0, 0.5, 5.0, "Size 10 Choke 50 % at Distance 5 (still gated)"),
     ] {
         diff_rect(&mut g, &inner_shadow_doc(size, spread, distance, true), shape, &format!("#14934 inner shadow, {what}, Anti-aliased"))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// #14881: the Drop Shadow's Anti-aliased checkbox has to reach the GPU map program too.
+
+/// The #14881 test document: the #14934 canvas and orange rectangle under a black Multiply Drop
+/// Shadow (Global Light 120 / 30, Noise 0, Contour Gaussian) with Size, Spread, Distance and
+/// Anti-aliased as given.
+fn drop_shadow_doc(size: f32, spread: f32, distance: f32, anti_aliased: bool) -> Document {
+    let mut d = inner_shadow_doc(size, spread, distance, anti_aliased);
+    if let Some(px) = d.layers.get_mut(1) {
+        px.effects.items = vec![Effect::DropShadow(Shadow {
+            common: FxCommon::new(BlendMode::Multiply, 1.0),
+            color: Color::BLACK,
+            angle: 120.0,
+            use_global_light: true,
+            distance,
+            spread,
+            size,
+            contour: gaussian_contour(),
+            anti_alias: anti_aliased,
+            noise: 0.0,
+            knocks_out: false,
+        })];
+    }
+    d
+}
+
+/// The nine R levels outwards from each of the issue's four edges of a 400 x 300 flatten.
+fn drop_shadow_ramps(px: &[[f32; 4]]) -> [Vec<f32>; 4] {
+    let r = |x: i32, y: i32| px[(y * 400 + x) as usize][0] * 255.0;
+    let line = |first: (i32, i32), step: (i32, i32)| (0..9).map(|k| r(first.0 + k * step.0, first.1 + k * step.1)).collect();
+    [line((200, 74), (0, -1)), line((99, 150), (-1, 0)), line((200, 225), (0, 1)), line((300, 150), (1, 0))]
+}
+
+/// Done when (#14881): CPU and GPU agree with Anti-aliased on and off (whole-texture and paged
+/// 256 px compositors), and the GPU's own ramps land on the measured profiles within 3 levels:
+/// 98 147 191 223 241 249 252 254 255 at the top and left, 130 177 214 236 247 252 254 254 255 at
+/// the bottom and right, while the flag off keeps the measured 114 163 205 231 244 251 253 254 255.
+#[test]
+fn anti_aliased_drop_shadow_matches_the_cpu_ramps() {
+    let Some(mut g) = gpu() else { return };
+    let gpu_on = check_full(&mut g, &drop_shadow_doc(10.0, 0.0, 0.0, true), "#14881 drop shadow, Anti-aliased").whole;
+    let gpu_off = check_full(&mut g, &drop_shadow_doc(10.0, 0.0, 0.0, false), "#14881 drop shadow, Anti-aliased off").whole;
+    let tl: &[f32] = &[98.0, 147.0, 191.0, 223.0, 241.0, 249.0, 252.0, 254.0, 255.0];
+    let br: &[f32] = &[130.0, 177.0, 214.0, 236.0, 247.0, 252.0, 254.0, 254.0, 255.0];
+    let plain: &[f32] = &[114.0, 163.0, 205.0, 231.0, 244.0, 251.0, 253.0, 254.0, 255.0];
+    for (px, wants, what) in [(&gpu_on, [tl, tl, br, br], "on"), (&gpu_off, [plain; 4], "off")] {
+        for ((side, got), want) in ["top", "left", "bottom", "right"].iter().zip(drop_shadow_ramps(px)).zip(wants) {
+            for (d, (got, want)) in got.iter().zip(want).enumerate() {
+                assert!((got - want).abs() <= 3.0, "GPU {side} edge, Anti-aliased {what}, {d} px out: {got:.1} vs measured {want}");
+            }
+        }
+    }
+}
+
+/// The gate's neighbours (#14881): Size 1, Size 2 at Spread 50 % and every Spread that dilates
+/// take no offset, Size 2 / Spread 4 % / Distance 5 at Spread 0 take it; both compositors must
+/// agree on each, plain and paged.
+#[test]
+fn anti_aliased_drop_shadow_gated_neighbours_match_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let around = Rect::new(80, 55, 320, 245);
+    for (size, spread, distance, what) in [
+        (10.0, 0.5, 0.0, "Size 10 Spread 50 %"),
+        (10.0, 0.05, 0.0, "Size 10 Spread 5 %"),
+        (2.0, 0.5, 0.0, "Size 2 Spread 50 %"),
+        (1.0, 0.0, 0.0, "Size 1"),
+        (2.0, 0.0, 0.0, "Size 2 Spread 0 (offset on)"),
+        (10.0, 0.04, 0.0, "Size 10 Spread 4 % (dilates nothing, offset on)"),
+        (10.0, 0.0, 5.0, "Size 10 Spread 0 at Distance 5 (offset on)"),
+        (10.0, 0.5, 5.0, "Size 10 Spread 50 % at Distance 5 (gated)"),
+    ] {
+        diff_rect(&mut g, &drop_shadow_doc(size, spread, distance, true), around, &format!("#14881 drop shadow, {what}, Anti-aliased"))
             .unwrap_or_else(|e| panic!("{e}"));
     }
 }

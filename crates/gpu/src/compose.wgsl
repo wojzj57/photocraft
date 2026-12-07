@@ -479,6 +479,20 @@ fn rgb_to_hsl(c: vec3<f32>) -> vec3<f32> {
     }
     return vec3(h / 6.0, s, l);
 }
+
+// compose::adjust::hue_saturation_in at 8/16 bits.
+fn scale_saturation(v: f32, s: f32) -> f32 {
+    if (s > 0.0) { return v / max(1.0 - s, 1.0 / 512.0); }
+    return v * (1.0 + s);
+}
+
+// compose::adjust::color::hdr_saturation_factor, in whole numbers.
+fn hdr_saturation_factor(s: f32) -> f32 {
+    if (s <= 0.0) { return 1.0 - floor(-s * 256.0 + 1e-4) / 256.0; }
+    let steps = min(u32(floor(s * 254.0 + 1e-4)), 254u);
+    return f32(min(65280u / (255u - steps), 32767u)) / 256.0;
+}
+
 fn hue_ch(p: f32, q: f32, t0: f32) -> f32 {
     let t = rem_euclid(t0, 1.0);
     if (t < 1.0 / 6.0) { return p + (q - p) * 6.0 * t; }
@@ -632,76 +646,6 @@ fn tone_channel(row: i32, v: f32, identity: f32, extrapolate: f32) -> f32 {
     return lut(row, v);
 }
 
-/// RGB/8 master adjustment on whole channel and 1/256-sector hue levels for p1.y-selected
-/// neutral-range hue -180..=0 degrees. Mirrors compose::adjust::hue_saturation_rgb8 stage rounding.
-fn hue_saturation_rgb8(c: vec3<f32>, hue: f32, saturation: f32, lightness: f32) -> vec3<f32> {
-    if (hue == 0.0 && saturation == 0.0 && lightness == 0.0) { return c; }
-    var rgb = vec3<i32>(floor(clamp(c, vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5)));
-    let light = sign(lightness) * floor(abs(lightness) * 255.0 + 1e-4) / 255.0;
-    if (light >= 0.0) {
-        let levels = vec3<f32>(rgb);
-        rgb = vec3<i32>(floor(levels + (vec3(255.0) - levels) * light + vec3(0.5)));
-    } else {
-        rgb = vec3<i32>(floor(vec3<f32>(rgb) * (1.0 + light) + vec3(0.5)));
-    }
-    let minimum = min(rgb.r, min(rgb.g, rgb.b));
-    let maximum = max(rgb.r, max(rgb.g, rgb.b));
-    let old_chroma = maximum - minimum;
-    if (old_chroma == 0) { return vec3(f32(minimum) / 255.0); }
-    let sum = minimum + maximum;
-    var factor = 0;
-    if (saturation < 0.0) {
-        factor = 256 - i32(floor(-saturation * 256.0 + 1e-4));
-    } else {
-        let steps = clamp(i32(floor(saturation * 254.0 + 1e-4)), 0, 254);
-        factor = min(65280 / (255 - steps), 32767);
-    }
-    let chroma = min((old_chroma * factor + 127) / 256, min(sum, 510 - sum));
-    let low = (sum - chroma) / 2;
-    let high = (sum + chroma) / 2;
-    var base = 0;
-    var numerator = rgb.g - rgb.b;
-    if (rgb.r > rgb.g && rgb.r >= rgb.b) {
-        base = 0;
-    } else if (rgb.g > rgb.b && rgb.g >= rgb.r) {
-        base = 512;
-        numerator = rgb.b - rgb.r;
-    } else {
-        base = 1024;
-        numerator = rgb.r - rgb.g;
-    }
-    let ratio = sign(numerator) * ((abs(numerator) * 255 + old_chroma / 2) / old_chroma);
-    var shift = 0;
-    // Match compose's measured RGB/8 quarter-step slider phase and sector crossing.
-    if (hue != 0.0) { shift = i32(floor(hue * 256.0 / 60.0 - 0.25)); }
-    let primary = base + shift;
-    let primary_sector = (((primary % 1536) + 1536) % 1536) / 256;
-    let raw = base + ratio + shift;
-    let initial = ((raw % 1536) + 1536) % 1536;
-    let initial_sector = initial / 256;
-    var phase = 0;
-    if (hue != 0.0 && numerator > 0 && initial_sector != primary_sector && initial_sector % 2 == 0) { phase = 2; }
-    let position = (initial + phase) % 1536;
-    let sector = position / 256;
-    let offset = position % 256;
-    let rising = low + (chroma * offset + 127) / 256;
-    var complement = 254;
-    if (hue == 0.0 || (numerator < 0 && initial_sector != primary_sector)) { complement = 256; }
-    let falling = low + i32(floor(f32(chroma * (complement - offset) + 127) / 256.0));
-    var result = vec3<i32>(high, rising, low);
-    switch sector {
-        case 1: { result = vec3<i32>(falling, high, low); }
-        case 2: { result = vec3<i32>(low, high, rising); }
-        case 3: { result = vec3<i32>(low, falling, high); }
-        case 4: { result = vec3<i32>(rising, low, high); }
-        case 5: { result = vec3<i32>(high, low, falling); }
-        default: {}
-    }
-    return vec3<f32>(clamp(result, vec3<i32>(0), vec3<i32>(255))) / 255.0;
-}
-
-/// Applies the packed adjustment kind to one encoded RGB pixel; kind 8 selects the bounded
-/// whole-level RGB/8 Hue/Saturation kernel only when plan.rs sets p1.y, otherwise the float path.
 fn adjust(c: vec3<f32>) -> vec3<f32> {
     let hdr = (op.flags & F_HDR) != 0u;
     let p0 = op.p0;
@@ -735,7 +679,6 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
         case 7: { return vec3(tone_channel(0, c.r, p0.x, p0.w), tone_channel(1, c.g, p0.y, p0.w), tone_channel(2, c.b, p0.z, p0.w)); } // Levels / Curves / modern Brightness/Contrast (compose::adjust::modern_lut)
         case 17: { return vec3(levels_float(0, levels_float(1, c.r)), levels_float(0, levels_float(2, c.g)), levels_float(0, levels_float(3, c.b))); }
         case 8: {                                                              // Hue/Saturation
-            if (p1.y > 0.5) { return hue_saturation_rgb8(c, p0.x, p0.y, p0.z); }
             let hsl = rgb_to_hsl(c);
             var hh: f32;
             var ss: f32;
@@ -748,7 +691,8 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
                 ds = lut(1, hsl.x);
                 dl = lut(2, hsl.x);
             }
-            let sat = clamp(p0.y + ds, -1.0, 1.0);
+            let sat = clamp(p0.y, -1.0, 1.0);
+            let rs = clamp(ds, -1.0, 1.0);
             let light = clamp(p0.z, -1.0, 1.0);
             if (p0.w > 0.5) {
                 // compose::adjust::hue_saturation: Colorize at the lightened / darkened lightness.
@@ -765,24 +709,13 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
             if (hdr) {
                 // 32-bit: the chroma scaled around the lightness, unclipped, by Photoshop's factor
                 // in whole numbers (compose::adjust::hue_saturation_in, hdr_saturation_factor).
-                var k: f32;
-                if (sat <= 0.0) {
-                    k = 1.0 - floor(-sat * 256.0 + 1e-4) / 256.0;
-                } else {
-                    let steps = min(u32(floor(sat * 254.0 + 1e-4)), 254u);
-                    k = f32(min(65280u / (255u - steps), 32767u)) / 256.0;
-                }
+                let k = hdr_saturation_factor(sat) * hdr_saturation_factor(rs);
                 let d = (max(max(lc.r, lc.g), lc.b) - min(min(lc.r, lc.g), lc.b)) * k;
                 let lo = lh.z - d / 2.0;
                 let hi = lh.z + d / 2.0;
                 rgb = vec3(hue_ch(lo, hi, hh + 1.0 / 3.0), hue_ch(lo, hi, hh), hue_ch(lo, hi, hh - 1.0 / 3.0));
             } else {
-                // Raising saturation divides by 1 - s; lowering it multiplies by 1 + s.
-                if (sat > 0.0) {
-                    ss = clamp(lh.y / max(1.0 - sat, 1.0 / 512.0), 0.0, 1.0);
-                } else {
-                    ss = clamp(lh.y * (1.0 + sat), 0.0, 1.0);
-                }
+                ss = clamp(scale_saturation(scale_saturation(lh.y, sat), rs), 0.0, 1.0);
                 rgb = hsl_to_rgb(hh, ss, lh.z);
             }
             // compose::adjust::range_lightness: towards the brightest channel when raised, the darkest when lowered.
@@ -1103,7 +1036,9 @@ fn fs_lerp(in: VOut) -> @location(0) vec4<f32> {
         var pm = vec4(a.rgb * a.a, a.a) + vec4(b.rgb * b.a, b.a) - vec4(c.rgb * c.a, c.a);
         let al = clamp(pm.a, 0.0, 1.0);
         if (al <= 0.0) { return vec4(0.0); }
-        return vec4(clamp(pm.rgb / al, vec3(0.0), vec3(1.0)), al);
+        let rgb = pm.rgb / al;
+        if ((op.flags & F_HDR) != 0u) { return vec4(rgb, al); }
+        return vec4(clamp(rgb, vec3(0.0), vec3(1.0)), al);
     }
     if ((op.flags & F_BLEND_IF) != 0u) {
         // compose::apply_blend_if: "This Layer" is C (the layer's own content with its masks, or an
