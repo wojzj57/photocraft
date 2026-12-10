@@ -842,6 +842,8 @@ mod global_light_refusal_translation_tests;
 #[cfg(test)]
 mod layer_style_submenu_separator_tests;
 #[cfg(test)]
+mod magic_eraser_options_fields_tests;
+#[cfg(test)]
 mod menu_automate_groups_tests;
 #[cfg(test)]
 mod paint_bucket_options_fields_tests;
@@ -1180,6 +1182,8 @@ mod warp_text_dialog_tests;
 
 #[cfg(test)]
 mod options_bar_brush_size_tests;
+#[cfg(test)]
+mod options_bar_field_wheel_focus_tests;
 
 #[cfg(test)]
 mod options_bar_lead_centred_tests;
