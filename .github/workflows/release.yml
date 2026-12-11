@@ -33,7 +33,8 @@ concurrency:
 jobs:
   # Regenerates contributors/contributors.json for the release commit; every build bundles it.
   credits:
-    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    # The fork builds unsigned packages from the matching tag using fork-release.yml.
+    if: github.repository != 'wojzj57/photocraft' || github.ref != 'refs/heads/release'
     permissions:
       contents: read
       pull-requests: read
