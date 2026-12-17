@@ -66,6 +66,20 @@ RGBA, font/text/visibility/error/disable behaviour, gzip/Brotli round-trip, ZIP 
 manifest. Everything is recorded in `dist/lite/verification.json` and the package's
 `manifest.json`.
 
+`verification.json` is written only when every automatic step succeeds: fixed tool preflight, a
+clean tree with no version/`RUSTFLAGS` overrides, isolated `cargo rustc`, generated glue/types,
+`wasm-opt`, final ABI, `initSync`/async init, seven fixtures' PNG bytes and RGBA, font/text/
+visibility/error/disable behaviour, gzip/Brotli round-trip, and the ZIP's `SHA256SUMS` fixed
+point. Its success condition is `verification.summary = {total: 46, passed: 46, failed: 0}` and
+`verification.errors = []`; a nonzero host exit aborts the command instead of writing a record.
+`acceptance.automatic` lists the steps; `acceptance.independent` lists what the root command does
+**not** claim.
+
+Required tool versions: rustc/cargo `1.100.0`, wasm-bindgen-cli `0.2.130`, wasm-opt
+`version 123`, and a Node.js with `WebAssembly`, `zlib.brotliCompressSync` and ES modules (tested
+with `v24.22.1`). Exact installed version strings are recorded in `acceptance.tools` and in the
+package's `manifest.json`. `--verify-only` performs no tool preflight other than Node.
+
 Independent (not silently claimed as passing): the same-commit complete Web build and its
 PNG/RGBA comparison, the real `ag-psd` consumer at
 `28abc4eda40322866b55efbfd4f17d4e26c61f5e`, the workspace's `cargo test`/clippy/layers/wasm/
