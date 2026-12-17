@@ -695,13 +695,24 @@ pub fn preflight_cargo(copy: &Path, offline: bool) -> Result<(), String> {
 }
 
 /// `--plan` output: source, recipe, version, tools and the adaptation list, without copying or building.
+/// A Git input uses the same clean HEAD-tree blob items as the build; a plain snapshot keeps
+/// its exact worktree bytes. No path is written.
 pub fn plan(source: &Path, out: &Path, compat: &Value) -> Result<Value, String> {
     plain_dir(source)?;
     let source = absolute(source)?;
-    let (_, _, content, items) = content_sha(&source)?;
-    let version = toml_version(&source)?;
+    let (content, items, version, lock) = if source.join(".git").exists() {
+        let (_, _, content, items) = git_tree_digest_items(&source)?;
+        let cargo_toml = items.iter().find(|(p, _, _)| p == "Cargo.toml").ok_or("HEAD tree lacks Cargo.toml")?;
+        let lock = items.iter().find(|(p, _, _)| p == "Cargo.lock").ok_or("HEAD tree lacks Cargo.lock")?;
+        let version = toml_version_bytes(&cargo_toml.1)?;
+        let lock = digest(&lock.1);
+        (content, items, version, lock)
+    } else {
+        let (_, _, content, items) = content_sha(&source)?;
+        let lock = digest(&read(&source.join("Cargo.lock"))?);
+        (content, items, toml_version(&source)?, lock)
+    };
     let (six, _) = six_sha(&items, &version)?;
-    let lock = digest(&read(&source.join("Cargo.lock"))?);
     let r = recipe(compat, &six, &content, &lock)?;
     let tools = crate::kit::tools_spec()?;
     Ok(json!({

@@ -186,3 +186,54 @@ fn kit_recipe_and_resources_are_self_consistent() {
     let _: Value = kit::tools_spec().unwrap();
     let _ = kit::kit_dir();
 }
+
+/// A CRLF-converted worktree must not change `--plan`'s Git source identity: the same
+/// audited HEAD blobs used by the build are the only acceptable input. A plain snapshot
+/// keeps its exact on-disk bytes. No source file is written by either path.
+#[test]
+fn git_plan_matches_head_blobs_and_snapshot_plan_keeps_worktree_bytes() {
+    let compat = kit::load_compat().unwrap();
+    let root = kit::kit_dir().join("../..");
+    let temp = std::env::temp_dir().join(format!("photocraft-lite-plan-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir_all(&temp).unwrap();
+    let checkout = temp.join("checkout");
+    let head_lock = {
+        let out = std::process::Command::new("git")
+            .args(["--no-optional-locks", "--no-lazy-fetch", "-C"])
+            .arg(&root)
+            .args(["show", "HEAD:Cargo.lock"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    assert!(std::process::Command::new("git").args(["clone", "-q", "--depth", "1", "--no-checkout"]).arg(&root).arg(&checkout).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["-C"]).arg(&checkout).args(["config", "core.autocrlf", "true"]).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["-C"]).arg(&checkout).args(["checkout", "HEAD", "--", "."]).status().unwrap().success());
+    let status = std::process::Command::new("git").args(["-C"]).arg(&checkout).args(["status", "--porcelain=v1", "--untracked-files=all"]).output().unwrap();
+    assert!(status.stdout.is_empty(), "CRLF worktree is not a clean checkout: {}", String::from_utf8_lossy(&status.stdout));
+    assert!(fs::read(checkout.join("Cargo.lock")).unwrap().windows(2).any(|w| w == b"\r\n"));
+    // `status` sees CRLF conversion as clean; the plan must nevertheless use HEAD blobs.
+    let crlf_lock = fs::read(checkout.join("Cargo.lock")).unwrap();
+    let (_, _, content, items) = source::git_tree_digest_items(&checkout).unwrap();
+    assert_eq!(items.iter().find(|(p, _, _)| p == "Cargo.lock").unwrap().1, head_lock);
+    let version = source::toml_version_bytes(&items.iter().find(|(p, _, _)| p == "Cargo.toml").unwrap().1).unwrap();
+    let (six, _) = source::six_sha(&items, &version).unwrap();
+    let plan = source::plan(&checkout, std::path::Path::new("."), &compat).unwrap();
+    assert_eq!(plan["kit"], compat["kitSha256"]);
+    assert_eq!(plan["recipeId"], kit::RECIPE_ID);
+    assert_eq!(plan["writes"], json!([]));
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["version"], version);
+    assert_eq!(plan["recipe"]["sixSha256"], six);
+    assert_eq!(plan["source"], json!(checkout.to_string_lossy()));
+    assert_eq!(content, source::git_tree_digest_items(&checkout).unwrap().2);
+    let snapshot = temp.join("snapshot");
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::write(snapshot.join("Cargo.toml"), b"[workspace.package]\nversion = \"0.24.6\"\n").unwrap();
+    fs::write(snapshot.join("Cargo.lock"), crlf_lock).unwrap();
+    let snap_plan = source::plan(&snapshot, std::path::Path::new("."), &compat);
+    assert!(snap_plan.is_err(), "a plain snapshot still reads exact worktree bytes");
+    fs::remove_dir_all(temp).unwrap();
+}
