@@ -709,6 +709,7 @@ pub fn plan(source: &Path, out: &Path, compat: &Value) -> Result<Value, String> 
         "source": source.to_string_lossy(),
         "out": out.to_string_lossy(),
         "version": version,
+        "recipeVersion": r["version"],
         "recipeId": RECIPE_ID,
         "recipe": r,
         "tools": tools,

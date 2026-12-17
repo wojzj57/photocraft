@@ -383,7 +383,7 @@ pub fn verify_only(zip_path: &Path, source_arg: Option<&Path>, require_report: b
         "version": version,
         "manifest": { "source": manifest["source"].clone(), "packager": manifest["packager"].clone() },
         "abi": abi,
-        "scope": "package integrity and ABI only",
+        "scope": if require_report || source_arg.is_some() { "package integrity, ABI, report and source binding" } else { "package integrity and ABI only" },
     });
 
     // Optional CI mode: bind the package to the original source and a successful report.
@@ -391,9 +391,11 @@ pub fn verify_only(zip_path: &Path, source_arg: Option<&Path>, require_report: b
     let report =
         if require_report || source_arg.is_some() { Some(fs::read(&report_path).map_err(|e| format!("read {}: {e}", report_path.display()))?) } else { None };
     let report_value = report.as_ref().map(|b| serde_json::from_slice::<Value>(b).map_err(|e| format!("bad verification.json: {e}"))).transpose()?;
-    if require_report {
-        let v = report_value.as_ref().ok_or("--require-report needs verification.json")?;
-        check_report(&manifest, v, &hash, version, compat)?;
+    // Q-03: --source reads verification.json, so it must be strictly checked. A bare
+    // --verify-only remains an independent integrity/ABI check and reads no external report.
+    if require_report || source_arg.is_some() {
+        let v = report_value.as_ref().ok_or("--source/--require-report need verification.json")?;
+        check_report(&ReportParts { manifest: &manifest, zip_hash: &hash, zip_bytes: zip.len(), version, compat, wasm, abi: &abi }, v)?;
         out["report"] = json!({ "ok": true, "path": report_path.to_string_lossy() });
     }
     if let (Some(s), Some(v)) = (source_arg, report_value.as_ref()) {
@@ -403,20 +405,38 @@ pub fn verify_only(zip_path: &Path, source_arg: Option<&Path>, require_report: b
     Ok(out)
 }
 
-fn check_report(manifest: &Value, v: &Value, zip_hash: &str, version: &str, compat: &Value) -> Result<(), String> {
+pub struct ReportParts<'a> {
+    pub manifest: &'a Value,
+    pub zip_hash: &'a str,
+    pub zip_bytes: usize,
+    pub version: &'a str,
+    pub compat: &'a Value,
+    pub wasm: &'a [u8],
+    pub abi: &'a Value,
+}
+
+/// Q-02: bind the report to the actual WASM bytes from the ZIP and to the ABI measured from
+/// those same bytes. No empty-byte call and no swallowing a hash-mismatch error.
+pub fn check_report(p: &ReportParts<'_>, v: &Value) -> Result<(), String> {
+    let (manifest, wasm, abi) = (p.manifest, p.wasm, p.abi);
     let verification = &v["verification"];
-    assert_verification(verification, &[], &v["abi"]).or_else(|e| {
-        // The final WASM is in the ZIP, not in this routine's args: check its hash from the report.
-        if e.contains("artifacts.wasm.sha256") { Ok(()) } else { Err(e) }
-    })?;
+    assert_verification(verification, wasm, abi)?;
+    let wasm_hash = digest(wasm);
     let a = verification["artifacts"]["wasm"]["sha256"].as_str().ok_or("report lacks artifacts.wasm.sha256")?;
-    if a != v["finalWasm"]["sha256"] {
-        return Err("report artifacts/finalWasm hashes disagree".into());
+    if a != wasm_hash || v["finalWasm"]["sha256"] != wasm_hash {
+        return Err("report artifacts/finalWasm hashes disagree with the package WASM".into());
     }
-    if v["zip"]["sha256"] != zip_hash || v["zip"]["bytes"].as_u64().is_none() {
+    if v["finalWasm"]["bytes"] != wasm.len() || v["verification"]["artifacts"]["wasm"]["bytes"] != wasm.len() {
+        return Err("report WASM byte length disagrees with the package WASM".into());
+    }
+    // The report's ABI must describe this package, not merely any Engine v1 module.
+    if v["abi"] != *abi {
+        return Err("report ABI disagrees with the ABI measured from the package WASM".into());
+    }
+    if v["zip"]["sha256"] != p.zip_hash || v["zip"]["bytes"] != p.zip_bytes {
         return Err("report ZIP hash/bytes disagree with the package".into());
     }
-    if v["version"] != version || v["head"] != manifest["source"]["commit"] || v["tree"] != manifest["source"]["tree"] {
+    if v["version"] != p.version || v["head"] != manifest["source"]["commit"] || v["tree"] != manifest["source"]["tree"] {
         return Err("report version/head/tree disagree with manifest".into());
     }
     for k in ["source", "packager"] {
@@ -424,7 +444,10 @@ fn check_report(manifest: &Value, v: &Value, zip_hash: &str, version: &str, comp
             return Err(format!("report {k} disagrees with manifest"));
         }
     }
-    if v["packager"]["kitSha256"] != compat["kitSha256"] || v["packager"]["recipeId"] != compat["recipeId"] {
+    if v["packager"]["kitSha256"] != p.compat["kitSha256"]
+        || v["packager"]["recipeId"] != p.compat["recipeId"]
+        || v["packager"]["recipeSha256"] != p.compat["recipeSha256"]
+    {
         return Err("report kit/recipe disagrees with this kit".into());
     }
     if v["abi"]["interfaceVersion"] != 1 || v["abi"]["engineVersion"] != 1 {

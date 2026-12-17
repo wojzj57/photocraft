@@ -67,6 +67,20 @@ pub fn resource(name: &str) -> PathBuf {
     kit_dir().join(name)
 }
 
+/// Replace the named self-referential digest lines with a fixed empty value. `compat.toml`
+/// keeps its exact other bytes, including its final LF; `str::lines()` neither adds nor
+/// removes a trailing newline.
+fn blank_compat_lines(text: &str, keys: &[&str]) -> String {
+    text.lines()
+        .map(|l| {
+            let key = l.split(" = ").next().unwrap_or("");
+            if keys.contains(&key) { format!("{key} = \"\"") } else { l.to_string() }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if text.ends_with('\n') { "\n" } else { "" }
+}
+
 /// Verify the kit is complete, its fixture hashes are self-consistent and the exact
 /// adapter/binding/licence resources have the bytes the compiled-in recipe expects.
 pub fn check_kit(compat: &Value) -> Result<String, String> {
@@ -77,7 +91,7 @@ pub fn check_kit(compat: &Value) -> Result<String, String> {
         if *name == "compat.toml" {
             // `kitSha256` cannot hash itself; use the fixed empty placeholder for this one line.
             let text = String::from_utf8(data).map_err(|e| format!("compat.toml is not UTF-8: {e}"))?;
-            let blank = text.lines().map(|l| if l.starts_with("kitSha256 = ") { "kitSha256 = \"\"" } else { l }).collect::<Vec<_>>().join("\n");
+            let blank = blank_compat_lines(&text, &["kitSha256"]);
             lines.push(format!("{}  {}\n", digest(blank.as_bytes()), name));
         } else {
             lines.push(format!("{}  {}\n", digest(&data), name));
@@ -99,6 +113,62 @@ pub fn check_kit(compat: &Value) -> Result<String, String> {
     Ok(kit_sha)
 }
 
+/// Q-01: `recipeSha256` is SHA-256 of compat.toml with both `kitSha256` and `recipeSha256`
+/// replaced by `""` (all other bytes, including the final LF, unchanged). It is therefore
+/// reproducible from the audited recipe data alone, and independent of the kit's own digest.
+pub fn recipe_digest(compat_text: &str) -> String {
+    digest(blank_compat_lines(compat_text, &["kitSha256", "recipeSha256"]).as_bytes())
+}
+
+/// Q-01: the two `lib.rs` anchor digests are SHA-256 of `binding/io-adapter.json`'s exact
+/// `edits[import/export].before` strings — the same bytes whose uniqueness `apply_edits` checks.
+pub fn anchor_digests(adapter: &Value) -> Result<(String, String), String> {
+    let edits = adapter["edits"].as_array().ok_or("adapter has no edits")?;
+    let before = |id: &str| -> Result<String, String> {
+        let matches: Vec<&Value> = edits.iter().filter(|e| e["id"] == id).collect();
+        if matches.len() != 1 {
+            return Err(format!("adapter has no unique {id} edit"));
+        }
+        Ok(digest(matches[0]["before"].as_str().ok_or("adapter edit lacks before")?.as_bytes()))
+    };
+    Ok((before("import")?, before("export")?))
+}
+
+/// Q-01/Q-04: recompute the declared recipe, resource and anchor digests before any command.
+/// `inputsVersion` and `[inputs].version` are documentation of the audited baseline only; the
+/// real input version is read from the source and never gated by these values.
+fn check_recipe_data(json: &Value, text: &str) -> Result<(), String> {
+    let declared = json["recipeSha256"].as_str().ok_or("compat.toml lacks recipeSha256")?;
+    if recipe_digest(text) != declared {
+        return Err("compat.toml recipeSha256 disagrees with the audited recipe data".into());
+    }
+    let adapter_bytes = read(&resource("binding/io-adapter.json"))?;
+    let expected_adapter = json["adapterSha256"].as_str().ok_or("compat.toml lacks adapterSha256")?;
+    if digest(&adapter_bytes) != expected_adapter {
+        return Err("io-adapter.json does not match the audited recipe".into());
+    }
+    let adapter: Value = serde_json::from_slice(&adapter_bytes).map_err(|e| format!("parse adapter: {e}"))?;
+    if adapter["id"] != RECIPE_ID {
+        return Err("adapter recipe id mismatch".into());
+    }
+    let (import, export) = anchor_digests(&adapter)?;
+    if json["anchorImportSha256"] != import || json["anchorExportSha256"] != export {
+        return Err("compat.toml anchor digests disagree with io-adapter.json".into());
+    }
+    for (res, key) in [("binding/build.rs", "buildRsSha256"), ("binding/lite.rs", "bindingSha256")] {
+        if digest(&read(&resource(res))?) != json[key].as_str().unwrap_or("") {
+            return Err(format!("{res} does not match the audited recipe"));
+        }
+    }
+    let baseline = json["inputsVersion"].as_str().ok_or("compat.toml lacks inputsVersion")?;
+    for r in json["inputs"].as_array().ok_or("compat.toml has no inputs")? {
+        if r["version"] != baseline || r["recipeId"] != RECIPE_ID {
+            return Err("compat.toml input baseline version or recipe id is inconsistent".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn load_compat() -> Result<Value, String> {
     let text = fs::read_to_string(resource("compat.toml")).map_err(|e| format!("read compat.toml: {e}"))?;
     let v: toml::Value = toml::from_str(&text).map_err(|e| format!("parse compat.toml: {e}"))?;
@@ -106,6 +176,7 @@ pub fn load_compat() -> Result<Value, String> {
     if json["recipeId"] != RECIPE_ID {
         return Err("compat.toml has an unknown recipe id".into());
     }
+    check_recipe_data(&json, &text)?;
     Ok(json)
 }
 

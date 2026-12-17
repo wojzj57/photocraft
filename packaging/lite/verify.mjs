@@ -144,7 +144,7 @@ const haveSamples = names.every(n => fs.existsSync(path.join(samplesDir, `${n}.p
 if (!haveSamples) {
   ok('local legal sample fixtures available', false, { samples, hint: 'run with --samples <dir containing *.psd and reference *.png>' });
 } else {
-  ok('local legal sample fixtures available', true, { samples: samplesDir });
+  ok('local legal sample fixtures available', true, { samples: 'kit/fixtures' });
   for (const n of names) {
     const psd = fs.readFileSync(path.join(samplesDir, `${n}.psd`));
     const ref = fs.readFileSync(path.join(samplesDir, `${n}.png`));

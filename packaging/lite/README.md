@@ -20,10 +20,14 @@ PowerShell runs each line as one command; check `$LASTEXITCODE`. `--source` is t
 `--out` a new or empty directory outside the kit and source, `--target-dir` only the kit's own
 build cache. `--plan` prints the selected recipe, tools and output without creating a build copy
 or writing outputs. Add `--offline` to force offline product compilation after warming caches.
-`--verify-only` needs no source; with `--source` and `--require-report` it is the stricter CI form.
-Calling from the source checkout's root is allowed only when its `.cargo/config.toml` equals the
-audited front image; any other parent Cargo configuration is refused. A host cwd with its own
-`.cargo/config.toml` must use an isolated cwd.
+`--verify-only` alone needs no source or report. With `--source` it is the strict CI form: it reads
+and fully checks `verification.json`, so `--require-report` is implied (spelling it out is allowed
+and has the same effect). Each single-value option may appear at most once. Strict verification and
+`--plan` also refuse the build-changing environment overrides and parent Cargo configurations that
+a build refuses; they never run a script from the external package. Strict verification also
+accepts a clean checkout's LF/CRLF spellings of the audited `.cargo/config.toml` as a cwd; any
+other parent Cargo configuration is refused. A host cwd with its own `.cargo/config.toml` must
+use an isolated cwd.
 
 Windows `core.autocrlf=true` is supported: `.gitattributes` fixes the kit's text resources to LF
 and the tool verifies every hashed resource at startup. A snapshot export must come from
@@ -76,12 +80,14 @@ reference PNGs are regression fixtures, not a same-commit full-Web comparison.
 `--verify-only` checks the external sidecar, the canonical ZIP byte format (duplicates, extra
 entries, path traversal, CRC, central directory, tail data), the exact 13-file whitelist,
 `SHA256SUMS` in both directions, manifest schema/version/product/recipe, final WASM hash and the
-ABI through Node. It **does not** replay the seven fixtures, prove the publisher's identity or
-confirm a same-commit full-Web comparison; it reports `scope` accordingly. With `--source` and
-`--require-report` it additionally binds `verification.json` to the ZIP/manifest (hash, version,
-head/tree, source/packager, kit/recipe and a passing acceptance set) and to the original source's
-content/lock digests. Integrity of a self-consistent package is not proof of a trusted external
-digest: the sidecar/report must come from the publisher's own channel.
+ABI measured from those WASM bytes through Node. It **does not** replay the seven fixtures, prove
+the publisher's identity or confirm a same-commit full-Web comparison; it reports `scope`
+accordingly. With `--source` (or `--require-report`) it additionally binds `verification.json` to
+the ZIP/manifest and to the real package WASM: hash and byte length, the measured ABI, ZIP
+hash/bytes, version, head/tree, source/packager, `kitSha256`, `recipeId`, `recipeSha256`, a
+non-empty complete passing acceptance set, and the original source's content/lock digests. The
+same environment/path protections as a build apply. Integrity of a self-consistent package is not
+proof of a trusted external digest: the sidecar/report must come from the publisher's own channel.
 
 Independent, explicitly not claimed: unadapted same-commit full-Web PNG/RGBA comparison through
 the real consumer, isolated real `ag-psd` consumer test, the product's `cargo test`/clippy/
@@ -116,13 +122,19 @@ modified.
 ## Recipes, licences and clean-room boundary
 
 `compat.toml` currently registers two audited layout families: the official v0.24.6 source and
-the pre-Lite Fork shape. Both use the same exact `io-bytes-v1` adaptation. Their recipe entries
+the pre-Lite Fork shape. Both use the same exact `io-bytes-v1` adaptation. `inputsVersion` and
+`[inputs].version` document the audited baseline only; `--plan` prints the matching
+`recipeVersion` beside the real `version`, and neither field gates the input. Their recipe entries
 are version-independent: only the workspace version string changes for a pure patch bump, and
-`<V>` in output names comes from the real input version. A real upstream change to any of the
-six front files' other bytes, the three `lib.rs` anchors, the `wasm-bindgen` lock edge, the
-toolchain/target config, fonts/licences or ABI needs a new audited data entry after an
-independent run — never a runtime fallback or a version guess. `binding/lite.rs` is the repository's own Engine v1 binding; `binding/io-adapter.json`
-holds only the exact anchors and small helper extraction shared by the audited `crates/io/src/lib.rs`.
+`<V>` in output names comes from the real input version. `recipeSha256` is SHA-256 of
+`compat.toml` with both `kitSha256` and `recipeSha256` lines replaced by `""`; the two
+`anchor*Sha256` values are SHA-256 of `binding/io-adapter.json`'s exact `import`/`export` edit
+`before` strings. All are recomputed at startup and recorded in the manifest/report. A real
+upstream change to any of the six front files' other bytes, the three `lib.rs` anchors, the
+`wasm-bindgen` lock edge, the toolchain/target config, fonts/licences or ABI needs a new audited
+data entry after an independent run — never a runtime fallback or a version guess.
+`binding/lite.rs` is the repository's own Engine v1 binding; `binding/io-adapter.json` holds only
+the exact anchors and small helper extraction shared by the audited `crates/io/src/lib.rs`.
 The product ZIP's `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `ATTRIBUTION.md` and two OFL texts
 come from the **input source** (root and `assets/fonts/`), never the kit's copies. Fixture
 provenance is in `fixtures/PROVENANCE.md` and `fixtures/SHA256SUMS`. The kit's own code and

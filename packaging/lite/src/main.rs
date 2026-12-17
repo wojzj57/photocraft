@@ -25,7 +25,9 @@ fn usage() -> String {
          usage: cargo run --locked --manifest-path <kit>/Cargo.toml -- [--source <source dir> --out <new dir>]\n\
          \x20                                                       [--verify-only <zip> [--source <dir>] [--require-report]]\n\
          \x20                                                       [--plan] [--offline] [--target-dir <dir>]\n\
-         --source is required for a build and --out must be new or empty; --verify-only needs no source.",
+         --source is required for a build and --out must be new or empty; --verify-only alone needs no\n\
+         source or report. With --source it strictly checks verification.json too (--require-report\n\
+         is then implied). Each single-value option may appear at most once.",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -49,19 +51,99 @@ fn args() -> Result<Args, String> {
             let v = raw.get(i + 1).ok_or_else(|| format!("{flag} needs an argument"))?;
             Ok(PathBuf::from(v))
         };
+        // Q-05: a duplicate single-value flag must not silently replace the earlier value.
+        let once = |set: bool, flag: &str| -> Result<(), String> { if set { Err(format!("duplicate option {flag}")) } else { Ok(()) } };
         match raw[i].as_str() {
-            "--source" => a.source = Some(next(i, "--source")?),
-            "--out" => a.out = Some(next(i, "--out")?),
-            "--verify-only" => a.verify_only = Some(next(i, "--verify-only")?),
-            "--require-report" => a.require_report = true,
-            "--plan" => a.plan = true,
-            "--offline" => a.offline = true,
-            "--target-dir" => a.target_dir = Some(next(i, "--target-dir")?),
+            "--source" => {
+                once(a.source.is_some(), "--source")?;
+                a.source = Some(next(i, "--source")?);
+            }
+            "--out" => {
+                once(a.out.is_some(), "--out")?;
+                a.out = Some(next(i, "--out")?);
+            }
+            "--verify-only" => {
+                once(a.verify_only.is_some(), "--verify-only")?;
+                a.verify_only = Some(next(i, "--verify-only")?);
+            }
+            "--require-report" => {
+                once(a.require_report, "--require-report")?;
+                a.require_report = true;
+            }
+            "--plan" => {
+                once(a.plan, "--plan")?;
+                a.plan = true;
+            }
+            "--offline" => {
+                once(a.offline, "--offline")?;
+                a.offline = true;
+            }
+            "--target-dir" => {
+                once(a.target_dir.is_some(), "--target-dir")?;
+                a.target_dir = Some(next(i, "--target-dir")?);
+            }
             other => return Err(format!("unknown option `{other}`\n{}", usage())),
         }
         i += if ["--require-report", "--plan", "--offline"].contains(&raw[i].as_str()) { 1 } else { 2 };
     }
     Ok(a)
+}
+
+/// A clean Git checkout's `.cargo/config.toml` front image (from HEAD blobs), or the audited
+/// source's own config. On Windows `core.autocrlf=true` the worktree copy is CRLF but the
+/// committed blob is LF; both spellings of the same audited config are accepted as a cwd,
+/// while any other parent configuration is still refused for the tool's own Cargo build.
+fn source_cargo_configs(a: &Args, compat: &Value) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if let Some(source) = a.source.as_deref().and_then(|s| absolute(s).ok()) {
+        if let Ok(data) = read(&source.join(".cargo/config.toml")) {
+            out.push(data);
+        }
+        if let Ok(head) = git_blob(&source, "HEAD:.cargo/config.toml") {
+            out.push(head);
+        }
+    }
+    if let Some(front) = compat["inputs"].as_array().and_then(|a| a.iter().find_map(|r| r["front"][".cargo/config.toml"].as_str())) {
+        // The declared front image is a hash, not the file's bytes: recover the LF spelling
+        // from the kit's own audited Cargo config. Both spellings are checked below.
+        if let Ok(data) = read(&kit::resource(".cargo/config.toml")) {
+            out.push(data);
+        }
+        let _ = front;
+    }
+    let mut variants = Vec::new();
+    for data in out {
+        if !variants.contains(&data) {
+            variants.push(data.clone());
+        }
+        let lf = data.iter().copied().filter(|&b| b != b'\r').collect::<Vec<u8>>();
+        let crlf = {
+            let mut v = Vec::with_capacity(data.len() * 2);
+            for &b in &lf {
+                if b == b'\n' {
+                    v.push(b'\r');
+                }
+                v.push(b);
+            }
+            v
+        };
+        for v in [lf, crlf] {
+            if !variants.contains(&v) {
+                variants.push(v);
+            }
+        }
+    }
+    variants
+}
+
+fn git_blob(source: &Path, spec: &str) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new("git")
+        .args(["--no-optional-locks", "--no-lazy-fetch", "-C"])
+        .arg(source)
+        .args(["show", spec])
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() { Ok(out.stdout) } else { Err("git show failed".into()) }
 }
 
 fn preflight(offline: bool) -> Result<Vec<Tool>, String> {
@@ -288,11 +370,11 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
     let mut sizes = compression(&stage, &cargo_wasm, &glue_wasm)?;
 
     // The ZIP's own hash is external (sidecar + verification.json), so there is no circular write.
-    let files = package::package_files(&stage, &copy, &src, &tools_value, kit_sha, compat["recipeSha256"].as_str().unwrap_or(""))?;
+    let recipe_sha = compat["recipeSha256"].as_str().ok_or("compat.toml lacks recipeSha256")?;
+    let files = package::package_files(&stage, &copy, &src, &tools_value, kit_sha, recipe_sha)?;
     let zip = package::zip_store(&files)?;
     let zip_info = json!({ "bytes": zip.len(), "sha256": digest(&zip) });
     sizes["zip"] = zip_info.clone();
-    let recipe_sha = compat["recipeSha256"].as_str().ok_or("compat.toml lacks recipeSha256")?;
     let rec = package::record(&package::RecordParts {
         source: &src,
         kit_sha,
@@ -346,6 +428,16 @@ fn main() {
             if a.plan || a.out.is_some() || a.target_dir.is_some() {
                 return Err("--verify-only cannot be combined with --plan, --out or --target-dir".into());
             }
+            // Q-05: strict CI verification must not inherit build-changing environment overrides.
+            // The kit's own ABI host is the only script run; no code or script from the external
+            // package is executed. The thin `xtask lite` forwarder calls this kit from inside
+            // the source checkout, whose `.cargo/config.toml` is a known audited front image.
+            if a.source.is_some() || a.require_report {
+                clean_environment()?;
+                if !source_cargo_configs(&a, &compat).iter().any(|c| clean_host_cargo_config(Some(c)).is_ok()) {
+                    return Err("parent Cargo configuration is not the audited source/front image".into());
+                }
+            }
             let v = package::verify_only(&absolute(zip)?, a.source.as_deref(), a.require_report, &compat)?;
             println!("{}", String::from_utf8_lossy(&json_pretty(&v)?).trim());
             return Ok(());
@@ -354,6 +446,8 @@ fn main() {
             return Err("--require-report is only meaningful with --verify-only".into());
         }
         if a.plan {
+            clean_environment()?;
+            clean_host_cargo_config(Some(&read(&absolute(a.source.as_deref().ok_or("--plan needs --source")?)?.join(".cargo/config.toml"))?))?;
             let source = a.source.as_deref().ok_or("--plan needs --source")?;
             let out = a.out.as_deref().unwrap_or(Path::new("."));
             let v = source::plan(source, out, &compat)?;
