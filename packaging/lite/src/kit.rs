@@ -83,13 +83,14 @@ fn blank_compat_lines(text: &str, keys: &[&str]) -> String {
         + if text.ends_with('\n') { "\n" } else { "" }
 }
 
-/// Verify the kit is complete, its fixture hashes are self-consistent and the exact
-/// adapter/binding/licence resources have the bytes the compiled-in recipe expects.
-pub fn check_kit(compat: &Value) -> Result<String, String> {
+/// `kitSha256` over exact file bytes supplied by the caller: one `<sha256>  <path>\n`
+/// line per `KIT_FILES` entry, in order, with `compat.toml`'s self-reference blanked.
+/// A copied kit read with `-text`/LF attributes must produce the same digest as the
+/// committed Git blobs, whatever line endings the local checkout happens to use.
+pub fn kit_digest(read_file: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<String, String> {
     let mut lines = Vec::new();
     for name in KIT_FILES {
-        let p = resource(name);
-        let data = read(&p).map_err(|e| format!("incomplete kit: {e}"))?;
+        let data = read_file(name)?;
         if *name == "compat.toml" {
             // `kitSha256` cannot hash itself; use the fixed empty placeholder for this one line.
             let text = String::from_utf8(data).map_err(|e| format!("compat.toml is not UTF-8: {e}"))?;
@@ -99,7 +100,13 @@ pub fn check_kit(compat: &Value) -> Result<String, String> {
             lines.push(format!("{}  {}\n", digest(&data), name));
         }
     }
-    let kit_sha = digest(lines.join("").as_bytes());
+    Ok(digest(lines.join("").as_bytes()))
+}
+
+/// Verify the kit is complete, its fixture hashes are self-consistent and the exact
+/// adapter/binding/licence resources have the bytes the compiled-in recipe expects.
+pub fn check_kit(compat: &Value) -> Result<String, String> {
+    let kit_sha = kit_digest(|name| read(&resource(name)).map_err(|e| format!("incomplete kit: {e}")))?;
     let expected = compat["kitSha256"].as_str().ok_or("compat.toml lacks kitSha256")?;
     if kit_sha != expected {
         return Err(format!(

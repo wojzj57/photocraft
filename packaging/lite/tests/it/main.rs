@@ -170,7 +170,12 @@ fn kit_recipe_and_resources_are_self_consistent() {
     // without --source needs them even from a clean cwd with no parent Cargo config.
     let front = compat["inputs"].as_array().unwrap().iter().find_map(|r| r["front"][".cargo/config.toml"].as_str()).unwrap();
     assert_eq!(support::digest(&fs::read(kit::resource("binding/cargo-config.toml")).unwrap()), front);
-    assert_eq!(fs::read_to_string(kit::resource("rustfmt.toml")).unwrap(), fs::read_to_string("../../rustfmt.toml").unwrap());
+    // The copied kit carries its own formatting configuration as exact LF bytes. Never
+    // read a file above the kit: an independent copy has no parent project to inherit from.
+    assert_eq!(
+        fs::read(kit::resource("rustfmt.toml")).unwrap(),
+        b"# Same style as the other craft apps (EffectCraft, FilmCraft): wide lines, compact small items.\nmax_width = 160\nuse_small_heuristics = \"Max\"\n"
+    );
     assert!(kit::KIT_FILES.contains(&"rustfmt.toml"));
     assert!(kit::KIT_FILES.contains(&"binding/cargo-config.toml"));
     let sums = fs::read_to_string(kit::resource("fixtures/SHA256SUMS")).unwrap();
