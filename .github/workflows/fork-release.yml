@@ -68,7 +68,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@1754016e67ca9b74dfa4cf4678b2ac3548e9840f
+    uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@88148a57ef09ef407d73c0f385e04cc7f4c2720a
 
   platforms:
     needs: [validate, credits]
@@ -76,7 +76,7 @@ jobs:
     permissions:
       contents: write
       packages: write
-    uses: storytold/craft-common-actions/.github/workflows/release.yml@1754016e67ca9b74dfa4cf4678b2ac3548e9840f
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@88148a57ef09ef407d73c0f385e04cc7f4c2720a
     with:
       dry-run: true
       app-name: photocraft
