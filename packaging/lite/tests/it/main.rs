@@ -189,11 +189,15 @@ fn kit_recipe_and_resources_are_self_consistent() {
 
 /// A CRLF-converted worktree must not change `--plan`'s Git source identity: the same
 /// audited HEAD blobs used by the build are the only acceptable input. A plain snapshot
-/// keeps its exact on-disk bytes. No source file is written by either path.
+/// keeps its exact on-disk bytes. No source file is written by either path. The kit's
+/// portable copy has no parent checkout, so this regression runs only in the product tree.
 #[test]
 fn git_plan_matches_head_blobs_and_snapshot_plan_keeps_worktree_bytes() {
     let compat = kit::load_compat().unwrap();
     let root = kit::kit_dir().join("../..");
+    if !root.join(".git").exists() {
+        return;
+    }
     let temp = std::env::temp_dir().join(format!("photocraft-lite-plan-it-{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp);
     fs::create_dir_all(&temp).unwrap();
