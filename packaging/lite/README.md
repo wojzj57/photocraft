@@ -1,90 +1,124 @@
-# PhotoCraft Lite — single-command product
+# Portable PhotoCraft Lite packaging kit
 
-Root entry (Windows and Unix, no bash required):
+Copy **this whole directory** into another project (for example `tools/pc-lite`). It is an
+independent Cargo workspace (`publish=false`, its own `Cargo.lock`) with the single packaging
+implementation, the Engine v1 binding, the exact compatibility recipe, offline Node verification
+hosts, legal fixtures, licences and instructions. Nothing outside this directory is needed:
+no PhotoCraft Fork clone, Git remote, GitHub, Orca, ag-psd checkout, Photoshop, preview, old
+package, machine-specific path or `xtask lite`.
 
-```sh
-cargo run --locked -p xtask --no-default-features -- lite
-```
-
-It preflights the fixed tools, builds the Lite WASM from this checkout, optimizes it, packages
-`dist/lite/photocraft-lite-<workspace version>.zip` plus a `.zip.sha256` sidecar (the sidecar
-checks only the ZIP file name), and writes `dist/lite/verification.json` — the machine-readable
-record of the automatic and independent acceptance checks. No publishing, pushing, tagging,
-branch work or workflow changes. The command refuses `PHOTOCRAFT_VERSION`,
-`PHOTOCRAFT_BUILD_SHA`, `PHOTOCRAFT_BUILD_DATE` and `RUSTFLAGS` overrides, and refuses a dirty
-working tree.
+Provide one trusted local PhotoCraft source directory and one external output directory.
 
 ```sh
-cargo run --locked -p xtask --no-default-features -- lite --plan
-cargo run --locked -p xtask --no-default-features -- lite --verify-only dist/lite/photocraft-lite-0.24.6.zip
-cargo run --locked -p xtask --no-default-features -- lite --out <empty directory>
+cargo +1.100.0 run --locked --manifest-path tools/pc-lite/Cargo.toml --target-dir ./host-cache -- --source "../sources/PhotoCraft 0.24.6" --out ./artifacts/lite
+cargo +1.100.0 run --locked --manifest-path tools/pc-lite/Cargo.toml --target-dir ./host-cache -- --verify-only ./artifacts/lite/photocraft-lite-0.24.6.zip
+cargo +1.100.0 run --locked --manifest-path tools/pc-lite/Cargo.toml --target-dir ./host-cache -- --verify-only ./artifacts/lite/photocraft-lite-0.24.6.zip --source "../sources/PhotoCraft 0.24.6" --require-report
+cargo +1.100.0 run --locked --manifest-path tools/pc-lite/Cargo.toml --target-dir ./host-cache -- --source "../sources/PhotoCraft 0.24.6" --out ./artifacts/lite --plan
 ```
 
-`--plan` prints the asset operation table without writing. `--verify-only` re-checks an existing
-ZIP offline: sidecar, ZIP CRCs/paths, SHA256SUMS, manifest and the final module's ABI through
-Node. `--out` must name an empty directory (the default `dist/lite` is reused for re-runs).
+PowerShell runs each line as one command; check `$LASTEXITCODE`. `--source` is the source root,
+`--out` a new or empty directory outside the kit and source, `--target-dir` only the kit's own
+build cache. `--plan` prints the selected recipe, tools and output without creating a build copy
+or writing outputs. Add `--offline` to force offline product compilation after warming caches.
+`--verify-only` needs no source; with `--source` and `--require-report` it is the stricter CI form.
 
-## Fixed tools and installation
+Windows `core.autocrlf=true` is supported: `.gitattributes` fixes the kit's text resources to LF
+and the tool verifies every hashed resource at startup. A snapshot export must come from
+`git archive`/`cat-file` blobs, not a CRLF-converted working-tree copy.
 
-| Tool | Fixed version | Install |
-| --- | --- | --- |
-| Rust + cargo | `1.100.0` (`rust-toolchain.toml`) | `rustup toolchain install 1.100.0` |
-| target | `wasm32-unknown-unknown` | `rustup target add wasm32-unknown-unknown --toolchain 1.100.0` |
-| wasm-bindgen-cli | `0.2.130` (matches `Cargo.lock`) | `cargo install wasm-bindgen-cli --version 0.2.130 --locked` |
-| wasm-opt (Binaryen) | `version 123` | Binaryen 123 release, put `wasm-opt` on `PATH` |
-| Node.js | offline verification host only | any installed Node with `zlib.brotliCompressSync`; record its version in `verification.json` |
-| trunk | `0.21.14` (CI pin) | needed only for the independent same-commit full-Web comparison; the root command reports the comparison as unavailable when trunk is missing |
+## What the first command does
 
-A mismatch or missing tool fails with the exact install command, never a silent `latest`.
-Tool preflight is separate from product downloads: the command never fetches a tool or a fixture.
-The first build needs Cargo's crate cache (the workspace `Cargo.lock` is committed); no network
-access is required by the command itself.
+1. Checks the fixed tool list (`tools.toml`), rejects environment overrides that would change the
+   product build, rejects a parent `.cargo/config.toml`, and validates the kit's own resources
+   and fixture hashes.
+2. In an exclusive private temporary area, takes a read-only byte-exact source snapshot: for a
+   Git root, `ls-tree -rz` + `cat-file --batch` blobs (never the CRLF worktree), clean status and
+   a stable HEAD/tree; for a directory without `.git`, an audited full enumeration. No parent
+   Git repository is consulted. Input changes during the read abort the run.
+3. Matches exactly one audited `compat.toml` recipe by the six-file front image, two anchor
+   images, lock and TOML layout. Whole-tree content hashes and commit/tree identities are
+   **recorded** in `source` and `packager`, not used as everyday gates; unrelated README/docs
+   changes therefore do not block a structurally compatible build.
+4. Applies the same `io-bytes-v1` recipe to **only six paths** in the private copy, with unique
+   exact anchors, verified before/after images and no broad text replacement: root profile,
+   `crates/io/Cargo.toml` feature/target dep, one `Cargo.lock` dependency edge, exclusive
+   `crates/io/build.rs` and `crates/io/src/lite.rs`, and three exact `lib.rs` anchor edits.
+   Unknown conflicts fail. Nothing is written to the input source.
+5. Builds one cdylib from the private copy (`cargo rustc --locked ... -- --cfg
+   photocraft_lite_entry`), binds web ESM glue with wasm-bindgen 0.2.130, optimizes with
+   wasm-opt `-Oz`, runs ABI, compression and offline behaviour hosts, then builds a canonical
+   store-only ZIP, external `.zip.sha256` sidecar and `verification.json`. Results move to
+   `--out` only after a full read-back; the private area is released.
 
-## What the command builds
-
-```text
-cargo rustc --locked -p photocraft-io --lib --crate-type cdylib \
-  --target wasm32-unknown-unknown --profile lite --features lite-bindings \
-  --message-format=json --target-dir <dist/lite/.target> -- --cfg photocraft_lite_entry
-wasm-bindgen <compiler-artifact> --target web --out-name ag-psd-photocraft --out-dir <stage>
-wasm-opt <stage>/ag-psd-photocraft_bg.wasm -Oz --enable-bulk-memory \
-  --enable-nontrapping-float-to-int --enable-sign-ext --enable-multivalue \
-  --enable-reference-types --strip-debug --strip-producers -o <stage>/final.wasm
-```
-
-Only `final.wasm` is shipped, under `ag-psd-photocraft_bg.wasm`; intermediates stay in the
-private stage. The `--out-name` is fixed by the real consumer's import namespace
-`./ag-psd-photocraft_bg.js`. The complete Web app (`wasm-release` profile, `heif` feature,
-`trunk build --release`) is never modified and never carries the `engine_render_png` Lite marker.
+Output: `photocraft-lite-<V>.zip`, `photocraft-lite-<V>.zip.sha256`, `verification.json`. `<V>`
+comes only from the input's `[workspace.package] version`. Same-version packages from different
+sources go to different `--out` directories; an existing non-empty output is refused.
 
 ## Verification boundary
 
-Automatic: tool preflight, clean-tree check, isolated cdylib build, generated glue/types,
-optimized final ABI (imports, exports, externref table length, interface/Engine versions),
-generated-glue `initSync` and async init, seven local legal PSD samples' PNG bytes and decoded
-RGBA, font/text/visibility/error/disable behaviour, gzip/Brotli round-trip, ZIP hashes and
-manifest. Everything is recorded in `dist/lite/verification.json` and the package's
-`manifest.json`.
+`verification.json` is written only when the automatic checks are non-empty, complete and entirely
+passing: `verification.summary.total > 0`, `total == passed == checks.length`, `failed == 0`,
+`errors == []`, every `check.pass === true`, plus cross-checks of `artifacts.wasm.sha256` against
+this build's final WASM and ABI interface/Engine/arity/externref values. A nonzero host exit
+aborts the command. It records the seven synthetic sample pairs' PNG bytes and decoded RGBA,
+text bounds, visibility and changed-pixel relations, font registration and **real isolation**
+with an OFL-derived non-built-in family, damaged-input errors, reuse and `disable()`. The static
+reference PNGs are regression fixtures, not a same-commit full-Web comparison.
 
-`verification.json` is written only when every automatic step succeeds: fixed tool preflight, a
-clean tree with no version/`RUSTFLAGS` overrides, isolated `cargo rustc`, generated glue/types,
-`wasm-opt`, final ABI, `initSync`/async init, seven fixtures' PNG bytes and RGBA, font/text/
-visibility/error/disable behaviour, gzip/Brotli round-trip, and the ZIP's `SHA256SUMS` fixed
-point. Its success condition is `verification.summary = {total: 46, passed: 46, failed: 0}` and
-`verification.errors = []`; a nonzero host exit aborts the command instead of writing a record.
-`acceptance.automatic` lists the steps; `acceptance.independent` lists what the root command does
-**not** claim.
+`--verify-only` checks the external sidecar, the canonical ZIP byte format (duplicates, extra
+entries, path traversal, CRC, central directory, tail data), the exact 13-file whitelist,
+`SHA256SUMS` in both directions, manifest schema/version/product/recipe, final WASM hash and the
+ABI through Node. It **does not** replay the seven fixtures, prove the publisher's identity or
+confirm a same-commit full-Web comparison; it reports `scope` accordingly. With `--source` and
+`--require-report` it additionally binds `verification.json` to the ZIP/manifest (hash, version,
+head/tree, source/packager, kit/recipe and a passing acceptance set) and to the original source's
+content/lock digests. Integrity of a self-consistent package is not proof of a trusted external
+digest: the sidecar/report must come from the publisher's own channel.
 
-Required tool versions: rustc/cargo `1.100.0`, wasm-bindgen-cli `0.2.130`, wasm-opt
-`version 123`, and a Node.js with `WebAssembly`, `zlib.brotliCompressSync` and ES modules (tested
-with `v24.22.1`). Exact installed version strings are recorded in `acceptance.tools` and in the
-package's `manifest.json`. `--verify-only` performs no tool preflight other than Node.
+Independent, explicitly not claimed: unadapted same-commit full-Web PNG/RGBA comparison through
+the real consumer, isolated real `ag-psd` consumer test, the product's `cargo test`/clippy/
+layers/wasm/test-corpus checks, a second-platform clean rebuild, and publisher/release
+eligibility. `acceptance.independent` lists these.
 
-Independent (not silently claimed as passing): the same-commit complete Web build and its
-PNG/RGBA comparison, the real `ag-psd` consumer at
-`28abc4eda40322866b55efbfd4f17d4e26c61f5e`, the workspace's `cargo test`/clippy/layers/wasm/
-test-corpus checks, and a clean-checkout repeat build on another platform. The root command
-lists these explicitly under `acceptance.independent`.
+## Fixed tools and install
 
-Node scripts here (`verify.mjs`, `compress.mjs`, `abi.mjs`) are offline test/verification hosts
-and ZIP/compression helpers, not product runtime code or handwritten JS in an app.
+| Tool | Fixed version | Install |
+| --- | --- | --- |
+| Rust + cargo | `1.100.0` | `rustup toolchain install 1.100.0` |
+| target | `wasm32-unknown-unknown` | `rustup target add wasm32-unknown-unknown --toolchain 1.100.0` |
+| wasm-bindgen-cli | `0.2.130` | `cargo install wasm-bindgen-cli --version 0.2.130 --locked` |
+| wasm-opt (Binaryen) | `version 123` | Binaryen 123 release, put `wasm-opt` on `PATH` |
+| Node.js | >= 22 (tested `v24.22.1`) | any Node with `WebAssembly`, `zlib.brotliCompressSync`, ES modules |
+| Git | >= 2.40 (tested `2.51.0.windows.1`) | only for Git-mode source identification |
+
+A missing/mismatched tool fails with its install hint, never a silent `latest`. The kit never
+downloads a tool, fixture or product source at runtime.
+
+### Offline warm-up (optional)
+
+The first `cargo run --locked` may download the kit's own 41 locked crates. The product's lock has
+Git-pinned dependencies; a cold runner cannot build offline with only a source tree. In a trusted
+environment, warm both caches with `cargo fetch --locked --manifest-path <kit>/Cargo.toml` and
+`cargo fetch --locked --manifest-path <source>/Cargo.toml`, or use `cargo vendor` with a reviewed
+source replacement at an independent location. Different Git pins need separate preparation.
+Then `--offline` forces `--offline --locked` for the product build; a cache miss reports the
+target and lock digest instead of falling back to `latest`. No other working tree needs to be
+modified.
+
+## Recipes, licences and clean-room boundary
+
+`compat.toml` currently registers two audited `0.24.6` layouts: the official v0.24.6 source and
+the pre-Lite Fork shape. Both use the same exact `io-bytes-v1` adaptation. A new supported
+version is an audited data entry after an independent run, not a runtime fallback or a version
+guess. `binding/lite.rs` is the repository's own Engine v1 binding; `binding/io-adapter.json`
+holds only the exact anchors and small helper extraction shared by the audited `crates/io/src/lib.rs`.
+The product ZIP's `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `ATTRIBUTION.md` and two OFL texts
+come from the **input source** (root and `assets/fonts/`), never the kit's copies. Fixture
+provenance is in `fixtures/PROVENANCE.md` and `fixtures/SHA256SUMS`. The kit's own code and
+licences are described in `ATTRIBUTION.md`.
+
+The kit records actual source kind, commit/tree (or `null` for a snapshot), content/lock digests,
+tool versions and adaptation hashes. It does not forge a Git identity, treat a public package as
+an official release, or grant Fork CI/release qualification; those remain with the calling
+publisher's independent checks. Node `*.mjs` files are offline test/verification hosts and
+compression helpers, not product runtime code.

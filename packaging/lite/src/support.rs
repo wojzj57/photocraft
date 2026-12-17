@@ -1,0 +1,229 @@
+//! Shared, side-effect-free helpers: hashes, files, exact commands and tool-string parsing.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use sha2::{Digest, Sha256};
+
+pub fn digest(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex(&h.finalize())
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+pub fn read(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+pub fn write(path: &Path, data: &[u8]) -> Result<(), String> {
+    fs::write(path, data).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Absolute, lexically normalized path (no symlink resolution: callers check for links).
+pub fn absolute(path: &Path) -> Result<PathBuf, String> {
+    let base = if path.is_absolute() { PathBuf::new() } else { std::env::current_dir().map_err(|e| format!("current_dir: {e}"))? };
+    let joined = base.join(path);
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return Err(format!("path escapes its root: {}", path.display()));
+                }
+            }
+            std::path::Component::Normal(n) => out.push(n),
+        }
+    }
+    Ok(out)
+}
+
+/// Reject links/junctions: `symlink_metadata` reports reparse points on Windows too.
+pub fn plain_dir(path: &Path) -> Result<(), String> {
+    let m = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !m.is_dir() {
+        return Err(format!("not a plain directory: {}", path.display()));
+    }
+    #[cfg(windows)]
+    if m.file_type().is_symlink() {
+        return Err(format!("directory is a link/junction: {}", path.display()));
+    }
+    Ok(())
+}
+
+/// True when `child` is `parent` or is inside it (lexical, absolute paths).
+pub fn inside(child: &Path, parent: &Path) -> bool {
+    child == parent || child.starts_with(parent)
+}
+
+/// Reject overlapping paths in both directions (including equality).
+pub fn overlaps(a: &Path, b: &Path) -> bool {
+    inside(a, b) || inside(b, a)
+}
+
+pub fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for candidate in [dir.join(name), dir.join(format!("{name}.exe"))] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn exec(cmd: &mut Command, what: &str) -> Result<(), String> {
+    eprintln!("$ {what}");
+    let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
+}
+
+pub fn output(cmd: &mut Command, what: &str) -> Result<Vec<u8>, String> {
+    eprintln!("$ {what}");
+    let out = cmd.output().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
+    if out.status.success() { Ok(out.stdout) } else { Err(format!("{what}: exited with {}\n{}", out.status, String::from_utf8_lossy(&out.stderr))) }
+}
+
+/// A command that pipes bytes to stdin and captures stdout.
+pub fn stdin_output(cmd: &mut Command, data: &[u8], what: &str) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    eprintln!("$ {what}");
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
+    child.stdin.as_mut().ok_or("no stdin")?.write_all(data).map_err(|e| format!("{what}: stdin: {e}"))?;
+    let out = child.wait_with_output().map_err(|e| format!("{what}: {e}"))?;
+    if out.status.success() { Ok(out.stdout) } else { Err(format!("{what}: exited with {}\n{}", out.status, String::from_utf8_lossy(&out.stderr))) }
+}
+
+/// Content SHA-256 of a directory tree: one `sha256  relative/path\n` line per regular file,
+/// UTF-8 byte-sorted paths with forward slashes, then the hash of all concatenated lines.
+/// No CRLF conversion, no BOM, no directory entries. Links and special files are errors.
+/// One content-hashed regular file: relative path, bytes, hex digest.
+pub type FileItem = (String, Vec<u8>, String);
+pub type TreeDigest = (usize, u64, String, Vec<FileItem>);
+
+pub fn content_sha(dir: &Path) -> Result<TreeDigest, String> {
+    let mut items: Vec<FileItem> = Vec::new();
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<FileItem>) -> Result<(), String> {
+        let mut names: Vec<_> =
+            fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?.map(|e| e.map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
+        names.sort_by_key(|e| e.file_name());
+        for e in names {
+            let name = e.file_name();
+            let name = name.to_str().ok_or_else(|| format!("non-UTF-8 path in {}", dir.display()))?;
+            if name.contains('\\') || name.contains('/') || name == "." || name == ".." {
+                return Err(format!("ambiguous path component {name:?}"));
+            }
+            let r = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
+            let p = dir.join(name);
+            let m = fs::symlink_metadata(&p).map_err(|e| format!("stat {}: {e}", p.display()))?;
+            if m.is_dir() {
+                walk(&p, &r, out)?;
+            } else if m.is_file() {
+                let data = read(&p)?;
+                out.push((r, data.clone(), digest(&data)));
+            } else {
+                return Err(format!("unsupported special file or link: {r}"));
+            }
+        }
+        Ok(())
+    }
+    walk(dir, "", &mut items)?;
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    // Case-folding collisions would be ambiguous on Windows checkouts.
+    for pair in items.windows(2) {
+        if pair[0].0.eq_ignore_ascii_case(&pair[1].0) && pair[0].0 != pair[1].0 {
+            return Err(format!("case-fold collision: {} vs {}", pair[0].0, pair[1].0));
+        }
+    }
+    let mut lines = String::new();
+    let mut bytes = 0u64;
+    for (r, data, hash) in &items {
+        lines.push_str(hash);
+        lines.push_str("  ");
+        lines.push_str(r);
+        lines.push('\n');
+        bytes += data.len() as u64;
+    }
+    let all = digest(lines.as_bytes());
+    Ok((items.len(), bytes, all, items))
+}
+
+pub fn json_pretty(v: &serde_json::Value) -> Result<Vec<u8>, String> {
+    let mut s = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?.into_bytes();
+    s.push(b'\n');
+    Ok(s)
+}
+
+/// Refuse environment overrides that would change the product build or its identity.
+pub fn clean_environment() -> Result<(), String> {
+    for var in [
+        "PHOTOCRAFT_VERSION",
+        "PHOTOCRAFT_BUILD_SHA",
+        "PHOTOCRAFT_BUILD_DATE",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "NODE_OPTIONS",
+    ] {
+        if std::env::var_os(var).is_some() {
+            return Err(format!("{var} must not be set: it can change the isolated product build"));
+        }
+    }
+    for (k, _) in std::env::vars() {
+        if k.starts_with("CARGO_PROFILE_LITE_") {
+            return Err(format!("{k} must not be set: it overrides the isolated lite profile"));
+        }
+    }
+    Ok(())
+}
+
+/// Reject a parent project's `.cargo/config.toml` from the tool's invocation directory.
+pub fn clean_host_cargo_config() -> Result<(), String> {
+    let mut dir = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
+    loop {
+        let p = dir.join(".cargo/config.toml");
+        if p.exists() {
+            return Err(format!("parent Cargo configuration would affect the tool build: {}", p.display()));
+        }
+        if !dir.pop() {
+            return Ok(());
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Tool {
+    pub name: &'static str,
+    pub path: PathBuf,
+    pub version: String,
+}
+
+pub fn tool(name: &'static str, version_arg: &[&str], expected: &str, hint: &str) -> Result<Tool, String> {
+    let out = Command::new(name).args(version_arg).output().map_err(|e| format!("{name} is required but could not run: {e}\ninstall: {hint}"))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() || !text.contains(expected) {
+        return Err(format!("{name} version mismatch: expected {expected:?}, got {:?}\ninstall: {hint}", text.trim()));
+    }
+    let path = which(name).ok_or_else(|| format!("{name} not found on PATH\ninstall: {hint}"))?;
+    Ok(Tool { name, path, version: text.trim().lines().next().unwrap_or("").to_string() })
+}
+
+/// Turn tool versions into a JSON object.
+pub fn tools_value(tools: &[Tool]) -> serde_json::Value {
+    serde_json::Value::Object(tools.iter().map(|t| (t.name.to_string(), serde_json::Value::String(t.version.clone()))).collect())
+}

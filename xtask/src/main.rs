@@ -12,7 +12,6 @@ mod corpus_pins;
 mod i18n_report;
 mod ico;
 mod layers;
-mod lite;
 mod panel_commands;
 mod perf;
 mod pinned;
@@ -95,7 +94,7 @@ fn main() -> ExitCode {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     let result = match args.first().map(String::as_str) {
         Some("layers") => cmd_layers(),
-        Some("lite") => lite::run(&rest),
+        Some("lite") => cmd_lite(&rest),
         Some("egui-fork") => cmd_egui_fork(),
         Some("panel-commands") => panel_commands::run(&root()),
         Some("test-binaries") => test_binaries::run(&root()),
@@ -126,6 +125,38 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The old Fork-local entry is only a thin forwarder to the portable kit's one implementation.
+/// It supplies this checkout as `--source` and the historical `dist/lite` output directory as
+/// `--out`; all packaging, adaptation and verification rules live in `packaging/lite/`.
+fn cmd_lite(rest: &[&str]) -> Result<(), String> {
+    let kit = root().join("packaging/lite/Cargo.toml");
+    if !kit.is_file() {
+        return Err(format!("portable Lite kit missing: {}", kit.display()));
+    }
+    let mut cmd = cargo();
+    cmd.args(["run", "--locked", "-q", "--manifest-path"]).arg(&kit).arg("--");
+    if rest.iter().any(|a| *a == "--verify-only" || *a == "--plan") {
+        cmd.args(rest);
+    } else {
+        let mut out = root().join("dist/lite");
+        let mut i = 0;
+        while i < rest.len() {
+            if rest[i] == "--out" {
+                i += 1;
+                out = PathBuf::from(rest.get(i).ok_or("--out needs a directory")?);
+            } else if rest[i] == "--offline" {
+                cmd.arg("--offline");
+            } else {
+                return Err(format!("unknown lite option `{}`", rest[i]));
+            }
+            i += 1;
+        }
+        cmd.args(["--source"]).arg(&root()).args(["--out"]).arg(&out);
+    }
+    let status = cmd.status().map_err(|e| format!("portable Lite kit: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("portable Lite kit exited with {status}")) }
 }
 
 /// Workspace root (parent of the xtask crate).

@@ -12,9 +12,12 @@ const args = process.argv.slice(2);
 const opt = (name, fallback) => { const i = args.indexOf(name); return i < 0 ? fallback : args[i + 1]; };
 const stage = path.resolve(opt('--stage', '.'));
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-const workspace = path.resolve(scriptDir, '..', '..');
-const samples = path.resolve(opt('--samples', path.join(scriptDir, 'fixtures')));
-const fontDir = path.resolve(opt('--fonts', path.join(workspace, 'assets', 'fonts')));
+// --samples and --fonts are mandatory explicit paths: the kit never guesses a parent project.
+const samples = opt('--samples');
+const fontDir = opt('--fonts');
+if (!samples || !fontDir) throw new Error('verify.mjs requires --stage, --samples and --fonts');
+const samplesDir = path.resolve(samples);
+const fontsDir = path.resolve(fontDir);
 const sha = b => crypto.createHash('sha256').update(b).digest('hex');
 const out = { checks: [], errors: [] };
 const ok = (name, pass, detail) => {
@@ -104,7 +107,7 @@ for (const f of ['Inter', 'inter', 'Arial', 'ZZZ-nonexistent']) out.fonts.builti
 ok('built-in font set (Inter, unknown families)', out.fonts.builtin.Inter === true && out.fonts.builtin.inter === true && out.fonts.builtin.Arial === false && out.fonts.builtin['ZZZ-nonexistent'] === false, out.fonts.builtin);
 out.fonts.registration = {};
 for (const f of fonts) {
-  const bytes = fs.readFileSync(path.join(fontDir, f));
+  const bytes = fs.readFileSync(path.join(fontsDir, f));
   const families = JSON.parse(engine.register_font(bytes));
   out.fonts.registration[f] = { sha256: sha(bytes), bytes: bytes.length, families, allPresent: families.length > 0 && families.every(x => engine.has_font(x)) };
   ok(`register_font(${f}) returns non-empty families`, out.fonts.registration[f].allPresent, out.fonts.registration[f]);
@@ -113,17 +116,38 @@ const other = new glue.Engine();
 out.fonts.secondEngine = { Inter: other.has_font('Inter'), Arial: other.has_font('Arial') };
 ok('a second Engine has its own built-in set', out.fonts.secondEngine.Inter === true);
 
+// --- F-03: real isolation with a non-built-in family -----------------------
+// The four input TTFs all name built-in families, so `other.has_font('Inter')` above cannot
+// distinguish isolation from global state. This OFL-derived TTF has a unique family name.
+const probeBytes = fs.readFileSync(path.join(samplesDir, 'PCLite-Isolated.ttf'));
+const probeFamilies = JSON.parse(engine.register_font(probeBytes));
+const probe = probeFamilies[0];
+out.fonts.isolation = {
+  sha256: sha(probeBytes), bytes: probeBytes.length, families: probeFamilies,
+  firstHas: typeof probe === 'string' && engine.has_font(probe),
+  secondHas: typeof probe === 'string' && other.has_font(probe),
+};
+ok('non-built-in font probe registered on one Engine only',
+  typeof probe === 'string' && out.fonts.isolation.firstHas === true && out.fonts.isolation.secondHas === false,
+  out.fonts.isolation);
+let probeError = null;
+try { engine.render_png(Buffer.from([1, 2, 3, 4, 5, 6, 7, 8])); } catch (e) { probeError = typeof e === 'string' ? e : e.message; }
+out.fonts.isolation.ordinaryError = probeError;
+ok('ordinary import error on the registered Engine is reported', probeError !== null, { message: probeError });
+ok('font isolation survives an ordinary error',
+  engine.has_font(probe) === true && other.has_font(probe) === false, out.fonts.isolation);
+
 // --- seven samples: PNG bytes + RGBA + text -------------------------------
 out.samples = {};
 out.renders = {};
-const haveSamples = names.every(n => fs.existsSync(path.join(samples, `${n}.psd`)) && fs.existsSync(path.join(samples, `${n}.png`)));
+const haveSamples = names.every(n => fs.existsSync(path.join(samplesDir, `${n}.psd`)) && fs.existsSync(path.join(samplesDir, `${n}.png`)));
 if (!haveSamples) {
   ok('local legal sample fixtures available', false, { samples, hint: 'run with --samples <dir containing *.psd and reference *.png>' });
 } else {
-  ok('local legal sample fixtures available', true, { samples });
+  ok('local legal sample fixtures available', true, { samples: samplesDir });
   for (const n of names) {
-    const psd = fs.readFileSync(path.join(samples, `${n}.psd`));
-    const ref = fs.readFileSync(path.join(samples, `${n}.png`));
+    const psd = fs.readFileSync(path.join(samplesDir, `${n}.psd`));
+    const ref = fs.readFileSync(path.join(samplesDir, `${n}.png`));
     let png;
     try { png = Buffer.from(engine.render_png(psd)); }
     catch (e) { ok(`render_png(${n})`, false, String(e)); continue; }
@@ -141,7 +165,7 @@ if (!haveSamples) {
   }
   // blue/red visibility, OLD/NEW redraw
   for (const n of ['blue', 'red']) {
-    const d = decodePng(Buffer.from(engine.render_png(fs.readFileSync(path.join(samples, `${n}.psd`)))));
+    const d = decodePng(Buffer.from(engine.render_png(fs.readFileSync(path.join(samplesDir, `${n}.psd`)))));
     let opaque = 0, sum = [0, 0, 0];
     for (let i = 0; i < d.rgba.length; i += 4) if (d.rgba[i + 3] > 0) { opaque++; sum[0] += d.rgba[i]; sum[1] += d.rgba[i + 1]; sum[2] += d.rgba[i + 2]; }
     out.renders[n].opaquePixels = opaque;
@@ -151,8 +175,8 @@ if (!haveSamples) {
     out.renders.blue.meanRgb[2] > out.renders.blue.meanRgb[0] && out.renders.red.meanRgb[0] > out.renders.red.meanRgb[1]
     && out.renders.blue.rgbaSha256 !== out.renders.red.rgbaSha256,
     { blue: out.renders.blue.meanRgb, red: out.renders.red.meanRgb });
-  const a = decodePng(Buffer.from(engine.render_png(fs.readFileSync(path.join(samples, 'OLD.psd')))));
-  const b = decodePng(Buffer.from(engine.render_png(fs.readFileSync(path.join(samples, 'NEW.psd')))));
+  const a = decodePng(Buffer.from(engine.render_png(fs.readFileSync(path.join(samplesDir, 'OLD.psd')))));
+  const b = decodePng(Buffer.from(engine.render_png(fs.readFileSync(path.join(samplesDir, 'NEW.psd')))));
   let changed = 0;
   for (let i = 0; i < a.rgba.length; i += 4) if (a.rgba[i] !== b.rgba[i] || a.rgba[i+1] !== b.rgba[i+1] || a.rgba[i+2] !== b.rgba[i+2] || a.rgba[i+3] !== b.rgba[i+3]) changed++;
   out.changedTextPixels = changed;
@@ -161,7 +185,7 @@ if (!haveSamples) {
 
 // --- error / damaged input behaviour --------------------------------------
 out.damagedInputs = [];
-const realPsd = haveSamples ? fs.readFileSync(path.join(samples, 'blue.psd')) : Buffer.from([0x38, 0x42, 0x50, 0x53]);
+const realPsd = haveSamples ? fs.readFileSync(path.join(samplesDir, 'blue.psd')) : Buffer.from([0x38, 0x42, 0x50, 0x53]);
 for (const [label, bad] of [
   ['truncated 11 bytes', realPsd.subarray(0, 11)],
   ['truncated 7 bytes', realPsd.subarray(0, 7)],
@@ -182,7 +206,7 @@ for (const [label, bad] of [
 if (haveSamples) {
   try {
     const png = Buffer.from(engine.render_png(realPsd));
-    ok('Engine reusable after ordinary errors', png.equals(fs.readFileSync(path.join(samples, 'blue.png'))));
+    ok('Engine reusable after ordinary errors', png.equals(fs.readFileSync(path.join(samplesDir, 'blue.png'))));
   } catch (e) { ok('Engine reusable after ordinary errors', false, String(e)); }
 }
 const disabled = new glue.Engine();

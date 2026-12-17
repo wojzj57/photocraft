@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "photocraft-lite-packager"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "photocraft-lite-packager"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "=1.0.154"
+toml = "=1.1.8"
+sha2 = "=0.10.9"
+tempfile = "=3.27.0"

@@ -300,17 +300,6 @@ strip = "debuginfo"
 [profile.wasm-release.package."*"]
 opt-level = "s"
 
-# The PhotoCraft Lite WASM entry (`cargo xtask lite`). A single crate is linked on its own, so
-# fat LTO fits; wasm-bindgen + wasm-opt finish the product. `wasm-release` (the complete editor)
-# stays as it is.
-[profile.lite]
-inherits = "release"
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
-strip = "debuginfo"
-panic = "abort"
-
 # Decoding and rasterizing keep their speed.
 [profile.wasm-release.package.craft-image-codecs]
 opt-level = "s"
