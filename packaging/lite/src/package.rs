@@ -442,22 +442,27 @@ fn bind_source(source: &Path, manifest: &Value, v: &Value, compat: &Value) -> Re
     // on --source: never enumerate .git internals, ignored/untracked files or a CRLF
     // worktree. The Git command itself rejects a dirty tree before and after the read.
     let is_git = source.join(".git").exists();
-    let (content, items) = if is_git {
+    let (content, items, version, lock) = if is_git {
         let (head, tree, content, items) = crate::source::git_tree_digest_items(&source)?;
         if ms["kind"] != "git" || rs["kind"] != "git" || ms["commit"] != head || ms["tree"] != tree {
             return Err("package/report is not a Git package for this commit/tree".into());
         }
-        (content, items)
+        let get = |p: &str| -> Result<Vec<u8>, String> {
+            items.iter().find(|(r, _, _)| r == p).map(|(_, d, _)| d.clone()).ok_or_else(|| format!("HEAD tree lacks {p}"))
+        };
+        let version = crate::source::toml_version_bytes(&get("Cargo.toml")?)?;
+        let lock = digest(&get("Cargo.lock")?);
+        (content, items, version, lock)
     } else {
         if ms["kind"] != "snapshot" || rs["kind"] != "snapshot" || !ms["commit"].is_null() || !ms["tree"].is_null() {
             return Err("package/report is not a snapshot package".into());
         }
         let (_, _, content, items) = crate::support::content_sha(&source)?;
-        (content, items)
+        let version = crate::source::toml_version(&source)?;
+        let lock = digest(&read(&source.join("Cargo.lock"))?);
+        (content, items, version, lock)
     };
-    let version = crate::source::toml_version(&source)?;
     let (six, _) = crate::source::six_sha(&items, &version)?;
-    let lock = digest(&read(&source.join("Cargo.lock"))?);
     let _ = crate::source::recipe(compat, &six, &content, &lock)?;
     if ms["contentSha256"] != content || rs["contentSha256"] != content || ms["lockSha256"] != lock || rs["lockSha256"] != lock {
         return Err("package/report content or lock digest does not match --source".into());

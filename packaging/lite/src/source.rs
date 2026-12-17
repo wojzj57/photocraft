@@ -311,6 +311,14 @@ pub fn toml_version(root: &Path) -> Result<String, String> {
     v["workspace"]["package"]["version"].as_str().map(str::to_string).ok_or("no [workspace.package] version in the source Cargo.toml".into())
 }
 
+/// The real version for `--source` binding: Git-mode callers pass the exact HEAD-tree
+/// Cargo.toml bytes so a `core.autocrlf=true` worktree cannot change the value.
+pub fn toml_version_bytes(data: &[u8]) -> Result<String, String> {
+    let text = String::from_utf8(data.to_vec()).map_err(|e| format!("Cargo.toml is not UTF-8: {e}"))?;
+    let v: toml::Value = toml::from_str(&text).map_err(|e| format!("parse Cargo.toml: {e}"))?;
+    v["workspace"]["package"]["version"].as_str().map(str::to_string).ok_or("no [workspace.package] version in the source Cargo.toml".into())
+}
+
 /// The workspace version's one line in root Cargo.toml and the matching version lines in
 /// every local (source-less) `[[package]]` block of Cargo.lock are normalized to a fixed
 /// placeholder. A pure patch-version bump therefore gives the same structural front image;
