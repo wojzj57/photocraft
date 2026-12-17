@@ -153,7 +153,7 @@ fn cmd_lite(rest: &[&str]) -> Result<(), String> {
             }
             i += 1;
         }
-        cmd.args(["--source"]).arg(&root()).args(["--out"]).arg(&out);
+        cmd.args(["--source"]).arg(root()).args(["--out"]).arg(&out);
     }
     let status = cmd.status().map_err(|e| format!("portable Lite kit: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("portable Lite kit exited with {status}")) }
