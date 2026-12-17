@@ -233,8 +233,6 @@ fn package_files(
     head: &str,
     tree: &str,
     tools: &Value,
-    sizes: &Value,
-    verification: &Value,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let root = root();
     let dir = format!("photocraft-lite-{version}");
@@ -263,10 +261,8 @@ fn package_files(
         "limits": { "import": "PSD bytes only", "export": "flat PNG only", "renderer": "CPU", "gui": false },
         "source": { "commit": head, "tree": tree, "workspace": "Cargo.toml [workspace.package]" },
         "tools": tools,
-        "sizes": sizes,
     });
     put(&mut files, &dir, "manifest.json", format!("{}\n", serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?).into_bytes());
-    put(&mut files, &dir, "verification.json", format!("{}\n", serde_json::to_string_pretty(verification).map_err(|e| e.to_string())?).into_bytes());
     // SHA256SUMS covers every regular file except itself.
     let mut sums = String::new();
     for (name, data) in &files {
@@ -500,27 +496,50 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
 
     // 4. Compression data (gzip level 9 without timestamp, Brotli q11/lgwin24) via Node zlib,
     //    plus the ZIP sidecar and verification records.
-    let mut sizes = write_compression(&stage, &cargo_wasm, &glue_wasm)?;
+    let sizes = write_compression(&stage, &cargo_wasm, &glue_wasm)?;
     let abi = abi_stage(&stage)?;
     let verification = verify_stage(&stage)?;
-    let record = json!({
-        "schema": 1,
-        "version": version,
-        "head": git(&["rev-parse", "HEAD"])?,
-        "tree": git(&["rev-parse", "HEAD^{tree}"])?,
-        "cargoWasm": { "bytes": cargo_wasm.len(), "sha256": digest(&cargo_wasm) },
-        "glueWasm": { "bytes": glue_wasm.len(), "sha256": digest(&glue_wasm) },
-        "finalWasm": { "bytes": final_wasm.len(), "sha256": digest(&final_wasm) },
-        "sizes": sizes,
-        "abi": abi,
-        "acceptance": acceptance_nodes(&tools_value(&tools), &sizes),
-        "verification": verification,
-    });
-    let files =
-        package_files(&stage, &version, &record["head"].as_str().unwrap_or(""), &record["tree"].as_str().unwrap_or(""), &tools_value(&tools), &sizes, &record)?;
-    let zip = zip_store(&files);
-    sizes["zip"] = json!({ "bytes": zip.len(), "sha256": digest(&zip) });
+    let head = git(&["rev-parse", "HEAD"])?;
+    let tree = git(&["rev-parse", "HEAD^{tree}"])?;
+    let tools_value = tools_value(&tools);
+    let acceptance = acceptance_nodes(&tools_value, &sizes);
+    let record_without_zip = |zip: Value, sizes_for_record: Value| {
+        json!({
+            "schema": 1,
+            "version": version,
+            "head": head,
+            "tree": tree,
+            "zip": zip,
+            "cargoWasm": { "bytes": cargo_wasm.len(), "sha256": digest(&cargo_wasm) },
+            "glueWasm": { "bytes": glue_wasm.len(), "sha256": digest(&glue_wasm) },
+            "finalWasm": { "bytes": final_wasm.len(), "sha256": digest(&final_wasm) },
+            "sizes": sizes_for_record,
+            "abi": abi,
+            "acceptance": json!({ "automatic": acceptance["automatic"], "independent": acceptance["independent"], "tools": acceptance["tools"], "sizes": sizes_for_record }),
+            "verification": verification,
+        })
+    };
+    // The SHA256SUMS inside the ZIP is a deterministic function of the ZIP's own size/hash, so
+    // compute that pair by iteration before either the ZIP or its sidecar is written.
     let zip_path = out.join(format!("photocraft-lite-{version}.zip"));
+    let mut zip_info = json!({ "bytes": 8762500u64, "sha256": "0000000000000000000000000000000000000000000000000000000000000000" });
+    let (mut zip, mut converged) = (Vec::new(), false);
+    for _ in 0..8 {
+        let files = package_files(&stage, &version, &head, &tree, &tools_value)?;
+        zip = zip_store(&files);
+        let next = json!({ "bytes": zip.len(), "sha256": digest(&zip) });
+        converged = next == zip_info;
+        if converged {
+            break;
+        }
+        zip_info = next;
+    }
+    if !converged {
+        return Err("ZIP size/hash fixed point did not converge".into());
+    }
+    let mut sizes_for_record = sizes.clone();
+    sizes_for_record["zip"] = zip_info.clone();
+    let record = record_without_zip(zip_info.clone(), sizes_for_record);
     fs::write(&zip_path, &zip).map_err(|e| format!("write {}: {e}", zip_path.display()))?;
     let sidecar = out.join(format!("photocraft-lite-{version}.zip.sha256"));
     fs::write(&sidecar, format!("{}  {}\n", digest(&zip), zip_path.file_name().unwrap_or_default().to_string_lossy()))
@@ -599,8 +618,14 @@ fn verify_only_zip(zip_path: &Path) -> Result<(), String> {
     if manifest["schema"] != 1 || manifest["interface"] != 1 {
         return Err("manifest.json has the wrong schema or interface".into());
     }
-    if digest(wasm) != manifest["sizes"]["final"]["sha256"].as_str().unwrap_or("") {
-        return Err("final WASM does not match manifest.json".into());
+    let wasm_rel = format!("{OUT_NAME}_bg.wasm");
+    let wasm_sum = sums_text
+        .lines()
+        .find(|l| l.ends_with(&format!("  {wasm_rel}")))
+        .and_then(|l| l.split_once("  ").map(|(h, _)| h))
+        .ok_or("SHA256SUMS does not cover the final WASM")?;
+    if digest(wasm) != wasm_sum {
+        return Err("final WASM does not match SHA256SUMS".into());
     }
     // Node checks the final module's ABI without any network or installed dependency.
     let mut child = Command::new("node")
