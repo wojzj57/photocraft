@@ -192,13 +192,21 @@ pub fn clean_environment() -> Result<(), String> {
     Ok(())
 }
 
-/// Reject a parent project's `.cargo/config.toml` from the tool's invocation directory.
-pub fn clean_host_cargo_config() -> Result<(), String> {
+/// Reject a parent project's `.cargo/config.toml` that would affect the tool's own
+/// `--locked` build. The audited source's own `.cargo/config.toml` is expected (it is one
+/// of the six front files), so a cwd at that checkout's root is allowed only when the
+/// config is byte-identical to the recipe's audited front image; any other parent config
+/// still fails. An unrelated host cwd with a custom config is rejected as before.
+pub fn clean_host_cargo_config(audited_config: Option<&[u8]>) -> Result<(), String> {
     let mut dir = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
     loop {
         let p = dir.join(".cargo/config.toml");
         if p.exists() {
-            return Err(format!("parent Cargo configuration would affect the tool build: {}", p.display()));
+            let data = read(&p)?;
+            if audited_config != Some(data.as_slice()) {
+                return Err(format!("parent Cargo configuration would affect the tool build: {}", p.display()));
+            }
+            return Ok(());
         }
         if !dir.pop() {
             return Ok(());

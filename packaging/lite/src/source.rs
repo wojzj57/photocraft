@@ -89,6 +89,73 @@ fn parse_ls_tree(data: &[u8]) -> Result<Vec<(String, String, String)>, String> {
     Ok(out)
 }
 
+/// Read the exact HEAD tree's raw blobs with `cat-file --batch`, never `.git` internals,
+/// ignored files or the CRLF-converted worktree. Returns the digest over `(sha256, path)`
+/// lines for the HEAD tree only, so `--require-report` can recompute the same value for a
+/// second clean checkout of the same commit. A dirty tree is rejected before and after the read.
+pub fn git_tree_digest_items(source: &Path) -> Result<(String, String, String, Vec<crate::support::FileItem>), String> {
+    let head = git(source, &["rev-parse", "HEAD"])?;
+    let tree = git(source, &["rev-parse", "HEAD^{tree}"])?;
+    if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) || tree.len() != 40 {
+        return Err("HEAD/tree are not concrete commit ids".into());
+    }
+    let status = git(source, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+    if !status.is_empty() {
+        return Err(format!("input Git working tree is not clean:\n{status}"));
+    }
+    let tree_data = git_stdout_bytes(source, &["ls-tree", "-rz", &head])?;
+    let entries = parse_ls_tree(&tree_data)?;
+    let mut query = Vec::new();
+    for (_, oid, _) in &entries {
+        query.extend_from_slice(oid.as_bytes());
+        query.push(b'\n');
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["--no-optional-locks", "--no-lazy-fetch", "-C"]).arg(source).args(["cat-file", "--batch"]);
+    let batch = crate::support::stdin_output(&mut cmd, &query, "git cat-file --batch")?;
+    let mut off = 0usize;
+    let mut by_path: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (_, oid, path) in &entries {
+        let nl = batch[off..].iter().position(|&b| b == b'\n').ok_or("truncated cat-file header")? + off;
+        let header = String::from_utf8(batch[off..nl].to_vec()).map_err(|e| format!("bad cat-file header: {e}"))?;
+        off = nl + 1;
+        let f: Vec<&str> = header.split(' ').collect();
+        if f.len() != 3 || f[0] != oid || f[1] != "blob" {
+            return Err(format!("missing or wrong Git object for {path}: {header}"));
+        }
+        let size: usize = f[2].parse().map_err(|e| format!("bad cat-file size: {e}"))?;
+        let end = off.checked_add(size).ok_or("cat-file size overflow")?;
+        if end + 1 > batch.len() {
+            return Err(format!("truncated Git blob for {path}"));
+        }
+        let data = batch[off..end].to_vec();
+        off = end + 1;
+        let mut sha1 = Sha1::new();
+        sha1.update(format!("blob {size}\0").as_bytes());
+        sha1.update(&data);
+        if sha1.hex() != *oid {
+            return Err(format!("Git object id mismatch for {path}"));
+        }
+        by_path.insert(path.clone(), data);
+    }
+    if off != batch.len() {
+        return Err("cat-file batch has trailing data".into());
+    }
+    let head2 = git(source, &["rev-parse", "HEAD"])?;
+    let tree2 = git(source, &["rev-parse", "HEAD^{tree}"])?;
+    let status2 = git(source, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+    if head2 != head || tree2 != tree || !status2.is_empty() {
+        return Err("input Git source changed while it was being read".into());
+    }
+    let mut lines = String::new();
+    let mut items = Vec::new();
+    for (path, data) in &by_path {
+        lines.push_str(&format!("{}  {}\n", digest(data), path));
+        items.push((path.clone(), data.clone(), digest(data)));
+    }
+    Ok((head, tree, digest(lines.as_bytes()), items))
+}
+
 /// Read the exact HEAD tree's raw blobs with `cat-file --batch`, never the CRLF-converted worktree.
 fn git_snapshot(source: &Path, dest: &Path) -> Result<(String, String, String), String> {
     let head = git(source, &["rev-parse", "HEAD"])?;
@@ -102,10 +169,8 @@ fn git_snapshot(source: &Path, dest: &Path) -> Result<(String, String, String), 
     }
     let tree_data = git_stdout_bytes(source, &["ls-tree", "-rz", &head])?;
     let entries = parse_ls_tree(&tree_data)?;
-    let mut oids = Vec::new();
     let mut query = Vec::new();
     for (_, oid, _) in &entries {
-        oids.push(oid.clone());
         query.extend_from_slice(oid.as_bytes());
         query.push(b'\n');
     }
@@ -240,28 +305,100 @@ impl Sha1 {
     }
 }
 
-fn toml_version(root: &Path) -> Result<String, String> {
+pub fn toml_version(root: &Path) -> Result<String, String> {
     let text = fs::read_to_string(root.join("Cargo.toml")).map_err(|e| format!("read Cargo.toml: {e}"))?;
     let v: toml::Value = toml::from_str(&text).map_err(|e| format!("parse Cargo.toml: {e}"))?;
     v["workspace"]["package"]["version"].as_str().map(str::to_string).ok_or("no [workspace.package] version in the source Cargo.toml".into())
 }
 
-fn six_sha(items: &[crate::support::FileItem]) -> Result<String, String> {
-    let mut lines = String::new();
-    let ordered: Vec<&str> = {
-        let mut v: Vec<&str> = SIX.to_vec();
-        v.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-        v
-    };
-    for p in ordered {
-        let (_, _, h) = items.iter().find(|(r, _, _)| r == p).ok_or_else(|| format!("input lacks {p}"))?;
-        lines.push_str(&format!("{h}  {p}\n"));
-    }
-    Ok(digest(lines.as_bytes()))
+/// The workspace version's one line in root Cargo.toml and the matching version lines in
+/// every local (source-less) `[[package]]` block of Cargo.lock are normalized to a fixed
+/// placeholder. A pure patch-version bump therefore gives the same structural front image;
+/// no other byte, and no dependency edge, is normalized. All original hashes remain in the
+/// source record and verification report.
+pub const VERSION_PLACEHOLDER: &str = "<workspace-version>";
+
+fn version_line(version: &str) -> Vec<u8> {
+    format!("version = \"{version}\"\n").into_bytes()
 }
 
-/// Find the single recipe whose six-file front image matches this input. No partial matches and
-/// no "learning" a new recipe at runtime.
+fn normalized_version_line() -> Vec<u8> {
+    format!("version = \"{VERSION_PLACEHOLDER}\"\n").into_bytes()
+}
+
+fn normalize_version(path: &str, data: &[u8], version: &str) -> Result<Vec<u8>, String> {
+    if path != "Cargo.toml" && path != "Cargo.lock" {
+        return Ok(data.to_vec());
+    }
+    let line = version_line(version);
+    let placeholder = normalized_version_line();
+    if path == "Cargo.toml" {
+        if count(data, &line) != 1 {
+            return Err("root Cargo.toml workspace version line is not unique".into());
+        }
+        return Ok(replace_one(data, &line, &placeholder));
+    }
+    let marker = b"[[package]]\n";
+    let mut out = Vec::with_capacity(data.len());
+    let mut at = 0;
+    let mut local = 0;
+    let mut registry = 0;
+    while at < data.len() {
+        let next = data[at..].windows(marker.len()).position(|w| w == marker).map(|i| at + i).unwrap_or(data.len());
+        out.extend_from_slice(&data[at..next]);
+        if next == data.len() {
+            break;
+        }
+        let block_end = data[next + marker.len()..].windows(marker.len()).position(|w| w == marker).map(|i| next + marker.len() + i).unwrap_or(data.len());
+        let block = &data[next + marker.len()..block_end];
+        out.extend_from_slice(&data[next..next + marker.len()]);
+        if block.windows(b"source = ".len()).any(|w| w == b"source = ") {
+            out.extend_from_slice(block);
+            registry += 1;
+        } else {
+            let name_end = block.iter().position(|&b| b == b'\n').ok_or("Cargo.lock package without a name line")?;
+            if !block[..name_end].starts_with(b"name = \"") {
+                return Err("Cargo.lock local package has no name".into());
+            }
+            if !block[name_end + 1..].starts_with(&line) {
+                return Err(format!("Cargo.lock local package does not use workspace version {version}"));
+            }
+            out.extend_from_slice(&block[..name_end + 1]);
+            out.extend_from_slice(&placeholder);
+            out.extend_from_slice(&block[name_end + 1 + line.len()..]);
+            local += 1;
+        }
+        at = block_end;
+    }
+    if local == 0 || registry == 0 {
+        return Err("Cargo.lock has no local workspace packages or no registry packages".into());
+    }
+    Ok(out)
+}
+
+/// One version-normalized front file: relative path, normalized bytes.
+pub type FrontImage = Vec<(String, Vec<u8>)>;
+/// The six-file structural digest and its normalized front images.
+pub type SixImage = (String, FrontImage);
+
+/// Six-file front image over the version-normalized bytes; the original bytes are recorded
+/// separately in `adaptations`, `lockSha256` and `contentSha256`.
+pub fn six_sha(items: &[crate::support::FileItem], version: &str) -> Result<SixImage, String> {
+    let mut ordered: Vec<&str> = SIX.to_vec();
+    ordered.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let mut lines = String::new();
+    let mut normalized = Vec::new();
+    for p in ordered {
+        let (_, data, _) = items.iter().find(|(r, _, _)| r == p).ok_or_else(|| format!("input lacks {p}"))?;
+        let norm = normalize_version(p, data, version)?;
+        lines.push_str(&format!("{}  {p}\n", digest(&norm)));
+        normalized.push((p.to_string(), norm));
+    }
+    Ok((digest(lines.as_bytes()), normalized))
+}
+
+/// Find the single recipe whose structural six-file front image matches this input. No partial
+/// matches and no "learning" a new recipe at runtime.
 pub fn recipe<'a>(compat: &'a Value, six: &str, content: &str, lock: &str) -> Result<&'a Value, String> {
     let inputs = compat["inputs"].as_array().ok_or("compat.toml has no inputs")?;
     let matches: Vec<&Value> = inputs.iter().filter(|v| v["sixSha256"] == six).collect();
@@ -272,9 +409,6 @@ pub fn recipe<'a>(compat: &'a Value, six: &str, content: &str, lock: &str) -> Re
         return Err("ambiguous compat recipe".into());
     }
     let r = matches[0];
-    if r["version"].as_str().unwrap_or("").is_empty() {
-        return Err("recipe version is empty".into());
-    }
     if r["recipeId"] != RECIPE_ID {
         return Err("recipe id mismatch".into());
     }
@@ -282,7 +416,7 @@ pub fn recipe<'a>(compat: &'a Value, six: &str, content: &str, lock: &str) -> Re
     if r["contentSha256"] != content && r["kind"] == "snapshot" {
         return Err(format!("snapshot full content mismatch: expected {}, got {content}", r["contentSha256"].as_str().unwrap_or("?")));
     }
-    if r["lockSha256"] != lock {
+    if r["lockSha256"] != lock && r["lockSha256"] != "version-normalized" {
         return Err(format!("Cargo.lock mismatch for this recipe: expected {}, got {lock}", r["lockSha256"].as_str().unwrap_or("?")));
     }
     Ok(r)
@@ -326,7 +460,7 @@ fn apply_edits(text: &[u8], edits: &Value) -> Result<Vec<u8>, String> {
 pub type Change = (String, String, String);
 type Adaptation = (Vec<Change>, String, String);
 
-fn adapt(root: &Path, r: &Value, compat: &Value) -> Result<Adaptation, String> {
+fn adapt(root: &Path, r: &Value, compat: &Value, version: &str, normalized: &FrontImage) -> Result<Adaptation, String> {
     let adapter_bytes = read(&resource("binding/io-adapter.json"))?;
     let expected_adapter = compat["adapterSha256"].as_str().ok_or("compat.toml lacks adapterSha256")?;
     if digest(&adapter_bytes) != expected_adapter {
@@ -341,22 +475,23 @@ fn adapt(root: &Path, r: &Value, compat: &Value) -> Result<Adaptation, String> {
     let mut note: Vec<Change> = Vec::new();
     let mut record = |path: &str, before: Vec<u8>, after: Vec<u8>| -> Result<(), String> {
         let exp = post.get(path).and_then(Value::as_str).ok_or_else(|| format!("recipe lacks post image for {path}"))?;
-        let got = digest(&after);
+        let norm = normalize_version(path, &after, version)?;
+        let got = digest(&norm);
         if got != exp {
             return Err(format!("adapted {path} post-image mismatch: expected {exp}, got {got}"));
         }
-        changed.push((path.to_string(), digest(&before), got));
+        changed.push((path.to_string(), digest(&before), digest(&after)));
         write(&root.join(path), &after)?;
         Ok(())
     };
 
-    // Six paths only; every before-image must equal the recipe's front image.
+    // Six paths only; every before-image must equal the recipe's normalized front image.
     let front = r["front"].as_object().ok_or("recipe lacks front images")?;
-    for p in SIX {
-        let exp = front.get(*p).and_then(Value::as_str).ok_or_else(|| format!("recipe lacks front image for {p}"))?;
-        let data = read(&root.join(p))?;
-        if digest(&data) != exp {
-            return Err(format!("input {p} front image mismatch: expected {exp}, got {}", digest(&data)));
+    for (p, data) in normalized {
+        let expected = front.get(p).and_then(Value::as_str).ok_or_else(|| format!("recipe lacks front image for {p}"))?;
+        let got = digest(data);
+        if got != expected {
+            return Err(format!("input {p} front image mismatch: expected {expected}, got {got}"));
         }
     }
 
@@ -461,6 +596,13 @@ fn splice_once(hay: Vec<u8>, needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     out
 }
 
+fn replace_one(hay: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let at = hay.windows(needle.len()).position(|w| w == needle).expect("checked unique");
+    let mut out = hay.to_vec();
+    out.splice(at..at + needle.len(), replacement.iter().copied());
+    out
+}
+
 /// Copy the source into the private work area, identify it and apply the audited adaptation.
 pub fn prepare(source: &Path, copy: &Path, compat: &Value) -> Result<Source, String> {
     plain_dir(source)?;
@@ -474,18 +616,15 @@ pub fn prepare(source: &Path, copy: &Path, compat: &Value) -> Result<Source, Str
         ("snapshot", None, None, plain_snapshot(&source, copy)?)
     };
     let (_, _, _, items) = content_sha(copy)?;
-    let six = six_sha(&items)?;
-    let lock = digest(&read(&copy.join("Cargo.lock"))?);
     let version = toml_version(copy)?;
+    let (six, normalized) = six_sha(&items, &version)?;
+    let lock = digest(&read(&copy.join("Cargo.lock"))?);
     let r = recipe(compat, &six, &content_sha_raw, &lock)?;
-    if r["version"] != version {
-        return Err(format!("recipe version {} does not match source version {version}", r["version"]));
-    }
     if is_git && r["kind"] != "git" {
         // A recipe may describe both modes; Git inputs only need the six-file and lock check.
         // Snapshot-only recipes are accepted for Git inputs with the same layout too.
     }
-    let (adapted, adapted_source_sha, adapted_lock_sha) = adapt(copy, r, compat)?;
+    let (adapted, adapted_source_sha, adapted_lock_sha) = adapt(copy, r, compat, &version, &normalized)?;
     Ok(Source {
         kind,
         commit,
@@ -552,9 +691,9 @@ pub fn plan(source: &Path, out: &Path, compat: &Value) -> Result<Value, String> 
     plain_dir(source)?;
     let source = absolute(source)?;
     let (_, _, content, items) = content_sha(&source)?;
-    let six = six_sha(&items)?;
-    let lock = digest(&read(&source.join("Cargo.lock"))?);
     let version = toml_version(&source)?;
+    let (six, _) = six_sha(&items, &version)?;
+    let lock = digest(&read(&source.join("Cargo.lock"))?);
     let r = recipe(compat, &six, &content, &lock)?;
     let tools = crate::kit::tools_spec()?;
     Ok(json!({
@@ -574,17 +713,26 @@ pub fn plan(source: &Path, out: &Path, compat: &Value) -> Result<Value, String> 
 }
 
 /// Path overlap / alias checks shared by the build and verification modes.
+/// The kit may live inside the source checkout (the thin forwarder's layout); in that
+/// case the parent direction is harmless because the build only reads Git blobs or the
+/// plain snapshot from the source and writes outside both directories.
 pub fn check_paths(kit: &Path, source: &Path, out: &Path, tmp: Option<&Path>) -> Result<(), String> {
-    let paths: [(&str, &Path); 3] = [("kit", kit), ("source", source), ("out", out)];
-    for (an, a) in &paths {
-        for (bn, b) in &paths {
-            if an < bn && crate::support::overlaps(a, b) {
-                return Err(format!("{an} and {bn} overlap or are aliases: {} / {}", a.display(), b.display()));
+    if crate::support::inside(kit, source) {
+        if crate::support::inside(out, source) || crate::support::inside(source, out) {
+            return Err(format!("source and out overlap or are aliases: {} / {}", source.display(), out.display()));
+        }
+    } else {
+        let paths: [(&str, &Path); 3] = [("kit", kit), ("source", source), ("out", out)];
+        for (an, a) in &paths {
+            for (bn, b) in &paths {
+                if an < bn && crate::support::overlaps(a, b) {
+                    return Err(format!("{an} and {bn} overlap or are aliases: {} / {}", a.display(), b.display()));
+                }
             }
         }
     }
     if let Some(t) = tmp {
-        for (n, p) in &paths {
+        for (n, p) in [("kit", kit), ("source", source), ("out", out)] {
             if crate::support::overlaps(t, p) {
                 return Err(format!("temporary work area overlaps {n}: {}", t.display()));
             }

@@ -21,6 +21,9 @@ PowerShell runs each line as one command; check `$LASTEXITCODE`. `--source` is t
 build cache. `--plan` prints the selected recipe, tools and output without creating a build copy
 or writing outputs. Add `--offline` to force offline product compilation after warming caches.
 `--verify-only` needs no source; with `--source` and `--require-report` it is the stricter CI form.
+Calling from the source checkout's root is allowed only when its `.cargo/config.toml` equals the
+audited front image; any other parent Cargo configuration is refused. A host cwd with its own
+`.cargo/config.toml` must use an isolated cwd.
 
 Windows `core.autocrlf=true` is supported: `.gitattributes` fixes the kit's text resources to LF
 and the tool verifies every hashed resource at startup. A snapshot export must come from
@@ -35,10 +38,15 @@ and the tool verifies every hashed resource at startup. A snapshot export must c
    Git root, `ls-tree -rz` + `cat-file --batch` blobs (never the CRLF worktree), clean status and
    a stable HEAD/tree; for a directory without `.git`, an audited full enumeration. No parent
    Git repository is consulted. Input changes during the read abort the run.
-3. Matches exactly one audited `compat.toml` recipe by the six-file front image, two anchor
-   images, lock and TOML layout. Whole-tree content hashes and commit/tree identities are
-   **recorded** in `source` and `packager`, not used as everyday gates; unrelated README/docs
-   changes therefore do not block a structurally compatible build.
+3. Matches exactly one audited `compat.toml` recipe by the six-file structural front image,
+   two anchor images and TOML layout. Only the workspace version line in root `Cargo.toml`
+   and the matching version lines in every local (source-less) `Cargo.lock` package block are
+   normalized to a fixed placeholder: a pure patch-version bump has the same structural image,
+   so no new recipe or kit change is needed. Every other byte, including all dependency edges,
+   is hashed as-is; the original full-file hashes remain in `adaptations`, `lockSha256` and
+   `contentSha256`. Whole-tree content hashes and commit/tree identities are **recorded** in
+   `source` and `packager`, not used as everyday gates; unrelated README/docs changes therefore
+   do not block a structurally compatible build.
 4. Applies the same `io-bytes-v1` recipe to **only six paths** in the private copy, with unique
    exact anchors, verified before/after images and no broad text replacement: root profile,
    `crates/io/Cargo.toml` feature/target dep, one `Cargo.lock` dependency edge, exclusive
@@ -107,10 +115,13 @@ modified.
 
 ## Recipes, licences and clean-room boundary
 
-`compat.toml` currently registers two audited `0.24.6` layouts: the official v0.24.6 source and
-the pre-Lite Fork shape. Both use the same exact `io-bytes-v1` adaptation. A new supported
-version is an audited data entry after an independent run, not a runtime fallback or a version
-guess. `binding/lite.rs` is the repository's own Engine v1 binding; `binding/io-adapter.json`
+`compat.toml` currently registers two audited layout families: the official v0.24.6 source and
+the pre-Lite Fork shape. Both use the same exact `io-bytes-v1` adaptation. Their recipe entries
+are version-independent: only the workspace version string changes for a pure patch bump, and
+`<V>` in output names comes from the real input version. A real upstream change to any of the
+six front files' other bytes, the three `lib.rs` anchors, the `wasm-bindgen` lock edge, the
+toolchain/target config, fonts/licences or ABI needs a new audited data entry after an
+independent run — never a runtime fallback or a version guess. `binding/lite.rs` is the repository's own Engine v1 binding; `binding/io-adapter.json`
 holds only the exact anchors and small helper extraction shared by the audited `crates/io/src/lib.rs`.
 The product ZIP's `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `ATTRIBUTION.md` and two OFL texts
 come from the **input source** (root and `assets/fonts/`), never the kit's copies. Fixture

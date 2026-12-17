@@ -436,21 +436,29 @@ fn check_report(manifest: &Value, v: &Value, zip_hash: &str, version: &str, comp
 fn bind_source(source: &Path, manifest: &Value, v: &Value, compat: &Value) -> Result<Value, String> {
     crate::support::plain_dir(source)?;
     let source = crate::support::absolute(source)?;
-    let (_, _, content, items) = crate::support::content_sha(&source)?;
-    let lock = digest(&read(&source.join("Cargo.lock"))?);
-    let six = {
-        let mut lines = String::new();
-        let mut six: Vec<&str> = vec![".cargo/config.toml", "Cargo.lock", "Cargo.toml", "crates/io/Cargo.toml", "crates/io/src/lib.rs", "rust-toolchain.toml"];
-        six.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-        for p in six {
-            let (_, _, h) = items.iter().find(|(r, _, _)| r == p).ok_or_else(|| format!("source lacks {p}"))?;
-            lines.push_str(&format!("{h}  {p}\n"));
-        }
-        digest(lines.as_bytes())
-    };
-    let _ = crate::source::recipe(compat, &six, &content, &lock)?;
     let ms = &manifest["source"];
     let rs = &v["source"];
+    // Git packages record a HEAD-tree blob digest. Recompute it with the same algorithm
+    // on --source: never enumerate .git internals, ignored/untracked files or a CRLF
+    // worktree. The Git command itself rejects a dirty tree before and after the read.
+    let is_git = source.join(".git").exists();
+    let (content, items) = if is_git {
+        let (head, tree, content, items) = crate::source::git_tree_digest_items(&source)?;
+        if ms["kind"] != "git" || rs["kind"] != "git" || ms["commit"] != head || ms["tree"] != tree {
+            return Err("package/report is not a Git package for this commit/tree".into());
+        }
+        (content, items)
+    } else {
+        if ms["kind"] != "snapshot" || rs["kind"] != "snapshot" || !ms["commit"].is_null() || !ms["tree"].is_null() {
+            return Err("package/report is not a snapshot package".into());
+        }
+        let (_, _, content, items) = crate::support::content_sha(&source)?;
+        (content, items)
+    };
+    let version = crate::source::toml_version(&source)?;
+    let (six, _) = crate::source::six_sha(&items, &version)?;
+    let lock = digest(&read(&source.join("Cargo.lock"))?);
+    let _ = crate::source::recipe(compat, &six, &content, &lock)?;
     if ms["contentSha256"] != content || rs["contentSha256"] != content || ms["lockSha256"] != lock || rs["lockSha256"] != lock {
         return Err("package/report content or lock digest does not match --source".into());
     }

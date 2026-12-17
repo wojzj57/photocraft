@@ -245,7 +245,9 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
         }
     }
     clean_environment()?;
-    clean_host_cargo_config()?;
+    // `--source` root's audited `.cargo/config.toml` may be the cwd (the thin forwarder and
+    // CI both invoke from the checkout); no other parent configuration is accepted.
+    clean_host_cargo_config(Some(&read(&source.join(".cargo/config.toml"))?))?;
     let tools = preflight(a.offline)?;
     let tools_value = tools_value(&tools);
     check_assets()?;
@@ -254,15 +256,19 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
     // even when the original checkout uses core.autocrlf=true.
 
     // Keep the private area on the external output's filesystem when possible so the final
-    // exclusive move is atomic; otherwise fall back to the system temp directory.
-    let parent = out.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    // exclusive move is atomic. Prefer a neutral parent: a host project's own Cargo.toml
+    // must not sit above the private product copy, and a cross-drive output falls back to
+    // the system temp directory (the final move is then a checked copy, not a rename).
+    let out_parent = out.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(out_parent).map_err(|e| format!("create {}: {e}", out_parent.display()))?;
+    let parent = if source::check_no_parent_workspace(&out_parent.join("source")).is_ok() { out_parent.to_path_buf() } else { std::env::temp_dir() };
     let work = tempfile::Builder::new()
         .prefix(".photocraft-lite-work-")
-        .tempdir_in(parent)
+        .tempdir_in(&parent)
         .or_else(|_| tempfile::Builder::new().prefix("photocraft-lite-").tempdir_in(std::env::temp_dir()))
         .map_err(|e| format!("create private work area: {e}"))?;
     let area = absolute(work.path())?;
+    let same_fs = area.starts_with(out_parent);
     // The private work area never overlaps the kit, input or external output.
     source::check_paths(&kit, &source, &out, Some(&area))?;
     let copy = area.join("source");
@@ -312,13 +318,17 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
         return Err("delivered result failed its own read-back".into());
     }
     fs::create_dir_all(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
-    // Exclusive, same-filesystem move; refuse to overwrite anything.
+    // Exclusive delivery on one filesystem, or a checked cross-filesystem copy.
     for name in [format!("photocraft-lite-{}.zip", src.version), format!("photocraft-lite-{}.zip.sha256", src.version), "verification.json".to_string()] {
         let to = out.join(&name);
         if to.exists() {
             return Err(format!("output target appeared while building: {}", to.display()));
         }
-        fs::rename(result.join(&name), &to).map_err(|e| format!("move {} to {}: {e}", name, to.display()))?;
+        if same_fs {
+            fs::rename(result.join(&name), &to).map_err(|e| format!("move {} to {}: {e}", name, to.display()))?;
+        } else {
+            fs::copy(result.join(&name), &to).map_err(|e| format!("copy {} to {}: {e}", name, to.display()))?;
+        }
     }
     println!("PhotoCraft Lite {}: {}", src.version, out.join(format!("photocraft-lite-{}.zip", src.version)).display());
     println!("  {} bytes, sha256 {}", zip.len(), digest(&zip));
