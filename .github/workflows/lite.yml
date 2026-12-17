@@ -526,7 +526,7 @@ jobs:
           # A single artifact ID downloads the four files straight into this path.
           mapfile -t found < <(find "$dir" -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
           expected=("$ZIP_NAME" "$ZIP_NAME.sha256" ci-provenance.json verification.json)
-          expected=($(printf '%s\n' "${expected[@]}" | LC_ALL=C sort))
+          mapfile -t expected < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
           if [[ "${found[*]}" != "${expected[*]}" ]]; then
             echo "Unexpected artifact file set" >&2
             printf '  %s\n' "${found[@]}" >&2
