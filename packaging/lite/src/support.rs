@@ -97,12 +97,18 @@ pub fn output(cmd: &mut Command, what: &str) -> Result<Vec<u8>, String> {
 }
 
 /// A command that pipes bytes to stdin and captures stdout.
+/// Writing in a separate thread avoids deadlock when the child's stdout pipe fills
+/// while the parent is still writing a large query (for example `cat-file --batch`).
 pub fn stdin_output(cmd: &mut Command, data: &[u8], what: &str) -> Result<Vec<u8>, String> {
     use std::io::Write;
     eprintln!("$ {what}");
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
-    child.stdin.as_mut().ok_or("no stdin")?.write_all(data).map_err(|e| format!("{what}: stdin: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let query = data.to_vec();
+    let label = what.to_string();
+    let writer = std::thread::spawn(move || stdin.write_all(&query).map_err(|e| format!("{label}: stdin: {e}")));
     let out = child.wait_with_output().map_err(|e| format!("{what}: {e}"))?;
+    writer.join().map_err(|_| format!("{what}: stdin writer panicked"))?.map_err(|e| format!("{what}: {e}"))?;
     if out.status.success() { Ok(out.stdout) } else { Err(format!("{what}: exited with {}\n{}", out.status, String::from_utf8_lossy(&out.stderr))) }
 }
 
