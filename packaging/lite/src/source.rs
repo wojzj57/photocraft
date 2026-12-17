@@ -713,12 +713,13 @@ pub fn plan(source: &Path, out: &Path, compat: &Value) -> Result<Value, String> 
 }
 
 /// Path overlap / alias checks shared by the build and verification modes.
-/// The kit may live inside the source checkout (the thin forwarder's layout); in that
-/// case the parent direction is harmless because the build only reads Git blobs or the
-/// plain snapshot from the source and writes outside both directories.
+/// The kit may live inside the source checkout (the thin forwarder's layout); the output
+/// may live under the source's `dist/` (the historical `xtask lite` delivery convention).
+/// These parent directions are harmless: only Git blobs / the plain snapshot are read from
+/// the source, the private work area is outside them, and delivery is exclusive.
 pub fn check_paths(kit: &Path, source: &Path, out: &Path, tmp: Option<&Path>) -> Result<(), String> {
     if crate::support::inside(kit, source) {
-        if crate::support::inside(out, source) || crate::support::inside(source, out) {
+        if crate::support::inside(source, out) {
             return Err(format!("source and out overlap or are aliases: {} / {}", source.display(), out.display()));
         }
     } else {
