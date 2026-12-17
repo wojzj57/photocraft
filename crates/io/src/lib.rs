@@ -58,6 +58,8 @@ pub use gradient_bake::{Method as GradientMethod, bake as bake_gradient, bake_sm
 mod duotone_map;
 mod kra;
 pub mod linked;
+#[cfg(all(target_arch = "wasm32", feature = "lite-bindings", photocraft_lite_entry))]
+mod lite;
 pub mod memory;
 mod multichannel_map;
 mod ora;
@@ -787,11 +789,25 @@ fn import_for_open_with_as(
     opts: &ImportOptions,
     ctl: &photocraft_raster::Interrupt,
 ) -> Result<(ImportResult, bool), IoError> {
+    checked_import(name, opts, ctl, |damaged| import_stages(name, bytes, as_ext, ctl, opts, damaged))
+}
+
+/// The checks every import-for-open runs around its format-specific stages: stale pixel caches,
+/// scratch generation, cancellation and progress, and scratch health of the resulting document.
+/// The PhotoCraft Lite entry calls this with the PSD stages directly so the ordinary dispatcher
+/// keeps its exact behaviour (no early returns, no `cfg` branches inside `import_stages`).
+fn checked_import(
+    name: &str,
+    opts: &ImportOptions,
+    ctl: &photocraft_raster::Interrupt,
+    stages: impl FnOnce(&mut bool) -> Result<ImportResult, IoError>,
+) -> Result<(ImportResult, bool), IoError> {
+    let _ = (name, opts);
     photocraft_compose::discard_unreadable_pixel_caches();
     let scratch_generation = photocraft_raster::spill::read_error_generation();
     ctl.check().map_err(|_| IoError::Cancelled)?;
     let mut damaged = false;
-    let result = import_stages(name, bytes, as_ext, ctl, opts, &mut damaged)?;
+    let result = stages(&mut damaged)?;
     ctl.check().map_err(|_| IoError::Cancelled)?;
     ctl.progress(1.0);
     // The imported document's own tiles, and anything that failed or recovered meanwhile.
@@ -1373,7 +1389,27 @@ fn checked_stages(
     let mut renderer = renderer;
     // `as_deref_mut` would tie the trait object's lifetime to this function's; the closure shortens it.
     #[allow(clippy::option_as_ref_deref)]
-    let r = export_stages_with_renderer(doc, name_or_ext, opts, ctl, renderer.as_mut().map(|r| -> &mut dyn BandRenderer { &mut **r }))?;
+    let r = checked_export_stages(doc, scratch_generation, renderer.as_mut().map(|r| -> &mut dyn BandRenderer { &mut **r }), |r| {
+        export_stages_with_renderer(doc, name_or_ext, opts, ctl, r)
+    })?;
+    ctl.check().map_err(|_| IoError::Cancelled)?;
+    Ok(r)
+}
+
+/// The scratch-health checks around any export's stages. `checked_stages` and the PhotoCraft Lite
+/// entry both use it, so Lite's PNG export keeps the same spill/read-error policy as `export`.
+fn checked_export_stages(
+    doc: &Document,
+    scratch_generation: u64,
+    mut renderer: Option<&mut dyn BandRenderer>,
+    stages: impl for<'a> FnOnce(Option<&'a mut dyn BandRenderer>) -> Result<EncodedExport, IoError>,
+) -> Result<EncodedExport, IoError> {
+    let r = {
+        // Shorten the trait object's borrow to this block so `renderer` is usable for diagnostics.
+        #[allow(clippy::option_as_ref_deref)]
+        let short = renderer.as_mut().map(|r| -> &mut dyn BandRenderer { &mut **r });
+        stages(short)?
+    };
     if let Err(e) = photocraft_raster::spill::check_since(scratch_generation)
         .map_err(IoError::Unsupported)
         .and_then(|()| doc.scratch_health().map_err(IoError::Unsupported))
@@ -1387,7 +1423,6 @@ fn checked_stages(
         }
         return Err(e);
     }
-    ctl.check().map_err(|_| IoError::Cancelled)?;
     Ok(r)
 }
 

@@ -19,6 +19,12 @@ testgen = []
 # Editable PDF import (experimental): painted paths and embedded-font text become editable
 # layers; unsupported constructs keep the raster page.
 pdf-editable = ["dep:kurbo"]
+# The PhotoCraft Lite headless WASM binding. Opt-in, wasm32 only, and only linked when the
+# one-off `photocraft_lite_entry` cfg is set by `cargo xtask lite` (see packaging/lite/README.md).
+# A feature alone must never add the Lite exports to the complete Web build: feature unification
+# across a multi-package cargo check would otherwise make the real consumer's Lite detector
+# (the `engine_render_png` export) mistake the editor for a Lite module.
+lite-bindings = ["dep:wasm-bindgen"]
 
 [dependencies]
 # Photoshop image-resource Pascal names use MacRoman; retaining them must not pass through UTF-8.
@@ -60,6 +66,11 @@ flate2 = { workspace = true }
 # flat.rs reads a palette PNG's pixel indices (Color Table, #14342). The png 0.18 that
 # craft-image-codecs already links; naming it adds no crate to the graph.
 png = "0.18"
+# Already in Cargo.lock at 0.2.130 (apps/photocraft-web uses the same version). Only the
+# `lite-bindings` feature and the single `cargo rustc` invocation for the Lite product enable it.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { version = "0.2.130", optional = true }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The SVG fallback font search keeps each font file's character map (already in the tree through usvg).
 ttf-parser = { version = "0.25", default-features = false }

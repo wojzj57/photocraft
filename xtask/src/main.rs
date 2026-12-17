@@ -12,6 +12,7 @@ mod corpus_pins;
 mod i18n_report;
 mod ico;
 mod layers;
+mod lite;
 mod panel_commands;
 mod perf;
 mod pinned;
@@ -32,6 +33,8 @@ const USAGE: &str = "\
 usage: cargo xtask <command>
 
 commands:
+  lite [--plan | --verify-only <zip> | --out <empty dir>]
+                  build, package and verify the PhotoCraft Lite WASM product (dist/lite)
   layers          enforce the crate dependency layering (docs/architecture.md §3)
   egui-fork       fail unless Cargo.lock takes every egui package from the craft framework's egui fork
   panel-commands  fail on a shell click handler that changes the document or session directly instead of
@@ -92,6 +95,7 @@ fn main() -> ExitCode {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     let result = match args.first().map(String::as_str) {
         Some("layers") => cmd_layers(),
+        Some("lite") => lite::run(&rest),
         Some("egui-fork") => cmd_egui_fork(),
         Some("panel-commands") => panel_commands::run(&root()),
         Some("test-binaries") => test_binaries::run(&root()),
