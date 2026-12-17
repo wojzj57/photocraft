@@ -55,9 +55,14 @@ impl Source {
 }
 
 fn git(source: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git").args(["--no-optional-locks", "--no-lazy-fetch", "-C"]).arg(source).args(args).output().map_err(|e| format!("git: {e}"))?;
+    let out = Command::new("git")
+        .args(["--no-optional-locks", "--no-lazy-fetch", "-C"])
+        .arg(source)
+        .args(args)
+        .output()
+        .map_err(|_| "git: failed to spawn".to_string())?;
     if !out.status.success() {
-        return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("git {} failed", args.join(" ")));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }

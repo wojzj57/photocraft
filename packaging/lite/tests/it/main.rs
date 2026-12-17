@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 mod kit;
 #[path = "../../src/package.rs"]
 mod package;
+#[path = "../../src/paths.rs"]
+mod paths;
 #[path = "../../src/source.rs"]
 mod source;
 #[path = "../../src/support.rs"]
@@ -519,4 +521,15 @@ fn private_work_area_uses_fresh_entropy_and_bounded_exclusive_attempts() {
     .unwrap();
     assert_ne!(one.1, two.1);
     fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn build_path_protection_scanner_and_config_are_self_contained() {
+    paths::self_test();
+    let temp = std::env::temp_dir().join(format!("photocraft-lite-paths-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir_all(&temp).unwrap();
+    paths::preflight_self_test(&temp);
+    fs::remove_dir_all(temp).unwrap();
+    assert!(kit::KIT_FILES.contains(&"src/paths.rs"));
 }

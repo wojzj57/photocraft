@@ -86,14 +86,14 @@ pub fn which(name: &str) -> Option<PathBuf> {
 
 pub fn exec(cmd: &mut Command, what: &str) -> Result<(), String> {
     eprintln!("$ {what}");
-    let status = cmd.status().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
+    let status = cmd.status().map_err(|_| format!("{what}: failed to spawn"))?;
     if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
 }
 
 pub fn output(cmd: &mut Command, what: &str) -> Result<Vec<u8>, String> {
     eprintln!("$ {what}");
-    let out = cmd.output().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
-    if out.status.success() { Ok(out.stdout) } else { Err(format!("{what}: exited with {}\n{}", out.status, String::from_utf8_lossy(&out.stderr))) }
+    let out = cmd.output().map_err(|_| format!("{what}: failed to spawn"))?;
+    if out.status.success() { Ok(out.stdout) } else { Err(format!("{what}: exited with {}", out.status)) }
 }
 
 /// A command that pipes bytes to stdin and captures stdout.
@@ -102,14 +102,14 @@ pub fn output(cmd: &mut Command, what: &str) -> Result<Vec<u8>, String> {
 pub fn stdin_output(cmd: &mut Command, data: &[u8], what: &str) -> Result<Vec<u8>, String> {
     use std::io::Write;
     eprintln!("$ {what}");
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{what}: failed to spawn: {e}"))?;
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|_| format!("{what}: failed to spawn"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let query = data.to_vec();
     let label = what.to_string();
     let writer = std::thread::spawn(move || stdin.write_all(&query).map_err(|e| format!("{label}: stdin: {e}")));
-    let out = child.wait_with_output().map_err(|e| format!("{what}: {e}"))?;
+    let out = child.wait_with_output().map_err(|_| format!("{what}: wait failed"))?;
     writer.join().map_err(|_| format!("{what}: stdin writer panicked"))?.map_err(|e| format!("{what}: {e}"))?;
-    if out.status.success() { Ok(out.stdout) } else { Err(format!("{what}: exited with {}\n{}", out.status, String::from_utf8_lossy(&out.stderr))) }
+    if out.status.success() { Ok(out.stdout) } else { Err(format!("{what}: exited with {}", out.status)) }
 }
 
 /// Content SHA-256 of a directory tree: one `sha256  relative/path\n` line per regular file,
@@ -228,10 +228,10 @@ pub struct Tool {
 }
 
 pub fn tool(name: &'static str, version_arg: &[&str], expected: &str, hint: &str) -> Result<Tool, String> {
-    let out = Command::new(name).args(version_arg).output().map_err(|e| format!("{name} is required but could not run: {e}\ninstall: {hint}"))?;
+    let out = Command::new(name).args(version_arg).output().map_err(|_| format!("{name} is required but could not run\ninstall: {hint}"))?;
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     if !out.status.success() || !text.contains(expected) {
-        return Err(format!("{name} version mismatch: expected {expected:?}, got {:?}\ninstall: {hint}", text.trim()));
+        return Err(format!("{name} version mismatch\ninstall: {hint}"));
     }
     let path = which(name).ok_or_else(|| format!("{name} not found on PATH\ninstall: {hint}"))?;
     Ok(Tool { name, path, version: text.trim().lines().next().unwrap_or("").to_string() })

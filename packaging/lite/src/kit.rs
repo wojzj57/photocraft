@@ -41,6 +41,7 @@ pub const KIT_FILES: &[&str] = &[
     "src/support.rs",
     "src/source.rs",
     "src/package.rs",
+    "src/paths.rs",
     "tests/it/main.rs",
     "fixtures/PROVENANCE.md",
     "fixtures/SHA256SUMS",

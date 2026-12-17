@@ -7,6 +7,8 @@
 
 mod kit;
 mod package;
+#[path = "paths.rs"]
+mod paths;
 mod source;
 mod support;
 
@@ -17,6 +19,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 use kit::{OUT_NAME, RUST_VERSION, WASM_BINDGEN_VERSION, WASM_OPT_VERSION};
+use paths::{Root, delivery_gate, parent_configs, roots};
 use support::{Tool, absolute, clean_environment, clean_host_cargo_config, digest, exec, json_pretty, output, read, tool, tools_value, which, write};
 
 fn usage() -> String {
@@ -142,7 +145,7 @@ fn git_blob(source: &Path, spec: &str) -> Result<Vec<u8>, String> {
         .arg(source)
         .args(["show", spec])
         .output()
-        .map_err(|e| format!("git: {e}"))?;
+        .map_err(|_| "git: failed to spawn".to_string())?;
     if out.status.success() { Ok(out.stdout) } else { Err("git show failed".into()) }
 }
 
@@ -176,7 +179,7 @@ fn preflight(offline: bool) -> Result<Vec<Tool>, String> {
 /// Build the one-off cdylib from the private copy; return the three WASM stages.
 type WasmStages = (Vec<u8>, Vec<u8>, Vec<u8>);
 
-fn build(copy: &Path, target: &Path, stage: &Path, tools: &[Tool], offline: bool) -> Result<WasmStages, String> {
+fn build(copy: &Path, target: &Path, stage: &Path, tools: &[Tool], offline: bool, private: &[Root]) -> Result<WasmStages, String> {
     let cargo = which("cargo").ok_or("cargo not found on PATH")?;
     let mut cmd = Command::new(&cargo);
     cmd.current_dir(copy).args([
@@ -194,12 +197,16 @@ fn build(copy: &Path, target: &Path, stage: &Path, tools: &[Tool], offline: bool
         "--features",
         "lite-bindings",
         "--message-format=json",
-        "--target-dir",
     ]);
     if offline {
         cmd.arg("--offline");
     }
-    cmd.arg(target).args(["--", "--cfg", "photocraft_lite_entry"]);
+    // Keep the flag and its value adjacent; Cargo rejects an intervening --offline.
+    cmd.args(["--target-dir"]).arg(target);
+    // A separate matching target-cfg key keeps the audited triple/cfg flags and applies
+    // the remapping to every dependency's rustc call, not only the final crate.
+    cmd.args(["--config", &paths::config_argument(private)?]);
+    cmd.args(["--", "--cfg", "photocraft_lite_entry"]);
     let log = output(&mut cmd, "cargo rustc (isolated Lite cdylib)")?;
     let artifact = compiler_artifact(&log, "photocraft_io", target)?;
     let cargo_wasm = read(&artifact)?;
@@ -327,6 +334,7 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
         }
     }
     clean_environment()?;
+    paths::environment_preflight()?;
     // `--source` root's audited `.cargo/config.toml` may be the cwd (the thin forwarder and
     // CI both invoke from the checkout); no other parent configuration is accepted.
     clean_host_cargo_config(Some(&read(&source.join(".cargo/config.toml"))?))?;
@@ -365,7 +373,13 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
     let src = source::prepare(&source, &copy, compat)?;
     check_input_assets(compat, &copy)?;
     source::preflight_cargo(&copy, a.offline)?;
-    let (cargo_wasm, glue_wasm, final_wasm) = build(&copy, &target, &stage, &tools, a.offline)?;
+    // Build-only in-memory roots: no compat, report, recipe or external file keeps them.
+    let private = roots(&copy, &area, &target, &kit, &source, &out)?;
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from).map(|p| if p.is_absolute() { p } else { copy.join(p) }).unwrap_or_else(|| {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join(".cargo")).unwrap_or_else(std::env::temp_dir)
+    });
+    parent_configs(&copy, &cargo_home)?;
+    let (cargo_wasm, glue_wasm, final_wasm) = build(&copy, &target, &stage, &tools, a.offline, &private)?;
     let abi = abi_stage(&stage)?;
     let verification = verify_stage(&stage, &copy)?;
     package::assert_verification(&verification, &final_wasm, &abi)?;
@@ -374,7 +388,9 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
     // The ZIP's own hash is external (sidecar + verification.json), so there is no circular write.
     let recipe_sha = compat["recipeSha256"].as_str().ok_or("compat.toml lacks recipeSha256")?;
     let files = package::package_files(&stage, &copy, &src, &tools_value, kit_sha, recipe_sha)?;
+    let zip_name = format!("photocraft-lite-{}.zip", src.version);
     let zip = package::zip_store(&files)?;
+    let sidecar = format!("{}  {zip_name}\n", digest(&zip));
     let zip_info = json!({ "bytes": zip.len(), "sha256": digest(&zip) });
     sizes["zip"] = zip_info.clone();
     let rec = package::record(&package::RecordParts {
@@ -391,12 +407,16 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
         tools: &tools_value,
     })?;
 
+    // Serialize the two external files once and check those exact buffers together with
+    // all 13 actual package bytes. Nothing outside the private area is created on a hit.
+    let report = json_pretty(&rec)?;
+    delivery_gate(&files, sidecar.as_bytes(), &report, &private)?;
+
     // Commit to the external output only after the complete result has been assembled.
-    let zip_path = result.join(format!("photocraft-lite-{}.zip", src.version));
+    let zip_path = result.join(&zip_name);
     write(&zip_path, &zip)?;
-    let zip_name = format!("photocraft-lite-{}.zip", src.version);
-    write(&result.join(format!("{zip_name}.sha256")), format!("{}  {zip_name}\n", digest(&zip)).as_bytes())?;
-    write(&result.join("verification.json"), &json_pretty(&rec)?)?;
+    write(&result.join(format!("{zip_name}.sha256")), sidecar.as_bytes())?;
+    write(&result.join("verification.json"), &report)?;
     let readback = package::verify_only(&zip_path, None, true, compat)?;
     if readback["ok"] != true {
         return Err("delivered result failed its own read-back".into());
@@ -414,10 +434,10 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
             fs::copy(result.join(&name), &to).map_err(|e| format!("copy {} to {}: {e}", name, to.display()))?;
         }
     }
-    println!("PhotoCraft Lite {}: {}", src.version, out.join(format!("photocraft-lite-{}.zip", src.version)).display());
+    println!("PhotoCraft Lite {}: {}", src.version, zip_name);
     println!("  {} bytes, sha256 {}", zip.len(), digest(&zip));
     println!("  source: {} / {:?} / {}", src.kind, src.commit, src.content_sha);
-    println!("  verification: {} / {} checks passed", out.join("verification.json").display(), verification["checks"].as_array().map(|a| a.len()).unwrap_or(0));
+    println!("  verification: verification.json / {} checks passed", verification["checks"].as_array().map(|a| a.len()).unwrap_or(0));
     Ok(())
 }
 

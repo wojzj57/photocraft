@@ -122,6 +122,10 @@ Give each copied kit its own `CARGO_TARGET_DIR`: `env!("CARGO_MANIFEST_DIR")` is
 test binary, so sharing a cache between different copies can run another copy's binary and hide a
 host-specific regression.
 
+### Build-time path protection
+
+A new build now injects one target-cfg `--config` array of `--remap-path-prefix` flags into the isolated product Cargo subprocess, keeping the audited triple/cfg flags, entry cfg and `--target-dir`/`--offline` adjacent. It also refuses build-changing environment and Cargo config overrides early. Before any external output is created, the exact 13 package bytes and the two serialized external buffers are scanned for the build machine's private roots in raw, escaped, JSON and unaligned UTF-16 spellings; a hit fails with only a fixed member/root category. The root list lives in memory only and never enters the recipe, report, plan or source copy. `--plan`, bare `--verify-only` and strict report verification keep their original boundaries and are not subject to the build-machine gate. Each copied kit should still use its own `CARGO_TARGET_DIR` for the self-tests.
+
 ### Offline warm-up (optional)
 
 The first `cargo run --locked` may download the kit's own locked crates. The product's lock has

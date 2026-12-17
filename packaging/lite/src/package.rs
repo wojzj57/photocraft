@@ -388,15 +388,18 @@ pub fn verify_only(zip_path: &Path, source_arg: Option<&Path>, require_report: b
 
     // Optional CI mode: bind the package to the original source and a successful report.
     let report_path = zip_path.parent().unwrap_or(Path::new(".")).join("verification.json");
-    let report =
-        if require_report || source_arg.is_some() { Some(fs::read(&report_path).map_err(|e| format!("read {}: {e}", report_path.display()))?) } else { None };
+    let report = if require_report || source_arg.is_some() {
+        Some(fs::read(&report_path).map_err(|_| "verification.json could not be read".to_string())?)
+    } else {
+        None
+    };
     let report_value = report.as_ref().map(|b| serde_json::from_slice::<Value>(b).map_err(|e| format!("bad verification.json: {e}"))).transpose()?;
     // Q-03: --source reads verification.json, so it must be strictly checked. A bare
     // --verify-only remains an independent integrity/ABI check and reads no external report.
     if require_report || source_arg.is_some() {
         let v = report_value.as_ref().ok_or("--source/--require-report need verification.json")?;
         check_report(&ReportParts { manifest: &manifest, zip_hash: &hash, zip_bytes: zip.len(), version, compat, wasm, abi: &abi }, v)?;
-        out["report"] = json!({ "ok": true, "path": report_path.to_string_lossy() });
+        out["report"] = json!({ "ok": true, "name": "verification.json" });
     }
     if let (Some(s), Some(v)) = (source_arg, report_value.as_ref()) {
         let bound = bind_source(s, &manifest, v, compat)?;
