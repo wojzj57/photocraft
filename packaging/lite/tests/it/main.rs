@@ -166,6 +166,13 @@ fn kit_recipe_and_resources_are_self_consistent() {
         assert_eq!(r["recipeId"], kit::RECIPE_ID);
         assert_eq!(r["post"].as_object().unwrap().len(), 4);
     }
+    // The kit must carry the audited `.cargo/config.toml` bytes: strict report checking
+    // without --source needs them even from a clean cwd with no parent Cargo config.
+    let front = compat["inputs"].as_array().unwrap().iter().find_map(|r| r["front"][".cargo/config.toml"].as_str()).unwrap();
+    assert_eq!(support::digest(&fs::read(kit::resource("binding/cargo-config.toml")).unwrap()), front);
+    assert_eq!(fs::read_to_string(kit::resource("rustfmt.toml")).unwrap(), fs::read_to_string("../../rustfmt.toml").unwrap());
+    assert!(kit::KIT_FILES.contains(&"rustfmt.toml"));
+    assert!(kit::KIT_FILES.contains(&"binding/cargo-config.toml"));
     let sums = fs::read_to_string(kit::resource("fixtures/SHA256SUMS")).unwrap();
     for line in sums.lines() {
         let (h, f) = line.split_once("  ").unwrap();

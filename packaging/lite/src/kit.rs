@@ -31,7 +31,9 @@ pub const KIT_FILES: &[&str] = &[
     "abi.mjs",
     "compress.mjs",
     "verify.mjs",
+    "rustfmt.toml",
     "binding/build.rs",
+    "binding/cargo-config.toml",
     "binding/io-adapter.json",
     "binding/lite.rs",
     "src/main.rs",
@@ -154,6 +156,15 @@ fn check_recipe_data(json: &Value, text: &str) -> Result<(), String> {
     let (import, export) = anchor_digests(&adapter)?;
     if json["anchorImportSha256"] != import || json["anchorExportSha256"] != export {
         return Err("compat.toml anchor digests disagree with io-adapter.json".into());
+    }
+    let front = json["inputs"]
+        .as_array()
+        .ok_or("compat.toml has no inputs")?
+        .iter()
+        .find_map(|r| r["front"][".cargo/config.toml"].as_str())
+        .ok_or("compat.toml lacks the audited Cargo config")?;
+    if digest(&read(&resource("binding/cargo-config.toml"))?) != front {
+        return Err("binding/cargo-config.toml does not match the audited front image".into());
     }
     for (res, key) in [("binding/build.rs", "buildRsSha256"), ("binding/lite.rs", "bindingSha256")] {
         if digest(&read(&resource(res))?) != json[key].as_str().unwrap_or("") {

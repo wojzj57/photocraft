@@ -103,13 +103,13 @@ fn source_cargo_configs(a: &Args, compat: &Value) -> Vec<Vec<u8>> {
             out.push(head);
         }
     }
-    if let Some(front) = compat["inputs"].as_array().and_then(|a| a.iter().find_map(|r| r["front"][".cargo/config.toml"].as_str())) {
-        // The declared front image is a hash, not the file's bytes: recover the LF spelling
-        // from the kit's own audited Cargo config. Both spellings are checked below.
-        if let Ok(data) = read(&kit::resource(".cargo/config.toml")) {
-            out.push(data);
-        }
-        let _ = front;
+    // The declared front image is a hash, not the file's bytes. The kit carries the same
+    // audited LF bytes; both LF and CRLF spellings are generated below. `--require-report`
+    // without `--source` still has a candidate for a clean cwd and for a checkout root.
+    if compat["inputs"].as_array().is_some_and(|a| a.iter().any(|r| r["front"][".cargo/config.toml"].is_string()))
+        && let Ok(data) = read(&kit::resource("binding/cargo-config.toml"))
+    {
+        out.push(data);
     }
     let mut variants = Vec::new();
     for data in out {
@@ -430,8 +430,8 @@ fn main() {
             }
             // Q-05: strict CI verification must not inherit build-changing environment overrides.
             // The kit's own ABI host is the only script run; no code or script from the external
-            // package is executed. The thin `xtask lite` forwarder calls this kit from inside
-            // the source checkout, whose `.cargo/config.toml` is a known audited front image.
+            // package is executed. Strict report checking without --source uses the recipe's
+            // audited Cargo config front image to validate the caller's cwd.
             if a.source.is_some() || a.require_report {
                 clean_environment()?;
                 if !source_cargo_configs(&a, &compat).iter().any(|c| clean_host_cargo_config(Some(c)).is_ok()) {

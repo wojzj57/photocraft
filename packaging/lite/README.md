@@ -110,7 +110,7 @@ downloads a tool, fixture or product source at runtime.
 
 ### Offline warm-up (optional)
 
-The first `cargo run --locked` may download the kit's own 41 locked crates. The product's lock has
+The first `cargo run --locked` may download the kit's own locked crates. The product's lock has
 Git-pinned dependencies; a cold runner cannot build offline with only a source tree. In a trusted
 environment, warm both caches with `cargo fetch --locked --manifest-path <kit>/Cargo.toml` and
 `cargo fetch --locked --manifest-path <source>/Cargo.toml`, or use `cargo vendor` with a reviewed
