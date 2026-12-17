@@ -208,10 +208,29 @@ fn head_blob(root: &std::path::Path, spec: &str) -> Option<Vec<u8>> {
         .map(|o| o.stdout)
 }
 
+const AUDITED_PRODUCT_BLOBS: &[(&str, &str)] = &[
+    ("crates/io/Cargo.toml", "9a9e68399b1c56cc7b5ebf98639cf0a606486eab543a30a71247818081fdc131"),
+    ("crates/io/src/lib.rs", "907eda471499e07341b80515afa9e9463451bd75de4205fd12dcef2b1ab5d3f1"),
+];
+
+/// The independently audited product identity: these two front-image blobs are recorded in
+/// `compat.toml`'s fork family and are product-only source files, not kit resources or host
+/// lock files. A marker is called on every candidate root with the root's own `head_blob`;
+/// the same conditions decide whether the product-tree assertions must execute.
+fn audited_product_marker(root: &std::path::Path, head: &str, compat: &Value) -> bool {
+    AUDITED_PRODUCT_BLOBS.iter().all(|(path, digest)| {
+        let Ok(family) = compat["inputs"].as_array().ok_or("no input recipes") else {
+            return false;
+        };
+        let recorded = family.iter().any(|r| r["front"][path] == *digest);
+        recorded && head_blob(root, &format!("{head}:{path}")).is_some_and(|data| support::digest(&data) == *digest)
+    })
+}
+
 /// Is `root` really the product tree this kit was built from? An unrelated Git project can
 /// also have `.git`, `Cargo.toml`, `Cargo.lock`, or commit a copy of the kit. Require the Git
-/// top level, a concrete HEAD, the audited six-file front image from HEAD blobs, and exact
-/// byte identity of every committed kit resource. Only read-only `git` commands are used.
+/// top level, a concrete HEAD and the audited six-file front image from HEAD blobs. Only
+/// read-only `git` commands are used.
 fn product_tree(root: &std::path::Path) -> Option<(String, Vec<support::FileItem>)> {
     if !root.join(".git").exists() {
         return None;
@@ -238,6 +257,27 @@ fn product_tree(root: &std::path::Path) -> Option<(String, Vec<support::FileItem
         return None;
     }
     Some((version, items))
+}
+
+/// Concrete HEAD of a Git root, or an empty string when there is no top-level `.git` or the
+/// HEAD is not a concrete sha. The marker and the product-tree probe must see the same HEAD.
+fn concrete_head(root: &std::path::Path) -> String {
+    if !root.join(".git").exists() {
+        return String::new();
+    }
+    let head = String::from_utf8_lossy(&git_bytes(root, &["rev-parse", "HEAD"])).trim().to_string();
+    if head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) { head } else { String::new() }
+}
+
+/// Assert the product-tree identity and return its version and six-file front image. The
+/// audited marker requires the assertions to run in the real product tree; every built-in
+/// negative goes through the same marker decision and the same `product_tree` call, so a
+/// regression that returns early cannot pass silently in either direction.
+fn assert_product_tree(root: &std::path::Path, head: &str, compat: &Value) -> Option<(String, Vec<support::FileItem>)> {
+    let product = audited_product_marker(root, head, compat);
+    let recognised = product_tree(root);
+    assert_eq!(product, recognised.is_some(), "the audited product marker and product_tree disagree for {}", root.display());
+    recognised
 }
 
 const FIXTURE_VERSION: &str = "0.24.6";
@@ -376,7 +416,18 @@ fn product_tree_probe_rejects_unrelated_git_hosts_and_runs_in_the_product_tree()
     let temp = std::env::temp_dir().join(format!("photocraft-lite-probe-it-{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp);
     fs::create_dir_all(&temp).unwrap();
-    for (name, rust_host, kit_copy) in [("readme", false, false), ("rust-host", true, false), ("kit-copy-host", true, true)] {
+    // Graded negatives: no Rust files, a Rust root with an untracked kit, only the root lock
+    // committed, the minimal false-positive pair (root lock plus compat.toml), and two hosts
+    // that committed every kit byte (at the product path and at a different path). Each goes
+    // through the same marker decision and the same product-tree assertion as the real root.
+    for (name, rust_host, commits) in [
+        ("readme", false, &[][..]),
+        ("rust-host", true, &[][..]),
+        ("rust-lock-head", true, &["Cargo.lock"][..]),
+        ("rust-compat-min", true, &["Cargo.lock", "packaging/lite/compat.toml"][..]),
+        ("kit-copy-host", true, &["packaging"][..]),
+        ("kit-copy-tools-host", true, &["tools"][..]),
+    ] {
         let host = temp.join(name);
         fs::create_dir_all(&host).unwrap();
         git_bytes(&host, &["init", "-q"]);
@@ -387,45 +438,49 @@ fn product_tree_probe_rejects_unrelated_git_hosts_and_runs_in_the_product_tree()
             fs::write(host.join("Cargo.toml"), b"[workspace.package]\nversion = \"9.9.9\"\n").unwrap();
             fs::write(host.join("Cargo.lock"), b"[[package]]\nname = \"host\"\nversion = \"9.9.9\"\n").unwrap();
         }
-        if kit_copy {
+        if commits.contains(&"packaging") || commits.contains(&"tools") {
+            let sub = if commits.contains(&"tools") { "tools/lite" } else { "packaging/lite" };
             for file in kit::KIT_FILES {
-                let dest = host.join("packaging/lite").join(file);
+                let dest = host.join(sub).join(file);
                 fs::create_dir_all(dest.parent().unwrap()).unwrap();
                 fs::write(dest, fs::read(kit::resource(file)).unwrap()).unwrap();
             }
         }
         git_bytes(&host, &["add", "-A"]);
+        for spec in commits {
+            if *spec == "packaging" {
+                git_bytes(&host, &["add", "-f", "packaging/lite"]);
+            } else if *spec == "tools" {
+                git_bytes(&host, &["add", "-f", "tools/lite"]);
+            }
+        }
         git_bytes(&host, &["commit", "-q", "-m", "unrelated host"]);
-        assert!(product_tree(&host).is_none(), "{name} was mistaken for the product tree");
+        let head = concrete_head(&host);
+        assert!(!audited_product_marker(&host, &head, &compat), "{name} has the audited product blobs");
+        assert!(assert_product_tree(&host, &head, &compat).is_none(), "{name} was mistaken for the product tree");
     }
     let root = kit::kit_dir().join("../..");
-    match product_tree(&root) {
-        Some((version, items)) => {
-            let (six, _) = source::six_sha(&items, &version).unwrap();
-            let before = git_status(&root);
-            // A clean product checkout can actually run `--plan`; a tree with local edits is
-            // expected to be refused, which is the dirty-tree guard rather than a skip.
-            if before.is_empty() {
-                let plan = source::plan(&root, std::path::Path::new("."), &compat).unwrap();
-                assert_eq!(plan["kit"], compat["kitSha256"]);
-                assert_eq!(plan["recipe"]["sixSha256"], six);
-                assert_eq!(plan["version"], version);
-                assert_eq!(plan["writes"], json!([]));
-                assert_eq!(plan["dry_run"], true);
-                eprintln!("product-tree plan assertions executed: {version} / {six}");
-            } else {
-                assert!(source::plan(&root, std::path::Path::new("."), &compat).unwrap_err().contains("not clean"));
-                eprintln!("product-tree dirty-tree assertion executed: {version} / {six}");
-            }
-            assert_eq!(git_status(&root), before, "the probe did not write to the product tree");
+    let head = concrete_head(&root);
+    if let Some((version, items)) = assert_product_tree(&root, &head, &compat) {
+        let (six, _) = source::six_sha(&items, &version).unwrap();
+        let before = git_status(&root);
+        // A clean product checkout can actually run `--plan`; a tree with local edits is
+        // expected to be refused, which is the dirty-tree guard rather than a skip.
+        if before.is_empty() {
+            let plan = source::plan(&root, std::path::Path::new("."), &compat).unwrap();
+            assert_eq!(plan["kit"], compat["kitSha256"]);
+            assert_eq!(plan["recipe"]["sixSha256"], six);
+            assert_eq!(plan["version"], version);
+            assert_eq!(plan["writes"], json!([]));
+            assert_eq!(plan["dry_run"], true);
+            eprintln!("product-tree plan assertions executed: {version} / {six}");
+        } else {
+            assert!(source::plan(&root, std::path::Path::new("."), &compat).unwrap_err().contains("not clean"));
+            eprintln!("product-tree dirty-tree assertion executed: {version} / {six}");
         }
-        None => {
-            eprintln!("product-tree-only assertions skipped: {} is not the audited product tree", root.display());
-            assert!(
-                !root.join(".git").exists() || head_blob(&root, "HEAD:packaging/lite/compat.toml").is_none() || head_blob(&root, "HEAD:Cargo.lock").is_none(),
-                "a product tree with committed kit and lock blobs was not recognised"
-            );
-        }
+        assert_eq!(git_status(&root), before, "the probe did not write to the product tree");
+    } else {
+        eprintln!("product-tree-only assertions skipped: {} is not the audited product tree", root.display());
     }
     fs::remove_dir_all(temp).unwrap();
 }
