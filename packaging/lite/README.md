@@ -108,6 +108,20 @@ eligibility. `acceptance.independent` lists these.
 A missing/mismatched tool fails with its install hint, never a silent `latest`. The kit never
 downloads a tool, fixture or product source at runtime.
 
+### Kit self-tests in any host project
+
+`cargo +1.100.0 test --locked --offline` checks the kit's ZIP, report, recipe and resource
+contracts with a self-contained temporary Git fixture. It does not need a PhotoCraft checkout,
+does not write to the host project or the input source, and does not invoke `cargo` recursively.
+The fixture covers HEAD-tree blobs with `core.autocrlf=true`, exact snapshot bytes, a pure patch
+version change, dirty-tree refusal, and a read-only `--plan`. A separate regression rejects
+README-only Git hosts, unrelated Rust hosts with `Cargo.toml`/`Cargo.lock`, and hosts that commit
+a copy of the kit; in a real audited product tree it additionally checks that tree's HEAD blobs
+and `--plan` (or its dirty-tree refusal) instead. Both outcomes are printed with `--nocapture`.
+Give each copied kit its own `CARGO_TARGET_DIR`: `env!("CARGO_MANIFEST_DIR")` is compiled into the
+test binary, so sharing a cache between different copies can run another copy's binary and hide a
+host-specific regression.
+
 ### Offline warm-up (optional)
 
 The first `cargo run --locked` may download the kit's own locked crates. The product's lock has

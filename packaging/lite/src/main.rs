@@ -344,12 +344,14 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
     let out_parent = out.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(out_parent).map_err(|e| format!("create {}: {e}", out_parent.display()))?;
     let parent = if source::check_no_parent_workspace(&out_parent.join("source")).is_ok() { out_parent.to_path_buf() } else { std::env::temp_dir() };
-    let work = tempfile::Builder::new()
-        .prefix(".photocraft-lite-work-")
-        .tempdir_in(&parent)
-        .or_else(|_| tempfile::Builder::new().prefix("photocraft-lite-").tempdir_in(std::env::temp_dir()))
-        .map_err(|e| format!("create private work area: {e}"))?;
-    let area = absolute(work.path())?;
+    let mut entropy = |bytes: &mut [u8]| getrandom::getrandom(bytes).map_err(|e| e.to_string());
+    let work = support::private_work_area(&parent, &mut entropy).or_else(|(msg, fallback)| {
+        // The neutral parent can fail for filesystem reasons (for example a cross-drive
+        // output). Only that first creation attempt falls back to the system temp directory;
+        // an entropy failure or exhausted collisions must never be swallowed here.
+        if fallback { support::private_work_area(&std::env::temp_dir(), &mut entropy).map_err(|(msg, _)| msg) } else { Err(msg) }
+    })?;
+    let area = absolute(work.0.path())?;
     let same_fs = area.starts_with(out_parent);
     // The private work area never overlaps the kit, input or external output.
     source::check_paths(&kit, &source, &out, Some(&area))?;

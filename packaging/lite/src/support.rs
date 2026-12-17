@@ -241,3 +241,32 @@ pub fn tool(name: &'static str, version_arg: &[&str], expected: &str, hint: &str
 pub fn tools_value(tools: &[Tool]) -> serde_json::Value {
     serde_json::Value::Object(tools.iter().map(|t| (t.name.to_string(), serde_json::Value::String(t.version.clone()))).collect())
 }
+
+/// Explicit, small upper bound on system-entropy attempts; a test asserts its value.
+pub const WORK_ATTEMPTS: usize = 8;
+
+/// Returns the created `TempDir` and the exact prefix of every creation attempt, so tests
+/// can check fresh entropy, exclusive creation and the bounded number of attempts. A tuple
+/// keeps the prefix history usable without a binary-only dead field.
+///
+/// Create the private work area with a fresh 16-byte system-random prefix on each attempt.
+/// `Builder::rand_bytes(0)` makes each Builder call exactly one exclusive `create_dir`, so
+/// the total number of attempts is exactly `WORK_ATTEMPTS`; collisions are the only retried
+/// error, and each retry takes new entropy. Entropy failure, exhaustion and other IO errors
+/// are hard failures: the caller's system-temp fallback covers only `fallback: true`.
+pub fn private_work_area(parent: &Path, mut entropy: impl FnMut(&mut [u8]) -> Result<(), String>) -> Result<(tempfile::TempDir, Vec<String>), (String, bool)> {
+    let mut prefixes = Vec::new();
+    let mut last = None;
+    for _ in 0..WORK_ATTEMPTS {
+        let mut bytes = [0u8; 16];
+        entropy(&mut bytes).map_err(|e| (format!("private work area system entropy failed: {e}"), false))?;
+        let prefix = format!(".photocraft-lite-work-{}-", hex(&bytes));
+        prefixes.push(prefix.clone());
+        match tempfile::Builder::new().prefix(&prefix).rand_bytes(0).tempdir_in(parent) {
+            Ok(dir) => return Ok((dir, prefixes)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err((format!("create private work area: {e}"), true)),
+        }
+    }
+    Err((format!("private work area exhausted {WORK_ATTEMPTS} system-random attempts: {}", last.map(|e| e.to_string()).unwrap_or_default()), false))
+}
