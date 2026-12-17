@@ -497,14 +497,30 @@ fn scan_spelling(spelling: &str) -> String {
     if folded.is_empty() { spelling.to_string() } else { folded }
 }
 
+/// A byte immediately after a root spelling continues its last component when it is
+/// alphanumeric or ordinary filename punctuation: `R2/x`, `R_copy/x`, `R-copy/x` and
+/// `R.copy/x` are sibling names, not private-path leaks. A separator, quote, escape,
+/// control byte or arbitrary binary metadata ends the component instead. Ambiguous binary
+/// bytes therefore keep the conservative hit decision, while ordinary sibling names do not
+/// become false positives.
+fn continues_root_component(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'_' | b'-' | b'.' | b'+' | b'@' | b'~' | b'%' | b'$' | b'#' | b',' | b';' | b'&' | b'!' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'=' | b'^'
+        )
+}
+
 /// Count private-root needles in arbitrary binary bytes. A root is an absolute component
 /// sequence, so its start is a component boundary regardless of the preceding byte: a WASM
 /// LEB128 length byte, an arbitrary ASCII letter/digit or a non-UTF-8 byte immediately
-/// before a complete root must not veto the match. Only an alphanumeric byte continuing the
-/// last root component vetoes it, so sibling names (`<root>2/x`) stay clean; a separator,
-/// quote, control byte, escape or end of data after the root is a real child/encoding.
+/// before a complete root must not veto the match. Only a byte continuing the last root
+/// component vetoes it, so sibling names (`<root>2/x`, `<root>_copy/x`) stay clean; a
+/// separator, quote, control byte, escape or end of data after the root is a real
+/// child/encoding. An empty needle set, empty haystack, shorter/equal-length haystack and
+/// the last possible start are all bounded by the shortest non-empty needle.
 fn scan_needles(hay: &[u8], needles: &[(Vec<u8>, &'static str)], counts: &mut BTreeMap<&'static str, usize>) {
-    let Some(min) = needles.iter().map(|(n, _)| n.len()).min() else {
+    let Some(min) = needles.iter().filter(|(n, _)| !n.is_empty()).map(|(n, _)| n.len()).min() else {
         return;
     };
     let mut by_first: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
@@ -513,14 +529,19 @@ fn scan_needles(hay: &[u8], needles: &[(Vec<u8>, &'static str)], counts: &mut BT
             by_first.entry(n[0]).or_default().push(i);
         }
     }
-    for i in 0..=hay.len().saturating_sub(min) {
+    if hay.len() < min {
+        return;
+    }
+    for i in 0..=hay.len() - min {
         let Some(candidates) = by_first.get(&hay[i]) else {
             continue;
         };
         for &j in candidates {
             let (n, category) = &needles[j];
-            let end = i + n.len();
-            if end <= hay.len() && &hay[i..end] == n.as_slice() && (end == hay.len() || !hay[end].is_ascii_alphanumeric()) {
+            let Some(end) = i.checked_add(n.len()).filter(|end| *end <= hay.len()) else {
+                continue;
+            };
+            if &hay[i..end] == n.as_slice() && (end == hay.len() || !continues_root_component(hay[end])) {
                 *counts.entry(category).or_default() += 1;
             }
         }
@@ -691,8 +712,43 @@ pub fn self_test() {
     let json = br#"{"generated":"C:\\Users\\A B\\root\\x"}"#;
     assert!(!member_hits("test", json, &roots, true, false).is_empty(), "missed escaped JSON");
     // Sibling component names are not the root or its child, even in binary/JSON bytes.
-    for near in ["C:/Users/A B/root2/x", "C:/Users/A B/rootx/y", "x C:/Users/A B/root2/x"] {
-        assert!(member_hits("test", near.as_bytes(), &roots, true, true).is_empty(), "false hit for {near}");
+    // Underscore, dash and dot are ordinary filename punctuation, not separators after R.
+    let near_names = [
+        "C:/Users/A B/root2/x",
+        "C:/Users/A B/rootx/y",
+        "x C:/Users/A B/root2/x",
+        "C:/Users/A B/root_copy/x",
+        "C:/Users/A B/root-copy/x",
+        "C:/Users/A B/root.copy/x",
+    ];
+    for near in near_names {
+        for member in ["wasm", "notice", "sidecar", "report"] {
+            assert!(member_hits(member, near.as_bytes(), &roots, true, true).is_empty(), "false hit for {member} {near}");
+        }
+    }
+    // An actual private parent of those siblings is still a real hit; the single-root
+    // negatives above are a scanner decision, not a licence to ignore an upper root.
+    let parent_roots = vec![Root { spelling: "C:/Users/A B".into(), category: "parent-root", to: "/pc/work" }, r.clone()];
+    for near in near_names {
+        assert!(member_hits("wasm", near.as_bytes(), &parent_roots, true, true).iter().any(|h| h.category == "parent-root"), "missed parent root for {near}");
+    }
+    // Empty/short buffers and the last possible start are safe at the scanner layer; an
+    // empty root set scans nothing, and other delivery contracts stay in delivery_gate.
+    let spelling = scan_spelling(&r.spelling);
+    let shortest = encodings(&spelling).iter().map(|e| normalized(e).len()).min().unwrap();
+    for data in [&b""[..], b"c", b"c:/", &vec![b'x'; shortest - 1][..], &vec![b'x'; shortest][..], &vec![b'c'; shortest][..]] {
+        assert!(member_hits("wasm", data, &roots, false, false).is_empty(), "scanner unsafe for {} bytes", data.len());
+    }
+    assert!(member_hits("wasm", b"short buffer", &[], false, false).is_empty());
+    let mut last_start = vec![b'x'; shortest - 1];
+    last_start.extend_from_slice(spelling.as_bytes());
+    assert!(!member_hits("wasm", &last_start, &roots, false, false).is_empty(), "missed root at the last start");
+    // Real R followed by a separator, end of data, quote, control byte or binary metadata
+    // is still a hit; only a byte continuing the final component is excluded.
+    for suffix in [b"/x.rs" as &[u8], b"\\x.rs", b"\"", b"\0", b"\x01", b"\xef"] {
+        let mut data = b"C:/Users/A B/root".to_vec();
+        data.extend_from_slice(suffix);
+        assert!(!member_hits("wasm", &data, &roots, false, false).is_empty(), "missed root before {suffix:?}");
     }
     // A WASM length byte or arbitrary alphanumeric byte immediately before a complete root
     // is binary metadata, not a path component; the root must still be found.
