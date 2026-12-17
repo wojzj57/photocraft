@@ -681,8 +681,8 @@ pub fn preflight_cargo(copy: &Path, offline: bool) -> Result<(), String> {
     }
     let cfg = copy.join(".cargo/config.toml");
     if cfg.is_file() {
-        let text = fs::read_to_string(&cfg).map_err(|e| format!("read {}: {e}", cfg.display()))?;
-        let v: toml::Value = toml::from_str(&text).map_err(|e| format!("parse .cargo/config.toml: {e}"))?;
+        let text = fs::read_to_string(&cfg).map_err(|_| "input .cargo/config.toml could not be read safely".to_string())?;
+        let v: toml::Value = toml::from_str(&text).map_err(|_| "input .cargo/config.toml could not be parsed safely".to_string())?;
         let s = v.to_string();
         if s.contains("wasm32-unknown-unknown") && s.contains("rustflags") {
             return Err("input .cargo/config.toml sets wasm32 rustflags".into());

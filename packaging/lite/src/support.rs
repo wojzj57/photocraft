@@ -86,7 +86,7 @@ pub fn which(name: &str) -> Option<PathBuf> {
 
 pub fn exec(cmd: &mut Command, what: &str) -> Result<(), String> {
     eprintln!("$ {what}");
-    let status = cmd.status().map_err(|_| format!("{what}: failed to spawn"))?;
+    let status = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().map_err(|_| format!("{what}: failed to spawn"))?;
     if status.success() { Ok(()) } else { Err(format!("{what}: exited with {status}")) }
 }
 

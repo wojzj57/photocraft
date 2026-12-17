@@ -37,9 +37,6 @@ fn bad_root(text: &str) -> Result<(), String> {
             return Err("ambiguous private root component".into());
         }
     }
-    if text.contains('=') {
-        return Err("private root cannot be encoded losslessly".into());
-    }
     // Only absolute roots are accepted: a drive root, extended drive path, UNC path,
     // POSIX absolute path or a Windows drive with a forward-slash spelling.
     let absolute = text.starts_with('/')
@@ -249,6 +246,20 @@ pub fn config_argument(roots: &[Root]) -> Result<String, String> {
     Ok(format!("{key}={encoded}"))
 }
 
+/// Byte-identical, audited `.cargo/config.toml` in the private copy. Both recipe families
+/// record the same front-image hash. The file's `[alias]` and MSVC target flags do not
+/// participate in `cargo rustc`'s WASM flags; allowing it is limited to the one path whose
+/// exact bytes were already verified by `source::adapt` against the selected recipe.
+const AUDITED_COPY_CONFIG: &str = ".cargo/config.toml";
+const AUDITED_CONFIG_SHA256: &str = "77ed544f1a042c729cf9a8d9160f39741c590d2820762f3189e7d43e6786bb1c";
+
+fn audited_copy_config(path: &Path, copy: &Path) -> bool {
+    if !path.is_file() || absolute(&copy.join(AUDITED_COPY_CONFIG)).ok().as_deref() != absolute(path).ok().as_deref() {
+        return false;
+    }
+    read(path).is_ok_and(|data| crate::support::digest(&data) == AUDITED_CONFIG_SHA256)
+}
+
 /// Keys that would change flags, the compiler, wrappers or where intermediate files go.
 const DANGEROUS_KEYS: &[&str] = &[
     "build.rustflags",
@@ -264,12 +275,30 @@ const DANGEROUS_KEYS: &[&str] = &[
     "target-dir",
 ];
 
-fn dangerous_key(key: &str) -> bool {
+/// Fixed, bounded category for a dangerous config key. Never returns the key itself: TOML
+/// table names (alias names, target cfg strings) are arbitrary external text.
+fn dangerous_category(key: &str) -> Option<&'static str> {
     let k = key.to_ascii_lowercase();
-    DANGEROUS_KEYS.contains(&k.as_str())
-        || k.starts_with("target.") && (k.ends_with(".rustflags") || k.ends_with(".linker") || k.ends_with(".runner") || k.ends_with(".rustc-wrapper"))
-        || k.starts_with("build.rustflags.")
-        || k.starts_with("alias.")
+    if DANGEROUS_KEYS.contains(&k.as_str()) {
+        return Some(match k.as_str() {
+            "build.rustflags" | "rustc" => "rustflags",
+            "build.rustc" | "build.rustc-wrapper" | "build.rustc-workspace-wrapper" | "rustc-workspace-wrapper" => "compiler",
+            "build.build-dir" | "build.target-dir" | "target-dir" => "build-dir",
+            "target" => "target",
+            _ => "audited-flags",
+        });
+    }
+    if k.starts_with("target.") && (k.ends_with(".rustflags") || k.ends_with(".linker") || k.ends_with(".runner") || k.ends_with(".rustc-wrapper")) {
+        return Some("target");
+    }
+    if k.starts_with("build.rustflags.") {
+        return Some("rustflags");
+    }
+    None
+}
+
+fn dangerous_key(key: &str) -> bool {
+    dangerous_category(key).is_some()
 }
 
 /// Collect TOML table keys recursively, including target-cfg tables and `[build]` entries.
@@ -294,7 +323,7 @@ fn keys_of(v: &Toml, prefix: &str, out: &mut BTreeSet<String>) {
 /// Walk a Cargo config file and its `include` chain. A parse failure, an unsafe include, a
 /// key that could override the audited flags or an external remap is a static preflight
 /// category; the parser's own text and config contents are never returned.
-pub fn config_preflight(path: &Path, seen: &mut BTreeSet<PathBuf>, env_blocked: &mut bool) -> Result<(), String> {
+pub fn config_preflight(path: &Path, seen: &mut BTreeSet<PathBuf>, _env_blocked: &mut bool, copy: &Path) -> Result<(), String> {
     let p = absolute(path)?;
     if !seen.insert(p.clone()) {
         return Ok(());
@@ -304,12 +333,12 @@ pub fn config_preflight(path: &Path, seen: &mut BTreeSet<PathBuf>, env_blocked: 
     let v: Toml = toml::from_str(&text).map_err(|_| "product Cargo config could not be parsed safely".to_string())?;
     let mut keys = BTreeSet::new();
     keys_of(&v, "", &mut keys);
+    let audited = audited_copy_config(&p, copy);
     for key in &keys {
-        if dangerous_key(key) {
-            if key.contains("build-dir") {
-                *env_blocked = true;
-            }
-            return Err(format!("product Cargo config changes audited flags: {key}"));
+        if let Some(category) = dangerous_category(key)
+            && !audited
+        {
+            return Err(format!("product Cargo config changes audited flags: {category}"));
         }
     }
     for value in collect_values(&v) {
@@ -328,12 +357,21 @@ pub fn config_preflight(path: &Path, seen: &mut BTreeSet<PathBuf>, env_blocked: 
                     let Some(s) = item.as_str() else {
                         return Err("product Cargo config include is not a string".into());
                     };
+                    if Path::new(s).components().any(|c| c == std::path::Component::ParentDir) || Path::new(s).is_symlink() {
+                        return Err("product Cargo config include escapes its parent".into());
+                    }
                     let child = PathBuf::from(s);
                     let child = if child.is_absolute() { child } else { p.parent().unwrap_or(Path::new(".")).join(child) };
+                    let Ok(child) = absolute(&child) else {
+                        return Err("product Cargo config include escapes its parent".into());
+                    };
                     if !child.starts_with(p.parent().unwrap_or(Path::new("."))) {
                         return Err("product Cargo config include escapes its parent".into());
                     }
-                    config_preflight(&child, seen, env_blocked)?;
+                    if child.is_symlink() {
+                        return Err("product Cargo config include is not a regular file".into());
+                    }
+                    config_preflight(&child, seen, _env_blocked, copy)?;
                 }
             }
             _ => return Err("product Cargo config include has an unsafe type".into()),
@@ -362,7 +400,14 @@ fn collect_values(v: &Toml) -> Vec<&Toml> {
 
 /// Build-only environment preflight: refuse unaudited override layers before Cargo starts.
 pub fn environment_preflight() -> Result<(), String> {
-    for var in ["CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_TARGET_DIR"] {
+    for var in [
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_BUILD_BUILD_DIR",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_TARGET_DIR",
+    ] {
         if std::env::var_os(var).is_some() {
             return Err(format!("{var} must not be set: it can override the isolated product build"));
         }
@@ -374,13 +419,13 @@ pub fn environment_preflight() -> Result<(), String> {
 /// change flags, wrappers, the compiler or the intermediate build directory.
 pub fn parent_configs(copy: &Path, cargo_home: &Path) -> Result<(), String> {
     let mut seen = BTreeSet::new();
-    let mut env_blocked = false;
+    let mut blocked = false;
     let mut dir = Some(copy);
     while let Some(d) = dir {
         for name in ["config", "config.toml"] {
             let p = d.join(".cargo").join(name);
             if p.is_file() {
-                config_preflight(&p, &mut seen, &mut env_blocked)?;
+                config_preflight(&p, &mut seen, &mut blocked, copy)?;
                 break; // Cargo prefers `config` over `config.toml`.
             }
         }
@@ -389,12 +434,9 @@ pub fn parent_configs(copy: &Path, cargo_home: &Path) -> Result<(), String> {
     for name in ["config", "config.toml"] {
         let p = cargo_home.join(name);
         if p.is_file() {
-            config_preflight(&p, &mut seen, &mut env_blocked)?;
+            config_preflight(&p, &mut seen, &mut blocked, copy)?;
             break;
         }
-    }
-    if env_blocked {
-        return Err("product Cargo config requests an external build directory".into());
     }
     Ok(())
 }
@@ -410,7 +452,7 @@ pub struct Hit {
 /// All known encodings of a root spelling that the scan checks, including unaligned
 /// UTF-16 LE/BE and JSON escape spellings. A bounded window keeps the scan linear.
 fn encodings(spelling: &str) -> Vec<Vec<u8>> {
-    let mut variants = vec![spelling.to_string(), spelling.replace('\\', "\\\\"), spelling.replace('\\', "/")];
+    let mut variants = vec![spelling.to_string(), spelling.replace('/', "\\\\"), spelling.replace('\\', "\\\\"), spelling.replace('\\', "/")];
     let json = serde_json::to_string(spelling).unwrap_or_default();
     if json.len() >= 2 {
         variants.push(json[1..json.len() - 1].to_string());
@@ -448,6 +490,45 @@ fn normalized(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Normalized spelling used for scanning: a trailing separator is not part of the root's
+/// component sequence, and a bare directory root must never fold to an empty needle.
+fn scan_spelling(spelling: &str) -> String {
+    let folded = fold(spelling);
+    if folded.is_empty() { spelling.to_string() } else { folded }
+}
+
+/// Count private-root needles in arbitrary binary bytes. A root is an absolute component
+/// sequence, so its start is a component boundary regardless of the preceding byte: a WASM
+/// LEB128 length byte, an arbitrary ASCII letter/digit or a non-UTF-8 byte immediately
+/// before a complete root must not veto the match. Only an alphanumeric byte continuing the
+/// last root component vetoes it, so sibling names (`<root>2/x`) stay clean; a separator,
+/// quote, control byte, escape or end of data after the root is a real child/encoding.
+fn scan_needles(hay: &[u8], needles: &[(Vec<u8>, &'static str)], counts: &mut BTreeMap<&'static str, usize>) {
+    let Some(min) = needles.iter().map(|(n, _)| n.len()).min() else {
+        return;
+    };
+    let mut by_first: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+    for (i, (n, _)) in needles.iter().enumerate() {
+        if !n.is_empty() {
+            by_first.entry(n[0]).or_default().push(i);
+        }
+    }
+    for i in 0..=hay.len().saturating_sub(min) {
+        let Some(candidates) = by_first.get(&hay[i]) else {
+            continue;
+        };
+        for &j in candidates {
+            let (n, category) = &needles[j];
+            let end = i + n.len();
+            if end <= hay.len() && &hay[i..end] == n.as_slice() && (end == hay.len() || !hay[end].is_ascii_alphanumeric()) {
+                *counts.entry(category).or_default() += 1;
+            }
+        }
+    }
+}
+
+/// Count a fixed relative generic marker. Unlike an absolute root, its preceding and
+/// following ASCII alphanumerics are ordinary word characters and do not form a path.
 fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() || needle.len() > haystack.len() {
         return 0;
@@ -472,16 +553,18 @@ fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
 fn member_hits(member: &'static str, data: &[u8], roots: &[Root], parse_json: bool, extra: bool) -> Vec<Hit> {
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let hay = normalized(data);
-    let mut enc_cache: BTreeMap<&str, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut enc_cache: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut needles: Vec<(Vec<u8>, &'static str)> = Vec::new();
     for r in roots {
-        let encs = enc_cache.entry(&r.spelling).or_insert_with(|| encodings(&r.spelling));
+        let spelling = scan_spelling(&r.spelling);
+        let encs = enc_cache.entry(spelling.clone()).or_insert_with(|| encodings(&spelling));
         for e in encs {
-            let n = count_occurrences(&hay, &normalized(e));
-            if n > 0 {
-                *counts.entry(r.category).or_default() += n;
-            }
+            needles.push((normalized(e), r.category));
         }
     }
+    needles.sort();
+    needles.dedup();
+    scan_needles(&hay, &needles, &mut counts);
     if parse_json && let Ok(v) = serde_json::from_slice::<Value>(data) {
         for s in json_strings(&v) {
             let f = fold(&s);
@@ -582,7 +665,8 @@ pub fn self_test() {
     }
     assert!(_virtual.starts_with("/pc/"));
     assert!(bad_root("").is_err());
-    assert!(bad_root("C:\\a=b").is_err());
+    assert!(bad_root("/tmp/../ambiguous").is_err());
+    assert!(config_argument(&[Root { spelling: "C:\\A B=x\\root".into(), category: "test-root", to: "/pc/src" }]).unwrap().contains("C:\\A B=x\\root=/pc/src"));
     assert!(bad_root("relative/path").is_err());
     assert!(fold("C:\\Users\\A//B") == "c:/users/a/b");
     assert!(component_prefix("c:/users/a/b", "c:/users/a"));
@@ -606,6 +690,29 @@ pub fn self_test() {
     assert!(!member_hits("test", &odd, &roots, false, false).is_empty(), "missed unaligned UTF-16LE");
     let json = br#"{"generated":"C:\\Users\\A B\\root\\x"}"#;
     assert!(!member_hits("test", json, &roots, true, false).is_empty(), "missed escaped JSON");
+    // Sibling component names are not the root or its child, even in binary/JSON bytes.
+    for near in ["C:/Users/A B/root2/x", "C:/Users/A B/rootx/y", "x C:/Users/A B/root2/x"] {
+        assert!(member_hits("test", near.as_bytes(), &roots, true, true).is_empty(), "false hit for {near}");
+    }
+    // A WASM length byte or arbitrary alphanumeric byte immediately before a complete root
+    // is binary metadata, not a path component; the root must still be found.
+    for prefix in *b"9AL" {
+        let mut data = vec![0xab, prefix];
+        data.extend_from_slice(b"C:/Users/A B/root/x.rs");
+        data.push(0xef);
+        assert!(!member_hits("test", &data, &roots, false, false).is_empty(), "missed binary root after {prefix}");
+    }
+    let tail = vec![
+        Root { spelling: "C:/Users/A B/root/".into(), category: "test-root", to: "/pc/src" },
+        Root { spelling: "C:/Users/A B/root\\".into(), category: "test-root", to: "/pc/src" },
+    ];
+    for child in ["generated.rs", "src/main.rs"] {
+        let data = format!("C:/Users/A B/root/{child}").into_bytes();
+        assert!(!member_hits("test", &data, &tail, false, false).is_empty(), "missed trailing-separator root child {child}");
+    }
+    let escaped = "C:/Users/A B/root/".chars().map(|c| format!("\\u{:04x}", c as u32)).collect::<String>();
+    let data = format!("{{\"a\":\"{escaped}generated.rs\"}}").into_bytes();
+    assert!(!member_hits("test", &data, &tail, true, false).is_empty(), "missed escaped trailing-separator root");
     let args = config_argument(&roots).unwrap();
     assert!(args.starts_with("target.'cfg(all(target_arch = \"wasm32\", target_os = \"unknown\"))'.rustflags="));
     assert!(args.ends_with("]"));
@@ -624,14 +731,35 @@ pub fn preflight_self_test(dir: &std::path::Path) {
     fs_create(&cfg, b"[net]\noffline = true\n");
     let mut seen = std::collections::BTreeSet::new();
     let mut blocked = false;
-    assert!(config_preflight(&cfg, &mut seen, &mut blocked).is_ok());
+    let copy = dir.join("copy");
+    assert!(config_preflight(&cfg, &mut seen, &mut blocked, &copy).is_ok());
     assert!(!blocked);
     fs_create(&cfg, b"[build]\nrustflags = [\"--cfg x\"]\n");
-    assert!(config_preflight(&cfg, &mut std::collections::BTreeSet::new(), &mut blocked).unwrap_err().contains("audited flags"));
+    assert!(config_preflight(&cfg, &mut std::collections::BTreeSet::new(), &mut blocked, &copy).unwrap_err().contains("audited flags"));
     fs_create(&cfg, b"include = \"other.toml\"\n");
-    assert!(config_preflight(&cfg, &mut std::collections::BTreeSet::new(), &mut blocked).unwrap_err().contains("include"));
+    assert!(config_preflight(&cfg, &mut std::collections::BTreeSet::new(), &mut blocked, &copy).unwrap_err().contains("include"));
     fs_create(&cfg, b"[build]\nbuild-dir = \"/tmp/x\"\n");
-    assert!(config_preflight(&cfg, &mut std::collections::BTreeSet::new(), &mut blocked).unwrap_err().contains("audited flags"));
+    assert!(config_preflight(&cfg, &mut std::collections::BTreeSet::new(), &mut blocked, &copy).unwrap_err().contains("audited flags"));
+    // The one audited private-copy config is allowed by exact path and exact bytes; arbitrary
+    // table names, values, parse failures and diagnostics never appear in an error.
+    fs_create(&dir.join("copy/.cargo/config.toml"), include_bytes!("../binding/cargo-config.toml"));
+    assert!(config_preflight(&dir.join("copy/.cargo/config.toml"), &mut std::collections::BTreeSet::new(), &mut blocked, &copy).is_ok());
+    for (label, bytes) in [
+        ("hostile-key", b"[alias.\"PSEUDO-PRIVATE-ROOT\"]\nx = \"run\"\n".as_slice()),
+        ("hostile-value", b"[alias]\nx = \"PSEUDO-PRIVATE-ROOT\"\n".as_slice()),
+        ("parse", b"[PSEUDO-PRIVATE-ROOT\n".as_slice()),
+    ] {
+        fs_create(&dir.join("copy/.cargo/config.toml"), bytes);
+        let r = config_preflight(&dir.join("copy/.cargo/config.toml"), &mut std::collections::BTreeSet::new(), &mut blocked, &copy);
+        // A pseudo-private token in a non-dangerous key or value is ordinary config data;
+        // only a dangerous key or a parse failure produces a fixed-category refusal.
+        if let Err(e) = r {
+            assert!(!e.contains("PSEUDO-PRIVATE-ROOT"), "{label} echoed config text: {e}");
+        }
+    }
+    fs_create(&cfg, b"[target.'cfg(PSEUDO-PRIVATE-ROOT)']\nrustflags = []\n");
+    let e = config_preflight(&cfg, &mut std::collections::BTreeSet::new(), &mut blocked, &copy).unwrap_err();
+    assert!(!e.contains("PSEUDO-PRIVATE-ROOT") && e.contains("audited flags"));
     let roots = vec![Root { spelling: "C:\\Host\\Private".into(), category: "host-root", to: "/pc/src" }];
     let mut files = std::collections::BTreeMap::new();
     for i in 0..13 {
