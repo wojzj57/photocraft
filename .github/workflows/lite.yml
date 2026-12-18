@@ -79,7 +79,6 @@ env:
   CARGO_INCREMENTAL: 0
   # Host-tool cache only, outside the checked-out source. The portable tool uses
   # its own exclusive target for the product build; no shared cache on PRs.
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../lite-ci/host-cache
   NODE_ARCHIVE_URL: https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-x64.tar.xz
   NODE_ARCHIVE_SHA256: f4cb75bb036f0d0eddf6b79d9596df1aaab9ddccd6a20bf489be5abe9467e84e
   WASM_BINDGEN_ARCHIVE_URL: https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
@@ -232,6 +231,8 @@ jobs:
       # rules, private adaptation, build, acceptance, ZIP, sidecar and report.
       - name: Build and verify the Lite package
         shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lite-ci/host-cache
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/lite-out"
@@ -583,6 +584,7 @@ jobs:
       - name: Re-verify the downloaded ZIP with the portable entry point
         shell: bash
         env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lite-ci/host-cache
           ZIP_NAME: ${{ needs.build.outputs.zip-name }}
         run: |
           set -euo pipefail
