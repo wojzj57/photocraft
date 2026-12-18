@@ -1,0 +1,1150 @@
+# NO-PUBLISH rehearsal entry point. Same-repo, dedicated PR only.
+#
+# This workflow prepares a later approved, same-repo dedicated PR whose head
+# branch is wojzj57/photocraft-lite-rehearsal-pr. Nothing here is a release,
+# tag, draft, publication input, production gate or a change to an existing
+# control component. It does not call fork-release.yml, the shared platforms
+# workflow, the draft-release action, the release control logic, or any write
+# API. Its artifacts are rehearsal-only and must never be used for launch.
+#
+# Trust boundary: a same-repo pull_request event (never the privileged variant
+# of that event), fixed repository ID, same-repo head, one dedicated head branch,
+# one approved actor, no environments and no credentials of any kind. Expensive
+# jobs run only on `opened`. The empty top-level permissions block and per-job
+# read scopes are intentional; no job receives a write scope of any kind.
+name: Fork release read-only check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  group: fork-release-check-${{ github.repository_id }}-${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  # Cheap structural gate: runs on every allowed pull_request action so the
+  # event/identity constraints below are always checked, while the expensive
+  # macOS/Lite/credits work is reserved for `opened`.
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      head-sha: ${{ steps.identity.outputs.head-sha }}
+      merge-sha: ${{ steps.identity.outputs.merge-sha }}
+      head-tree: ${{ steps.tree.outputs.head-tree }}
+      allowed: ${{ steps.identity.outputs.allowed }}
+      base-sha: ${{ steps.base.outputs.base-sha }}
+      version: ${{ steps.base.outputs.version }}
+      build-date: ${{ steps.base.outputs.build-date }}
+      pr-number: ${{ steps.identity.outputs.pr-number }}
+    steps:
+      - name: Check the rehearsal identity and separate H from P
+        id: identity
+        shell: bash
+        env:
+          EXPECTED_REPOSITORY: wojzj57/photocraft
+          EXPECTED_REPOSITORY_ID: '1416703228'
+          EXPECTED_HEAD_REPOSITORY_ID: '1416703228'
+          EXPECTED_HEAD_REF: wojzj57/photocraft-lite-rehearsal-pr
+          EXPECTED_ACTOR: wojzj57
+          EXPECTED_ACTOR_ID: '44139210'
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ACTOR: ${{ github.actor }}
+          ACTOR_ID: ${{ github.actor_id }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          EVENT_ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          # H = exact PR head; P = exact event merge. Never mix the two.
+          # GITHUB_SHA is P on pull_request; HEAD_SHA must not be treated as P,
+          # and P must not be passed as the Lite source or PHOTOCRAFT_BUILD_SHA.
+          head_sha="$PR_HEAD_SHA"
+          merge_sha="$GITHUB_SHA"
+          if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ || ! "$merge_sha" =~ ^[0-9a-f]{40}$ || "$head_sha" == "$merge_sha" ]]; then
+            echo "Expected distinct full head and merge SHAs" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REPOSITORY" != "$EXPECTED_REPOSITORY" || "$GITHUB_REPOSITORY_ID" != "$EXPECTED_REPOSITORY_ID" ||
+                "$GITHUB_EVENT_NAME" != pull_request || "$PR_HEAD_REPO_ID" != "$EXPECTED_HEAD_REPOSITORY_ID" ||
+                "$PR_HEAD_REF" != "$EXPECTED_HEAD_REF" || "$PR_BASE_REF" != main ||
+                "$ACTOR" != "$EXPECTED_ACTOR" || "$ACTOR_ID" != "$EXPECTED_ACTOR_ID" ||
+                "$TRIGGERING_ACTOR" != "$EXPECTED_ACTOR" ]]; then
+            echo "Not the approved same-repo, dedicated-branch, approved-actor rehearsal PR" >&2
+            exit 1
+          fi
+          case "$EVENT_ACTION" in opened|synchronize|reopened) ;; *) echo "Unsupported action" >&2; exit 1 ;; esac
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ || ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ||
+                "$GITHUB_REF" != "refs/pull/$PR_NUMBER/merge" ||
+                "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo "Not the approved numeric first-attempt pull_request merge ref" >&2
+            exit 1
+          fi
+          # Y = tree of H, taken from the explicitly checked-out head commit.
+          echo "head-sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "merge-sha=$merge_sha" >> "$GITHUB_OUTPUT"
+          echo "pr-number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "allowed=$([ "$EVENT_ACTION" = opened ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the exact PR head H
+        if: ${{ steps.identity.outputs.allowed == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.identity.outputs.head-sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Record H's tree as Y
+        id: tree
+        if: ${{ steps.identity.outputs.allowed == 'true' }}
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.identity.outputs.head-sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]]; then
+            echo "Checkout is not the PR head H" >&2
+            exit 1
+          fi
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          if [[ ! "$tree" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Checked-out head has no full tree SHA" >&2
+            exit 1
+          fi
+          echo "head-tree=$tree" >> "$GITHUB_OUTPUT"
+
+      - name: Verify P's parents, the workflow source, V and one UTC date
+        id: base
+        if: ${{ steps.identity.outputs.allowed == 'true' }}
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.identity.outputs.head-sha }}
+          MERGE_SHA: ${{ steps.identity.outputs.merge-sha }}
+          HEAD_TREE: ${{ steps.tree.outputs.head-tree }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_WORKFLOW_REF: wojzj57/photocraft/.github/workflows/fork-release-check.yml@refs/pull/${{ github.event.pull_request.number }}/merge
+        run: |
+          set -euo pipefail
+          # materialise P, the event's merge commit, without using it as a source.
+          git fetch --no-tags --filter=blob:none --depth=2 origin "$MERGE_SHA"
+          parents="$(git rev-list --parents -n 1 FETCH_HEAD)"
+          read -r p first second <<< "$parents"
+          if [[ "$p" != "$MERGE_SHA" || "$first" != "$BASE_SHA" || "$second" != "$HEAD_SHA" ]]; then
+            echo "P is not the merge of the event base and H" >&2
+            exit 1
+          fi
+          if [[ "$(git rev-parse 'FETCH_HEAD^{tree}')" != "$HEAD_TREE" ]]; then
+            echo "Baseline drift: tree(P) is not Y; stop before the expensive jobs" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_WORKFLOW_REF" != "$EXPECTED_WORKFLOW_REF" ]]; then
+            echo "Caller workflow is not the reviewed no-publish rehearsal entry" >&2
+            exit 1
+          fi
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          date="$(date -u +%Y-%m-%d)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ || ! "$date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "Could not resolve one workspace version and one UTC date" >&2
+            exit 1
+          fi
+          echo "base-sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build-date=$date" >> "$GITHUB_OUTPUT"
+
+      - name: Rehearsal scope summary
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.identity.outputs.head-sha }}
+          MERGE_SHA: ${{ steps.identity.outputs.merge-sha }}
+          ALLOWED: ${{ steps.identity.outputs.allowed }}
+        run: |
+          set -euo pipefail
+          {
+            echo '### No-publish rehearsal gate'
+            echo
+            echo "- Head H: \`$HEAD_SHA\`; merge P: \`$MERGE_SHA\` (distinct)."
+            echo "- Expensive jobs enabled on \`opened\` only: \`$ALLOWED\`."
+            echo '- No environments, credentials, write scopes, publish APIs or production control components.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Same fixed refresh workflow as the production credits job. Its checkout
+  # defaults to P: this is a PR contributor input, not a claim that a whole
+  # batch was formally published from H.
+  credits:
+    needs: validate
+    if: ${{ needs.validate.outputs.allowed == 'true' }}
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@1754016e67ca9b74dfa4cf4678b2ac3548e9840f
+
+  # The real Lite adapter, via its workflow_call entry point, with the same
+  # expected_source_sha H and its 12 outputs. The adapter's own concurrency
+  # group includes github.workflow, so a directly triggered lite.yml run of
+  # the same PR does not share this caller's group or artifact identity.
+  lite:
+    needs: validate
+    if: ${{ needs.validate.outputs.allowed == 'true' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/lite.yml
+    with:
+      expected_source_sha: ${{ needs.validate.outputs.head-sha }}
+
+  # Independent, same-head full Web comparison. It calls the product's own
+  # packaging/web/package.sh with the release parameters; it never calls the
+  # shared all-platform release.yml or any draft/publish action.
+  web:
+    needs: [validate, credits]
+    if: ${{ needs.validate.outputs.allowed == 'true' && needs.credits.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+      TRUNK_VERSION: 0.21.14
+      WASM_BINDGEN_VERSION: 0.2.130
+      WASM_OPT_VERSION: version_123
+      WEB_CRAFT_FONTS: "false"
+      PHOTOCRAFT_WEB_WASM_OPT_CONVERGE: "1"
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      artifact-url: ${{ steps.upload.outputs.artifact-url }}
+      artifact-name: ${{ steps.manifest.outputs.artifact-name }}
+      zip-sha256: ${{ steps.manifest.outputs.zip-sha256 }}
+      app-sha256: ${{ steps.manifest.outputs.app-sha256 }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: Check out the exact PR head H
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.head-sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify the Web build source is H with tree Y
+        shell: bash
+        env:
+          HEAD_SHA: ${{ needs.validate.outputs.head-sha }}
+          HEAD_TREE: ${{ needs.validate.outputs.head-tree }}
+          MERGE_SHA: ${{ needs.validate.outputs.merge-sha }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          BUILD_DATE: ${{ needs.validate.outputs.build-date }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          PR_NUMBER: ${{ needs.validate.outputs.pr-number }}
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$HEAD_SHA" || "$(git rev-parse 'HEAD^{tree}')" != "$HEAD_TREE" ]]; then
+            echo "Web checkout is not H with tree Y" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_SHA" != "$MERGE_SHA" || "$GITHUB_REF" != "refs/pull/$PR_NUMBER/merge" ||
+                "$GITHUB_RUN_ID" != "$RUN_ID" || "$ATTEMPT" != 1 || "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            echo "Web job is not on the approved first-attempt PR event" >&2
+            exit 1
+          fi
+          workspace_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          if [[ "$workspace_version" != "$VERSION" || ! "$BUILD_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "Web job did not receive validate's V and one UTC date" >&2
+            exit 1
+          fi
+          if [[ "$WEB_CRAFT_FONTS" != false ]]; then
+            echo "This rehearsal does not inject desktop fonts into Web" >&2
+            exit 1
+          fi
+          # H's index.html enables the formal release build: wasm-release,
+          # weak-refs, -Oz and --converge. package.sh only removes the
+          # --converge attribute for PHOTOCRAFT_WEB_WASM_OPT_CONVERGE=0, which
+          # this rehearsal must not do. Refuse a source missing any of them.
+          grep -qF 'data-cargo-profile="wasm-release"' apps/photocraft-web/index.html || {
+            echo "The release wasm-release profile is missing" >&2; exit 1; }
+          grep -qF 'data-wasm-opt="z"' apps/photocraft-web/index.html || {
+            echo "The release -Oz wasm-opt setting is missing" >&2; exit 1; }
+          grep -qF 'data-weak-refs' apps/photocraft-web/index.html || {
+            echo "The release weak-refs setting is missing" >&2; exit 1; }
+          grep -qF 'data-wasm-opt-params="--converge"' apps/photocraft-web/index.html || {
+            echo "The release wasm-release/weak-refs/-Oz --converge parameters are missing" >&2; exit 1; }
+          if [[ "$PHOTOCRAFT_WEB_WASM_OPT_CONVERGE" != 1 ]]; then
+            echo "The formal release must keep --converge enabled" >&2
+            exit 1
+          fi
+          rev="$(tr -d '[:space:]' < craft-i18n.rev)"
+          if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "No fixed craft-i18n.rev pin; refusing a silently missing translation checkout" >&2
+            exit 1
+          fi
+      - name: Load the same-run contributor credits (generated from P)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.credits.outputs.artifact-name }}
+          path: contributors
+      - name: Check the contributor snapshot belongs to P
+        shell: bash
+        env:
+          MERGE_SHA: ${{ needs.validate.outputs.merge-sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path("contributors/contributors.json")
+          if not p.is_file():
+              raise SystemExit("single contributors.json is missing")
+          d = json.loads(p.read_text(encoding="utf-8"))
+          if d.get("repo") != "wojzj57/photocraft" or d.get("head") != os.environ["MERGE_SHA"]:
+              raise SystemExit("credits are not this PR's P contributor input")
+          rows = d.get("contributors")
+          if not isinstance(rows, list) or not rows:
+              raise SystemExit("credits contributor list is empty")
+          PY
+      - name: Export the app's build variables
+        id: app-env
+        uses: storytold/craft-common-actions/actions/export-app-build-env@1754016e67ca9b74dfa4cf4678b2ac3548e9840f
+        with:
+          app-name: photocraft
+          version: ${{ needs.validate.outputs.version }}
+          date: ${{ needs.validate.outputs.build-date }}
+          sha: ${{ needs.validate.outputs.head-sha }}
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@1754016e67ca9b74dfa4cf4678b2ac3548e9840f
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: Install and check the pinned Web tools
+        shell: bash
+        env:
+          TOOLS: ${{ runner.temp }}/web-tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$TOOLS/bin"
+          fetch() {
+            local url="$1" sha="$2" out="$3"
+            curl --fail --silent --show-error --location --retry 3 --max-time 300 -o "$out" "$url"
+            echo "$sha  $out" | sha256sum -c -
+          }
+          fetch "https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz" \
+                "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f" "$TOOLS/wasm-bindgen.tar.gz"
+          fetch "https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz" \
+                "e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe" "$TOOLS/binaryen.tar.gz"
+          tar -xzf "$TOOLS/wasm-bindgen.tar.gz" -C "$TOOLS"
+          tar -xzf "$TOOLS/binaryen.tar.gz" -C "$TOOLS"
+          ln -sf "$TOOLS/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen" "$TOOLS/bin/wasm-bindgen"
+          ln -sf "$TOOLS/binaryen-version_123/bin/wasm-opt" "$TOOLS/bin/wasm-opt"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
+          export PATH="$TOOLS/bin:$PATH"
+          rustc --version && cargo --version
+          wasm-bindgen --version && wasm-opt --version
+          rustup target list --toolchain 1.100.0 --installed | grep -Fx 'wasm32-unknown-unknown'
+      - name: Install trunk
+        uses: storytold/craft-common-actions/actions/install-trunk@1754016e67ca9b74dfa4cf4678b2ac3548e9840f
+        with:
+          trunk-version: ${{ env.TRUNK_VERSION }}
+      - name: Check out craft-i18n
+        id: i18n
+        uses: storytold/craft-common-actions/actions/checkout-craft-i18n@1754016e67ca9b74dfa4cf4678b2ac3548e9840f
+      - name: Require the fixed translations and check the dependency source
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          BUILD_DATE: ${{ needs.validate.outputs.build-date }}
+          HEAD_SHA: ${{ needs.validate.outputs.head-sha }}
+          REV: ${{ steps.i18n.outputs.rev }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REV" =~ ^[0-9a-f]{40}$ || ! -d "$CRAFT_I18N_DIR" || "$CRAFT_I18N_REQUIRED" != 1 ]]; then
+            echo "Fixed craft-i18n pin or CRAFT_I18N_DIR/REQUIRED is missing" >&2
+            exit 1
+          fi
+          if [[ "$(git -C craft-i18n rev-parse HEAD)" != "$REV" ]]; then
+            echo "craft-i18n checkout is not the fixed rev" >&2
+            exit 1
+          fi
+          if [[ "$PHOTOCRAFT_VERSION" != "$VERSION" || "$PHOTOCRAFT_BUILD_SHA" != "$HEAD_SHA" ||
+                "$PHOTOCRAFT_BUILD_DATE" != "$BUILD_DATE" ]]; then
+            echo "Export-app-build-env did not bind V/date/H" >&2
+            exit 1
+          fi
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/web-metadata.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          d = json.loads(Path(os.environ["RUNNER_TEMP"], "web-metadata.json").read_text())
+          root = Path(d["workspace_root"]).resolve()
+          for p in d["packages"]:
+              m = p.get("source")
+              if m and not (m.startswith("git+https://github.com/storytold/") or m.startswith("registry+")):
+                  raise SystemExit("unexpected non-storytold git dependency source")
+          if root != Path(os.environ["GITHUB_WORKSPACE"]).resolve():
+              raise SystemExit("cargo metadata workspace root is not this checkout")
+          PY
+      - name: Build and verify the browser release
+        run: bash packaging/web/package.sh
+      - name: Bind the Web outputs to H/Y/P/V/R/B
+        id: manifest
+        shell: bash
+        env:
+          HEAD_SHA: ${{ needs.validate.outputs.head-sha }}
+          HEAD_TREE: ${{ needs.validate.outputs.head-tree }}
+          MERGE_SHA: ${{ needs.validate.outputs.merge-sha }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          zip="dist/release/photocraft-web-$VERSION.zip"
+          if [[ ! -f "$zip" ]]; then echo "No unique Web product ZIP" >&2; exit 1; fi
+          mapfile -t extra < <(find dist/release -maxdepth 1 -type f -printf '%f\n' | grep -vFx "photocraft-web-$VERSION.zip" || true)
+          if (( ${#extra[@]} )); then echo "Unexpected extra dist/release files" >&2; exit 1; fi
+          mapfile -t wasm < <(find dist/web -maxdepth 1 -type f -name '*_bg.wasm' -printf '%p\n')
+          if (( ${#wasm[@]} != 1 )); then echo "Expected exactly one Trunk app wasm" >&2; exit 1; fi
+          name="rehearsal-web-$VERSION-${HEAD_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          digest="$(sha256sum "$zip" | cut -d' ' -f1)"
+          app="$(sha256sum "${wasm[0]}" | cut -d' ' -f1)"
+          echo "artifact-name=$name" >> "$GITHUB_OUTPUT"
+          echo "zip-sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "app-sha256=$app" >> "$GITHUB_OUTPUT"
+          {
+            echo '### No-publish Web comparison'
+            echo
+            echo "- H=\`$HEAD_SHA\` Y=\`$HEAD_TREE\` P=\`$MERGE_SHA\` V=\`$VERSION\` R=\`$RUN_ID\` B=\`$ATTEMPT\`"
+            echo "- Product ZIP SHA-256: \`$digest\`; original dist/web app SHA-256: \`$app\`"
+            echo '- This ZIP is a rehearsal-only input, not a release asset or production candidate.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the single Web product ZIP
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.manifest.outputs.artifact-name }}
+          path: dist/release/photocraft-web-${{ needs.validate.outputs.version }}.zip
+          if-no-files-found: error
+          overwrite: false
+          archive: true
+          retention-days: 7
+
+  macos:
+    needs: [validate, credits]
+    if: ${{ needs.validate.outputs.allowed == 'true' }}
+    name: macos
+    runs-on: macos-15
+    # 180 minutes is the same budget as the production macOS job, not proof
+    # that a universal build succeeds inside it; stage timings measure reality.
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+      CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+      CRAFT_FONTS_REQUIRED: "1"
+      # H, not P: the checked-out source is the PR head. The composite action
+      # below does its own explicit checkout of H.
+      PHOTOCRAFT_BUILD_SHA: ${{ needs.validate.outputs.head-sha }}
+      MACOS_SIGN_IDENTITY: "-"
+    steps:
+      - name: Check out the exact PR head H
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.head-sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Shared macOS universal steps
+        uses: ./.github/actions/macos-universal-steps
+        with:
+          contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
+          timings-file: ${{ runner.temp }}/fork-release-timings.tsv
+          dist-dir: ${{ runner.temp }}/fork-release-dist
+          target-dir: ${{ runner.temp }}/fork-release-target
+          runner-dir: ${{ runner.temp }}
+
+  # Fresh probe job: by immutable ID, in a clean runner, GET only. It does NOT
+  # depend on the 180-minute macOS job so a macOS failure, timeout or skip
+  # cannot suppress the Lite/credits identity and download evidence. The
+  # separate macos-probe below is the only place macOS archive verification
+  # happens, and only after needs.macos.result == 'success'. A macOS job that
+  # did not succeed is explicitly recorded as unverified, never as all-green.
+  probe:
+    needs: [validate, credits, lite]
+    if: ${{ needs.validate.outputs.allowed == 'true' && needs.lite.result == 'success' && needs.credits.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check the 12 Lite outputs and the H/P/R/B binding
+        shell: bash
+        env:
+          HEAD_SHA: ${{ needs.validate.outputs.head-sha }}
+          MERGE_SHA: ${{ needs.validate.outputs.merge-sha }}
+          HEAD_TREE: ${{ needs.validate.outputs.head-tree }}
+          VERIFIED: ${{ needs.lite.outputs.verified }}
+          SOURCE_SHA: ${{ needs.lite.outputs.source-sha }}
+          LITE_MERGE_SHA: ${{ needs.lite.outputs.merge-sha }}
+          RUN_ID: ${{ needs.lite.outputs.run-id }}
+          RUN_ATTEMPT: ${{ needs.lite.outputs.run-attempt }}
+          ARTIFACT_ID: ${{ needs.lite.outputs.artifact-id }}
+          ARTIFACT_NAME: ${{ needs.lite.outputs.artifact-name }}
+          ARTIFACT_DIGEST: ${{ needs.lite.outputs.artifact-digest }}
+          ARTIFACT_URL: ${{ needs.lite.outputs.artifact-url }}
+          ZIP_NAME: ${{ needs.lite.outputs.zip-name }}
+          ZIP_SHA256: ${{ needs.lite.outputs.zip-sha256 }}
+          VERSION: ${{ needs.lite.outputs.version }}
+        run: |
+          set -euo pipefail
+          # All 12 outputs of the independent verify job, no extras or omissions.
+          for pair in "VERIFIED=$VERIFIED" "SOURCE_SHA=$SOURCE_SHA" "LITE_MERGE_SHA=$LITE_MERGE_SHA" \
+                      "RUN_ID=$RUN_ID" "RUN_ATTEMPT=$RUN_ATTEMPT" "ARTIFACT_ID=$ARTIFACT_ID" \
+                      "ARTIFACT_NAME=$ARTIFACT_NAME" "ARTIFACT_DIGEST=$ARTIFACT_DIGEST" \
+                      "ARTIFACT_URL=$ARTIFACT_URL" "ZIP_NAME=$ZIP_NAME" "ZIP_SHA256=$ZIP_SHA256" \
+                      "VERSION=$VERSION" "HEAD_TREE=$HEAD_TREE"; do
+            if [[ "$pair" == *= ]]; then echo "Missing Lite output: ${pair%%=*}" >&2; exit 1; fi
+          done
+          if [[ "$VERIFIED" != true || "$SOURCE_SHA" != "$HEAD_SHA" || "$LITE_MERGE_SHA" != "$MERGE_SHA" ||
+                "$SOURCE_SHA" == "$LITE_MERGE_SHA" ]]; then
+            echo "Lite outputs do not bind to H and P" >&2
+            exit 1
+          fi
+          if [[ "$RUN_ID" != "$GITHUB_RUN_ID" || "$RUN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ||
+                ! "$ARTIFACT_ID" =~ ^[0-9]+$ || ! "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ||
+                ! "$ZIP_SHA256" =~ ^[0-9a-f]{64}$ || "$ARTIFACT_NAME" != *"-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "Lite outputs do not bind to this run and attempt by ID" >&2
+            exit 1
+          fi
+
+      # A: the event merge P has the same tree Y as the externally reviewed
+      # head H. This is NOT an independent trust anchor and grants P no
+      # production trust; validate still checks P's parents, tree(P)=Y, the
+      # numeric first-attempt PR ref, the reviewed workflow source and actor.
+      # The clean runner checks out P ONCE into its workspace root, where the
+      # local composite action resolves; no runner.temp path and no second checkout.
+      - name: Check out the reviewed event merge P into the workspace root
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Cross-job read-only probe
+        uses: ./.github/actions/fork-release-probe
+        with:
+          trusted-checkout: ${{ github.workspace }}
+          trusted-sha: ${{ needs.validate.outputs.merge-sha }}
+          trusted-launcher-sha256: 18a87e1d9c3a5b808c854b3d6a29562ec3008f154c60eca5c25fe4e73844d175
+          source-sha: ${{ needs.validate.outputs.head-sha }}
+          merge-sha: ${{ needs.validate.outputs.merge-sha }}
+          head-tree: ${{ needs.validate.outputs.head-tree }}
+          pr-number: ${{ github.event.pull_request.number }}
+          run-id: ${{ needs.lite.outputs.run-id }}
+          run-attempt: ${{ needs.lite.outputs.run-attempt }}
+          lite-artifact-id: ${{ needs.lite.outputs.artifact-id }}
+          lite-artifact-name: ${{ needs.lite.outputs.artifact-name }}
+          zip-name: ${{ needs.lite.outputs.zip-name }}
+          zip-sha256: ${{ needs.lite.outputs.zip-sha256 }}
+          credits-artifact-name: ${{ needs.credits.outputs.artifact-name }}
+          macos-result: not-verified
+
+      - name: Record the decoupled macOS state
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo '### Rehearsal coverage boundary'
+            echo
+            echo 'The Lite and contributor GET/download evidence above is independent of the macOS job.'
+            echo 'macOS archive verification runs only in the separate `macos-probe` job after a'
+            echo 'successful macOS build. A macOS failure, timeout or skip leaves this probe valid'
+            echo 'but the rehearsal as a whole is NOT all-green.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Only a successful macOS job enables its own archive verification. This job
+  # is deliberately downstream of `probe`, so the base read-only evidence is
+  # never skipped by macOS; !cancelled() is not used to bypass the success gate.
+  macos-probe:
+    needs: [validate, credits, lite, probe, macos]
+    if: ${{ needs.validate.outputs.allowed == 'true' && needs.probe.result == 'success' && needs.macos.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      # Same reviewed-tree boundary as `probe`: one clean-root checkout of P,
+      # with the composite resolved from that workspace and no self-attested trust.
+      - name: Check out the reviewed event merge P into the workspace root
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Cross-job read-only probe including the macOS archive
+        uses: ./.github/actions/fork-release-probe
+        with:
+          trusted-checkout: ${{ github.workspace }}
+          trusted-sha: ${{ needs.validate.outputs.merge-sha }}
+          trusted-launcher-sha256: 18a87e1d9c3a5b808c854b3d6a29562ec3008f154c60eca5c25fe4e73844d175
+          source-sha: ${{ needs.validate.outputs.head-sha }}
+          merge-sha: ${{ needs.validate.outputs.merge-sha }}
+          head-tree: ${{ needs.validate.outputs.head-tree }}
+          pr-number: ${{ github.event.pull_request.number }}
+          run-id: ${{ needs.lite.outputs.run-id }}
+          run-attempt: ${{ needs.lite.outputs.run-attempt }}
+          lite-artifact-id: ${{ needs.lite.outputs.artifact-id }}
+          lite-artifact-name: ${{ needs.lite.outputs.artifact-name }}
+          zip-name: ${{ needs.lite.outputs.zip-name }}
+          zip-sha256: ${{ needs.lite.outputs.zip-sha256 }}
+          credits-artifact-name: ${{ needs.credits.outputs.artifact-name }}
+          macos-result: ${{ needs.macos.result }}
+
+  # Read-only, no-publish two-module parity rehearsal. It consumes ONLY this
+  # run's Web and Lite artifacts by immutable ID, keeps their raw outer ZIP
+  # bytes and binds the same H/Y/P/V/R/B. The frozen 8cce92d114 lite-parity
+  # action is called with its separate `mode: pr-rehearsal` entry. It never
+  # waits for macOS, never uses a production tag/name, never creates parity.json
+  # or fork-parity, and uploads only the controlled rehearsal.json attachment
+  # with releaseEligible=false. Early failures leave redacted diagnostics only.
+  parity:
+    needs: [validate, credits, web, lite]
+    if: ${{ needs.validate.outputs.allowed == 'true' && needs.web.result == 'success' && needs.lite.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    env:
+      HEAD_SHA: ${{ needs.validate.outputs.head-sha }}
+      MERGE_SHA: ${{ needs.validate.outputs.merge-sha }}
+      HEAD_TREE: ${{ needs.validate.outputs.head-tree }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      RUN_ID: ${{ github.run_id }}
+      ATTEMPT: ${{ github.run_attempt }}
+      WEB_ID: ${{ needs.web.outputs.artifact-id }}
+      WEB_NAME: ${{ needs.web.outputs.artifact-name }}
+      WEB_DIGEST: ${{ needs.web.outputs.artifact-digest }}
+      WEB_ZIP_SHA256: ${{ needs.web.outputs.zip-sha256 }}
+      WEB_APP_SHA256: ${{ needs.web.outputs.app-sha256 }}
+      LITE_ID: ${{ needs.lite.outputs.artifact-id }}
+      LITE_NAME: ${{ needs.lite.outputs.artifact-name }}
+      LITE_DIGEST: ${{ needs.lite.outputs.artifact-digest }}
+      LITE_ZIP_SHA256: ${{ needs.lite.outputs.zip-sha256 }}
+      EXPECTED_HEAD_REF: wojzj57/photocraft-lite-rehearsal-pr
+      PR_NUMBER: ${{ needs.validate.outputs.pr-number }}
+      ACTOR: ${{ github.actor }}
+      CONSUMER_REPOSITORY: wojzj57/ag-psd
+      CONSUMER_COMMIT: 28abc4eda40322866b55efbfd4f17d4e26c61f5e
+      NODE_VERSION: 22.16.0
+      # The consumer's own verify.mjs writes PNGs into the isolated scratch,
+      # never into the reviewed consumer checkout; set only on the action step.
+      CONSUMER_PACKAGE_SHA256: 390b812a886516e771608c2703aac4f82b566f40dde2c1bc6167db47a86bc9c0
+      CONSUMER_LOCK_SHA256: c4da209d6efb580ef7fc4d08061a007a7d90ef8b44dc574ed9d7bc9ee797c921
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: Check out the exact PR head H for the real fixtures
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.head-sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Isolated pinned consumer checkout (no inherited token)
+        shell: bash
+        env:
+          TARGET: ${{ runner.temp }}/ag-psd
+        run: |
+          set -euo pipefail
+          # The consumer is cloned independently from the product checkout.
+          # No token is exported to git, npm or the compile steps; only the
+          # artifact download GET step below holds github.token.
+          git clone --filter=blob:none --no-checkout "https://github.com/$CONSUMER_REPOSITORY.git" "$TARGET"
+          git -C "$TARGET" checkout --detach "$CONSUMER_COMMIT"
+          if [[ "$(git -C "$TARGET" rev-parse HEAD)" != "$CONSUMER_COMMIT" ]]; then
+            echo "Consumer checkout is not the pinned commit" >&2
+            exit 1
+          fi
+      - name: Install the reviewed fixed Node toolchain
+        shell: bash
+        env:
+          # The same audited official Node 22.16.0 URL/SHA256 as lite.yml.
+          NODE_ARCHIVE_URL: https://nodejs.org/dist/v22.16.0/node-v22.16.0-linux-x64.tar.xz
+          NODE_ARCHIVE_SHA256: f4cb75bb036f0d0eddf6b79d9596df1aaab9ddccd6a20bf489be5abe9467e84e
+        run: |
+          set -euo pipefail
+          # Fixed archive URL/digest, no path dependency, no inherited token.
+          tools="$RUNNER_TEMP/parity-node-tools"
+          mkdir -p "$tools/bin"
+          curl --fail --silent --show-error --location --retry 3 --max-time 300 \
+            -o "$tools/node.tar.xz" "$NODE_ARCHIVE_URL"
+          echo "$NODE_ARCHIVE_SHA256  $tools/node.tar.xz" | sha256sum -c -
+          tar -xJf "$tools/node.tar.xz" -C "$tools"
+          ln -sf "$tools/node-v$NODE_VERSION-linux-x64/bin/node" "$tools/bin/node"
+          ln -sf "$tools/node-v$NODE_VERSION-linux-x64/bin/npm" "$tools/bin/npm"
+          ln -sf "$tools/node-v$NODE_VERSION-linux-x64/bin/npx" "$tools/bin/npx"
+          echo "$tools/bin" >> "$GITHUB_PATH"
+          export PATH="$tools/bin:$PATH"
+          if [[ "$(node --version)" != "v$NODE_VERSION" ]]; then
+            echo "The audited Node archive did not install the fixed version" >&2
+            exit 1
+          fi
+          node --version && npm --version
+      - name: Prepare the consumer from its original lock, in isolation
+        shell: bash
+        env:
+          TARGET: ${{ runner.temp }}/ag-psd
+        run: |
+          set -euo pipefail
+          # The previous step independently cloned the pinned consumer into
+          # $TARGET outside the workspace; actions/checkout has no `path` and
+          # never sees this directory. Prove the same location and commit before
+          # entering it, so this step alone changes the working directory.
+          if [[ ! "$TARGET" = /* || ! -d "$TARGET/.git" ||
+                "$TARGET" == "$GITHUB_WORKSPACE" || "$TARGET" == "$GITHUB_WORKSPACE/"* ]]; then
+            echo "Pinned consumer clone is not an isolated absolute directory" >&2
+            exit 1
+          fi
+          if [[ "$(git -C "$TARGET" rev-parse HEAD)" != "$CONSUMER_COMMIT" ||
+                "$(sha256sum "$TARGET/package.json" | cut -d' ' -f1)" != "$CONSUMER_PACKAGE_SHA256" ||
+                "$(sha256sum "$TARGET/package-lock.json" | cut -d' ' -f1)" != "$CONSUMER_LOCK_SHA256" ]]; then
+            echo "Previous checkout did not resolve the same pinned consumer bytes in TARGET" >&2
+            exit 1
+          fi
+          cd "$TARGET"
+          if [[ "$PWD" != "$(cd "$TARGET" && pwd -P)" ]]; then
+            echo "Consumer preparation is not in TARGET" >&2
+            exit 1
+          fi
+          if [[ "$(node --version)" != "v$NODE_VERSION" ]]; then
+            echo "Consumer was not prepared with the reviewed Node version" >&2
+            exit 1
+          fi
+          npm --version && node --version
+          npm ci --ignore-scripts
+          npm rebuild canvas
+          ./node_modules/.bin/tsc --project tsconfig.json
+          node -e 'const c=require("canvas"); if(!c||!c.createCanvas) throw new Error("canvas did not load")'
+          for f in dist/renderer/photocraft/wasm.js dist/renderer/photocraft/wasmRuntime.js \
+                   dist/renderer/photocraft/wasmPatch.js dist/index.js initialize-canvas.js \
+                   test/photocraft-web/verify.mjs; do
+            [[ -f "$f" ]] || { echo "Missing reviewed consumer dist file: $f" >&2; exit 1; }
+          done
+          {
+            echo '### Pinned consumer tool versions'
+            echo
+            echo "- Node \`$(node --version)\`, npm \`$(npm --version)\`, tsc \`$(./node_modules/.bin/tsc --version)\`."
+            echo "- Original lock \`$CONSUMER_COMMIT\`, npm ci --ignore-scripts, npm rebuild canvas."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the same H/Y/P/V/R/B and the fixed consumer byte basis
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$HEAD_SHA" || "$(git rev-parse 'HEAD^{tree}')" != "$HEAD_TREE" ||
+                "$GITHUB_SHA" != "$MERGE_SHA" || "$GITHUB_RUN_ID" != "$RUN_ID" || "$ATTEMPT" != 1 ||
+                "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            echo "Parity source is not this PR's H/Y/P/R/B" >&2
+            exit 1
+          fi
+          if [[ "$(git -C "$RUNNER_TEMP/ag-psd" rev-parse HEAD)" != "$CONSUMER_COMMIT" ||
+                "$(sha256sum "$RUNNER_TEMP/ag-psd/package.json" | cut -d' ' -f1)" != "$CONSUMER_PACKAGE_SHA256" ||
+                "$(sha256sum "$RUNNER_TEMP/ag-psd/package-lock.json" | cut -d' ' -f1)" != "$CONSUMER_LOCK_SHA256" ]]; then
+            echo "Pinned consumer commit or original LF lock bytes changed" >&2
+            exit 1
+          fi
+          if [[ ! -f packaging/lite/fixtures/SHA256SUMS || ! -f packaging/lite/fixtures/PCLite-Isolated.ttf ]]; then
+            echo "Real product fixture directory is missing" >&2
+            exit 1
+          fi
+      - name: Read this run's two artifact metadata rows by ID
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/parity-meta"
+          for pair in "web:$WEB_ID" "lite:$LITE_ID"; do
+            role="${pair%%:*}"; aid="${pair#*:}"
+            if [[ ! "$aid" =~ ^[0-9]+$ ]]; then echo "Non-numeric $role artifact ID" >&2; exit 1; fi
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" \
+              > "$RUNNER_TEMP/parity-meta/$role.json"
+          done
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          base = Path(os.environ["RUNNER_TEMP"], "parity-meta")
+          for role, name, digest in (("web", "WEB_NAME", "WEB_DIGEST"), ("lite", "LITE_NAME", "LITE_DIGEST")):
+              m = json.loads((base / f"{role}.json").read_text())
+              wr = m.get("workflow_run") or {}
+              aid = os.environ["WEB_ID" if role == "web" else "LITE_ID"]
+              if (str(m.get("id")) != aid or m.get("name") != os.environ[name]
+                      or m.get("expired") is not False or not m.get("expires_at")
+                      or not isinstance(m.get("size_in_bytes"), int) or m["size_in_bytes"] <= 0
+                      or m.get("digest") != "sha256:" + os.environ[digest]
+                      or str(wr.get("id")) != os.environ["RUN_ID"]
+                      or str(wr.get("repository_id")) != os.environ["GITHUB_REPOSITORY_ID"]
+                      or str(wr.get("head_repository_id")) != os.environ["GITHUB_REPOSITORY_ID"]
+                      or wr.get("head_sha") != os.environ["HEAD_SHA"]
+                      or wr.get("head_branch") != os.environ["EXPECTED_HEAD_REF"]):
+                  raise SystemExit(f"{role}: metadata is not this run's H/Y/R artifact")
+          PY
+      - name: Keep the raw Web outer ZIP bytes
+        id: web-outer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.web.outputs.artifact-id }}
+          path: ${{ runner.temp }}/parity-web-outer
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Check the Web outer archive and its real product ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, zipfile
+          from pathlib import Path
+          base = Path(os.environ["RUNNER_TEMP"], "parity-web-outer")
+          files = sorted(p for p in base.iterdir() if p.is_file())
+          if len(files) != 1:
+              raise SystemExit("expected one raw outer ZIP file")
+          outer = files[0]
+          raw = outer.read_bytes()
+          if hashlib.sha256(raw).hexdigest() != os.environ["WEB_DIGEST"]:
+              raise SystemExit("downloaded Web outer bytes disagree with the uploaded digest")
+          with zipfile.ZipFile(outer) as zf:
+              names = [i.filename for i in zf.infolist() if not i.is_dir()]
+              if names != [f"photocraft-web-{os.environ['VERSION']}.zip"]:
+                  raise SystemExit("Web outer must carry exactly one product ZIP")
+              z = zf.read(names[0])
+          if hashlib.sha256(z).hexdigest() != os.environ["WEB_ZIP_SHA256"]:
+              raise SystemExit("real Web product ZIP does not match the Web job output")
+          # The identity step below re-scans this download directory and
+          # requires exactly one raw outer ZIP per immutable ID; do not write
+          # any sidecar here.
+          PY
+      - name: Keep the raw Lite outer ZIP bytes
+        id: lite-outer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.lite.outputs.artifact-id }}
+          path: ${{ runner.temp }}/parity-lite-outer
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Check the Lite outer archive's four real members
+        shell: bash
+        env:
+          ZIP_NAME: ${{ needs.lite.outputs.zip-name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, zipfile
+          from pathlib import Path
+          base = Path(os.environ["RUNNER_TEMP"], "parity-lite-outer")
+          files = sorted(p for p in base.iterdir() if p.is_file())
+          if len(files) != 1:
+              raise SystemExit("expected one raw outer ZIP file")
+          outer = files[0]
+          raw = outer.read_bytes()
+          if hashlib.sha256(raw).hexdigest() != os.environ["LITE_DIGEST"]:
+              raise SystemExit("downloaded Lite outer bytes disagree with the uploaded digest")
+          want = {os.environ["ZIP_NAME"], os.environ["ZIP_NAME"] + ".sha256",
+                  "ci-provenance.json", "verification.json"}
+          with zipfile.ZipFile(outer) as zf:
+              got = {i.filename for i in zf.infolist() if not i.is_dir()}
+              if got != want:
+                  raise SystemExit("Lite outer member set is not the four real files")
+              z = zf.read(os.environ["ZIP_NAME"])
+              sidecar = zf.read(os.environ["ZIP_NAME"] + ".sha256").decode().split()[0]
+          if hashlib.sha256(z).hexdigest() != os.environ["LITE_ZIP_SHA256"] or sidecar != os.environ["LITE_ZIP_SHA256"]:
+              raise SystemExit("real Lite ZIP/sidecar does not match the 12-output digest")
+          # The identity step below re-scans this download directory and
+          # requires exactly one raw outer ZIP per immutable ID; do not write
+          # any sidecar here.
+          PY
+      - name: Bind the same attempt B to this run's jobs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A separate gh api --paginate spot-check is NOT the adapter's real
+          # pagination proof; the probe uses Client.pages with fixed PER_PAGE=100.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[]' > "$RUNNER_TEMP/parity-meta/jobs.jsonl"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path(os.environ["RUNNER_TEMP"], "parity-meta/jobs.jsonl")
+          rows = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+          if not rows or any(str(j.get("run_id")) != os.environ["RUN_ID"]
+                             or str(j.get("run_attempt")) != os.environ["ATTEMPT"]
+                             or j.get("head_sha") != os.environ["HEAD_SHA"] for j in rows):
+              raise SystemExit("attempt-jobs are not bound to this H/R/B")
+          names = {str(j.get("name") or "") for j in rows}
+          if not any(n.startswith("web") for n in names) or not any(n.startswith("lite /") for n in names):
+              raise SystemExit("this run's Web and Lite job names are absent")
+          PY
+      - name: Check all 12 Lite outputs strictly in parity
+        shell: bash
+        env:
+          HEAD_SHA: ${{ needs.validate.outputs.head-sha }}
+          MERGE_SHA: ${{ needs.validate.outputs.merge-sha }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          WEB_ID: ${{ needs.web.outputs.artifact-id }}
+          WEB_NAME: ${{ needs.web.outputs.artifact-name }}
+          WEB_DIGEST: ${{ needs.web.outputs.artifact-digest }}
+          WEB_ZIP_SHA256: ${{ needs.web.outputs.zip-sha256 }}
+          LITE_VERIFIED: ${{ needs.lite.outputs.verified }}
+          LITE_ID: ${{ needs.lite.outputs.artifact-id }}
+          LITE_NAME: ${{ needs.lite.outputs.artifact-name }}
+          LITE_DIGEST: ${{ needs.lite.outputs.artifact-digest }}
+          LITE_URL: ${{ needs.lite.outputs.artifact-url }}
+          LITE_ZIP_NAME: ${{ needs.lite.outputs.zip-name }}
+          LITE_ZIP_SHA256: ${{ needs.lite.outputs.zip-sha256 }}
+          LITE_VERSION: ${{ needs.lite.outputs.version }}
+          LITE_SOURCE_SHA: ${{ needs.lite.outputs.source-sha }}
+          LITE_MERGE_SHA: ${{ needs.lite.outputs.merge-sha }}
+          LITE_RUN_ID: ${{ needs.lite.outputs.run-id }}
+          LITE_RUN_ATTEMPT: ${{ needs.lite.outputs.run-attempt }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, re, zipfile
+          from pathlib import Path
+          E = os.environ
+          dec, hexd = re.compile(r"^[0-9]+$"), re.compile(r"^[0-9a-f]{64}$")
+          # All 12 workflow_call outputs of lite.yml must be nonempty strings.
+          keys = ("LITE_VERIFIED", "LITE_ID", "LITE_NAME", "LITE_DIGEST", "LITE_URL",
+                  "LITE_ZIP_NAME", "LITE_ZIP_SHA256", "LITE_VERSION",
+                  "LITE_SOURCE_SHA", "LITE_MERGE_SHA", "LITE_RUN_ID", "LITE_RUN_ATTEMPT")
+          for k in keys:
+              if not E.get(k):
+                  raise SystemExit(f"Lite workflow_call output is missing: {k}")
+          h, p, v, r, b = E["HEAD_SHA"], E["MERGE_SHA"], E["VERSION"], E["RUN_ID"], E["ATTEMPT"]
+          h12 = h[:12]
+          web_name = f"rehearsal-web-{v}-{h12}-{r}-{b}"
+          lite_name = f"lite-{v}-{h12}-{r}-{b}"
+          web_zip = f"photocraft-web-{v}.zip"
+          lite_zip = f"photocraft-lite-{v}.zip"
+          if (E["LITE_VERIFIED"] != "true" or E["LITE_SOURCE_SHA"] != h or
+                  E["LITE_MERGE_SHA"] != p or E["LITE_SOURCE_SHA"] == E["LITE_MERGE_SHA"]):
+              raise SystemExit("Lite verified/H/P outputs do not bind to this PR")
+          if (E["LITE_VERSION"] != v or E["LITE_RUN_ID"] != r or
+                  E["LITE_RUN_ATTEMPT"] != b or b != "1"):
+              raise SystemExit("Lite V/R/B outputs do not bind to this run and first attempt")
+          if (not dec.fullmatch(E["LITE_ID"]) or not dec.fullmatch(E["WEB_ID"]) or
+                  E["LITE_ID"] == E["WEB_ID"]):
+              raise SystemExit("Web/Lite artifact IDs are not distinct decimal strings")
+          if (E["LITE_NAME"] != lite_name or E["WEB_NAME"] != web_name or
+                  E["LITE_NAME"] == E["WEB_NAME"]):
+              raise SystemExit("Lite/Web artifact names are not this run's derived names")
+          if E["LITE_URL"] != (
+                  f"https://github.com/{E['GITHUB_REPOSITORY']}/actions/runs/"
+                  f"{r}/artifacts/{E['LITE_ID']}"):
+              raise SystemExit("Lite artifact URL is not this run's immutable artifact ID")
+          if not hexd.fullmatch(E["LITE_DIGEST"]) or not hexd.fullmatch(E["LITE_ZIP_SHA256"]):
+              raise SystemExit("Lite archive/ZIP digests are not 64-hex")
+          if E["LITE_ZIP_NAME"] != lite_zip:
+              raise SystemExit("Lite ZIP name is not the reviewed product ZIP name")
+          if (E["WEB_DIGEST"] == E["LITE_DIGEST"] or E["WEB_ZIP_SHA256"] == E["LITE_ZIP_SHA256"] or
+                  not hexd.fullmatch(E["WEB_DIGEST"]) or not hexd.fullmatch(E["WEB_ZIP_SHA256"])):
+              raise SystemExit("Web and Lite digest pairs are not distinct 64-hex values")
+          # Bind the 12 outputs to the two real REST rows and the two raw outer
+          # archives parity itself consumes; no name filter may hide extra files.
+          t = Path(E["RUNNER_TEMP"])
+          for role, aid, name, digest, zipsha, zname in (
+                  ("web", E["WEB_ID"], web_name, E["WEB_DIGEST"], E["WEB_ZIP_SHA256"], web_zip),
+                  ("lite", E["LITE_ID"], lite_name, E["LITE_DIGEST"], E["LITE_ZIP_SHA256"], lite_zip)):
+              meta = json.loads((t / "parity-meta" / f"{role}.json").read_text())
+              wr = meta.get("workflow_run") or {}
+              if (str(meta.get("id")) != aid or meta.get("name") != name or
+                      meta.get("digest") != "sha256:" + digest or
+                      meta.get("expired") is not False or not meta.get("expires_at") or
+                      not isinstance(meta.get("size_in_bytes"), int) or
+                      meta["size_in_bytes"] <= 0 or
+                      str(wr.get("id")) != r or
+                      str(wr.get("repository_id")) != E["GITHUB_REPOSITORY_ID"] or
+                      str(wr.get("head_repository_id")) != E["GITHUB_REPOSITORY_ID"] or
+                      wr.get("head_sha") != h or wr.get("head_branch") != E["EXPECTED_HEAD_REF"]):
+                  raise SystemExit(f"{role}: REST row does not bind the 12 outputs to H/P/R")
+              outer = sorted(f for f in (t / f"parity-{role}-outer").iterdir() if f.is_file())
+              if len(outer) != 1:
+                  raise SystemExit(f"{role}: one raw outer archive per immutable ID is required")
+              raw = outer[0].read_bytes()
+              if hashlib.sha256(raw).hexdigest() != digest or meta["size_in_bytes"] != len(raw):
+                  raise SystemExit(f"{role}: outer bytes/size disagree with the REST row")
+              with zipfile.ZipFile(outer[0]) as zf:
+                  members = [i.filename for i in zf.infolist() if not i.is_dir()]
+                  if zname not in members:
+                      raise SystemExit(f"{role}: real product ZIP is absent from the outer archive")
+                  inner = zf.read(zname)
+                  if role == "lite":
+                      sidecar = zf.read(zname + ".sha256").decode().split()[0]
+              if hashlib.sha256(inner).hexdigest() != zipsha:
+                  raise SystemExit(f"{role}: real product ZIP digest does not match the output")
+              if role == "lite":
+                  if set(members) != {lite_zip, lite_zip + ".sha256",
+                                      "ci-provenance.json", "verification.json"}:
+                      raise SystemExit("Lite outer member set is not the four reviewed files")
+                  if sidecar != zipsha:
+                      raise SystemExit("Lite ZIP sidecar does not match the ZIP digest")
+                  with zipfile.ZipFile(outer[0]) as zf:
+                      provenance = json.loads(zf.read("ci-provenance.json").decode("utf-8"))
+                  for k, want in (("artifact-name", name), ("source-sha", h),
+                                  ("merge-sha", p), ("run-id", r), ("run-attempt", b),
+                                  ("zip-name", lite_zip), ("zip-sha256", zipsha),
+                                  ("version", v)):
+                      if provenance.get(k) != want:
+                          raise SystemExit(f"Lite provenance {k} does not bind the 12 outputs")
+          PY
+      - name: Assemble the strict PR-rehearsal identity and fresh directories
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, shutil
+          from pathlib import Path
+          t = Path(os.environ["RUNNER_TEMP"])
+          ident = {
+              "scope": "pr-rehearsal", "event-name": os.environ["GITHUB_EVENT_NAME"],
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "repository-id": os.environ["GITHUB_REPOSITORY_ID"],
+              "actor": os.environ["ACTOR"],
+              "head-branch": os.environ["EXPECTED_HEAD_REF"],
+              "head": os.environ["HEAD_SHA"], "tree": os.environ["HEAD_TREE"],
+              "merge-sha": os.environ["MERGE_SHA"], "pr-number": os.environ["PR_NUMBER"],
+              "version": os.environ["VERSION"], "run-id": os.environ["RUN_ID"],
+              "run-attempt": os.environ["ATTEMPT"],
+              "web-artifact-id": os.environ["WEB_ID"],
+              "lite-artifact-id": os.environ["LITE_ID"],
+              "web-artifact-sha256": os.environ["WEB_DIGEST"],
+              "lite-artifact-sha256": os.environ["LITE_DIGEST"],
+          }
+          # The frozen action derives these exact names from H/Y/P/V/R/B.
+          h12, v, r, b = ident["head"][:12], ident["version"], ident["run-id"], ident["run-attempt"]
+          web_name = f"rehearsal-web-{v}-{h12}-{r}-{b}"
+          lite_name = f"lite-{v}-{h12}-{r}-{b}"
+          evidence = f"rehearsal-parity-{h12}-{r}-{b}"
+          if (ident["web-artifact-id"] == ident["lite-artifact-id"] or
+                  ident["web-artifact-sha256"] == ident["lite-artifact-sha256"]):
+              raise SystemExit("identity fields are not distinct")
+          if (os.environ["WEB_NAME"] != web_name or os.environ["LITE_NAME"] != lite_name or
+                  os.environ["GITHUB_SHA"] != ident["merge-sha"] or
+                  os.environ["GITHUB_REF"] != f"refs/pull/{ident['pr-number']}/merge" or
+                  ident["run-attempt"] != "1" or ident["actor"] != "wojzj57" or
+                  ident["repository"] != "wojzj57/photocraft" or
+                  ident["repository-id"] != "1416703228"):
+              raise SystemExit("strict rehearsal identity disagrees with the event outputs")
+          web_outer = sorted(p for p in (t / "parity-web-outer").iterdir() if p.is_file())
+          lite_outer = sorted(p for p in (t / "parity-lite-outer").iterdir() if p.is_file())
+          if len(web_outer) != 1 or len(lite_outer) != 1:
+              raise SystemExit("one raw outer archive per immutable ID is required")
+          for role, path, want in (("web", web_outer[0], os.environ["WEB_DIGEST"]),
+                                  ("lite", lite_outer[0], os.environ["LITE_DIGEST"])):
+              got = hashlib.sha256(path.read_bytes()).hexdigest()
+              if got != want:
+                  raise SystemExit(f"{role}: recomputed outer bytes differ from REST digest")
+          ip = t / "parity-identity.json"
+          ip.write_text(json.dumps(ident, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          # Fresh, isolated scratch and report dirs: no stale success report.
+          for d in (t / "parity-scratch", t / "parity-report"):
+              if d.exists(): shutil.rmtree(d)
+              d.mkdir()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"identity-json={ip}\n")
+              f.write(f"web-outer={web_outer[0]}\nlite-outer={lite_outer[0]}\n")
+              f.write(f"evidence-artifact-name={evidence}\n")
+          PY
+      - name: Real two-module parity acceptance (PR rehearsal only)
+        id: parity
+        env:
+          # verify.mjs writes its own PNGs only into the reviewed scratch.
+          PHOTOCRAFT_VERIFY_DIR: ${{ runner.temp }}/parity-scratch
+        uses: ./.github/actions/lite-parity
+        with:
+          mode: pr-rehearsal
+          identity-json: ${{ steps.identity.outputs.identity-json }}
+          web-outer: ${{ steps.identity.outputs.web-outer }}
+          lite-outer: ${{ steps.identity.outputs.lite-outer }}
+          web-metadata: ${{ runner.temp }}/parity-meta/web.json
+          lite-metadata: ${{ runner.temp }}/parity-meta/lite.json
+          consumer-dir: ${{ runner.temp }}/ag-psd
+          consumer-lock: ${{ runner.temp }}/ag-psd/package-lock.json
+          fixtures-dir: ${{ github.workspace }}/packaging/lite/fixtures
+          fonts-dir: ${{ github.workspace }}/assets/fonts
+          compat-toml: ${{ github.workspace }}/packaging/lite/compat.toml
+          scratch-dir: ${{ runner.temp }}/parity-scratch
+          report-out: ${{ runner.temp }}/parity-report
+      - name: Check the one controlled rehearsal result
+        shell: bash
+        env:
+          REPORT: ${{ steps.parity.outputs.report }}
+          EVIDENCE_NAME: ${{ steps.identity.outputs.evidence-artifact-name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          out = Path(os.environ["RUNNER_TEMP"], "parity-report")
+          report = Path(os.environ["REPORT"])
+          if report != out / "rehearsal.json" or not report.is_file():
+              raise SystemExit("frozen action did not emit exactly rehearsal.json")
+          if sorted(p.name for p in out.iterdir()) != ["rehearsal.json"]:
+              raise SystemExit("report-out contains files other than rehearsal.json")
+          d = json.loads(report.read_text(encoding="utf-8"))
+          if (d.get("schema") != "pr-rehearsal-1" or d.get("scope") != "pr-rehearsal" or
+                  d.get("releaseEligible") is not False or
+                  (d.get("algorithm") or {}).get("passed") is not True or
+                  (d.get("algorithm") or {}).get("assertions") != 20 or
+                  (d.get("algorithm") or {}).get("cases") != 7 or
+                  (d.get("algorithm") or {}).get("probe") != "passed" or
+                  d.get("evidence-artifact-name") != os.environ["EVIDENCE_NAME"]):
+              raise SystemExit("rehearsal result is not the strict no-publish result")
+          for name in ("parity.json", "fork-parity", "release-web"):
+              if (out / name).exists() or (Path(os.environ["RUNNER_TEMP"]) / name).exists():
+                  raise SystemExit("a formal production name was created")
+          PY
+      - name: Upload only the controlled rehearsal attachment
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.identity.outputs.evidence-artifact-name }}
+          path: ${{ steps.parity.outputs.report }}
+          if-no-files-found: error
+          overwrite: false
+          archive: true
+          retention-days: 7
+      - name: Record the no-publish boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo '### No-publish parity rehearsal'
+            echo
+            echo 'Both raw outer archives were verified by ID, recomputed digest, ownership and real member bytes.'
+            echo 'The frozen action ran `mode=pr-rehearsal` with seven cases, 20 assertions and the real ABI probe.'
+            echo '`rehearsal.json` has `schema=pr-rehearsal-1`, `releaseEligible=false`.'
+            echo 'No production tag, parity.json, fork-parity archive or production asset upload exists here.'
+          } >> "$GITHUB_STEP_SUMMARY"

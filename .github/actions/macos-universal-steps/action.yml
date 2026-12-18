@@ -1,0 +1,136 @@
+# Shared macOS universal build/verify steps for the Fork release workflow and
+# its no-publish rehearsal. Both callers use the same pinned actions, the same
+# real package.sh/verify.sh commands, the same stage timings, diagnostics and
+# artifact name. Runner, timeout and job env stay with the caller so the
+# production `macos` REST job name and its 180-minute budget are unchanged.
+#
+# This is a build-only composite: no Release, tag, draft, package registry,
+# environment, credential or publish API. The caller's own token scopes decide
+# what a caller can do; this file only downloads inputs and uploads one artifact.
+name: macOS universal steps
+description: Pinned read-only-input macOS universal build, verification and diagnostics
+
+inputs:
+  contributors-artifact:
+    description: Name of the contributor-snapshot artifact produced by the fixed refresh workflow
+    required: true
+  craft-fonts-ref:
+    description: Pinned craft-fonts commit
+    required: false
+    default: cc9269cd8d8258785dac603fba3122e5d2556795
+  artifact-name:
+    description: Name of the single output artifact of this composite
+    required: false
+    default: release-macos
+  timings-file:
+    description: Absolute path of the timing TSV under the caller's runner.temp
+    required: true
+  dist-dir:
+    description: Absolute path of the package output directory under the caller's runner.temp
+    required: true
+  target-dir:
+    description: Absolute path of the Cargo target directory under the caller's runner.temp
+    required: true
+  runner-dir:
+    description: Absolute path of the caller's runner.temp for diagnostics
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Harden runner
+      uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+      with:
+        egress-policy: audit
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.contributors-artifact }}
+        path: contributors
+    - name: Check out craft-fonts
+      uses: storytold/craft-common-actions/actions/checkout-craft-fonts@1754016e67ca9b74dfa4cf4678b2ac3548e9840f
+      with:
+        ref: ${{ inputs.craft-fonts-ref }}
+    - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@1754016e67ca9b74dfa4cf4678b2ac3548e9840f
+    - id: rust
+      uses: storytold/craft-common-actions/actions/rust-channel@1754016e67ca9b74dfa4cf4678b2ac3548e9840f
+      with:
+        targets: aarch64-apple-darwin, x86_64-apple-darwin
+    - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      with:
+        toolchain: ${{ steps.rust.outputs.toolchain }}
+        targets: ${{ steps.rust.outputs.targets }}
+        components: ${{ steps.rust.outputs.components }}
+    # Stage timings and a phase marker only: no build flags, targets, artefacts or gates change.
+    - name: Record macOS build start
+      shell: bash
+      env:
+        TIMINGS: ${{ inputs.timings-file }}
+      run: |
+        set -euo pipefail
+        printf 'macos-job-start\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$TIMINGS"
+    - name: Build unsigned macOS packages
+      shell: bash
+      env:
+        CARGO_TARGET_DIR: ${{ inputs.target-dir }}
+        DIST: ${{ inputs.dist-dir }}
+        TIMINGS: ${{ inputs.timings-file }}
+      run: |
+        set -euo pipefail
+        started="$(date +%s)"
+        printf 'package-start\t%s\tphase=build\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$TIMINGS"
+        echo "::notice::macOS universal build started at $(date -u +%Y-%m-%dT%H:%M:%SZ) (180m job budget)"
+        bash packaging/macos/package.sh --arch universal
+        printf 'package-end\t%s\tphase=build\tseconds=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(( $(date +%s) - started ))" >> "$TIMINGS"
+    - name: Verify macOS packages
+      shell: bash
+      env:
+        DIST: ${{ inputs.dist-dir }}
+        TIMINGS: ${{ inputs.timings-file }}
+      run: |
+        set -euo pipefail
+        started="$(date +%s)"
+        printf 'verify-start\t%s\tphase=verify\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$TIMINGS"
+        bash packaging/macos/verify.sh --arch universal
+        printf 'verify-end\t%s\tphase=verify\tseconds=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(( $(date +%s) - started ))" >> "$TIMINGS"
+    - name: Report macOS stage timings
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        TIMINGS: ${{ inputs.timings-file }}
+        DIST: ${{ inputs.dist-dir }}
+        CARGO_TARGET_DIR: ${{ inputs.target-dir }}
+      run: |
+        set -euo pipefail
+        if [[ -f "$TIMINGS" ]]; then
+          {
+            echo '### macOS stage timings'
+            echo '```text'
+            cat "$TIMINGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$TIMINGS"
+        fi
+        if [[ -d "$DIST" ]]; then
+          du -sh "$DIST" "$CARGO_TARGET_DIR" 2>/dev/null || true
+          ls -lh "$DIST"
+        fi
+    - name: macOS build diagnostics (failure or timeout)
+      if: ${{ failure() || cancelled() }}
+      shell: bash
+      env:
+        TIMINGS: ${{ inputs.timings-file }}
+        RUNNER_DIR: ${{ inputs.runner-dir }}
+      run: |
+        echo '::notice::macOS job ended before the verified upload; see stage timings and the last cargo lines above'
+        if [[ -f "$TIMINGS" ]]; then
+          cat "$TIMINGS"
+        fi
+        df -h "$RUNNER_DIR" || true
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.dist-dir }}/*
+        if-no-files-found: error
