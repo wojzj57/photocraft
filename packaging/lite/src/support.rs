@@ -245,6 +245,22 @@ pub fn tools_value(tools: &[Tool]) -> serde_json::Value {
 /// Explicit, small upper bound on system-entropy attempts; a test asserts its value.
 pub const WORK_ATTEMPTS: usize = 8;
 
+/// The private work area's name has a platform-dependent fixed prefix. A local single-variable
+/// fixture with this MSVC linker measured LNK1104 for a readable input library at an
+/// unprefixed absolute path of 260 characters or more; the shorter Windows prefix keeps the
+/// audited deep `target/lite/build/...` paths below that measured boundary. This is not a
+/// guarantee about arbitrary hosts or prefix lengths. Other platforms keep the original
+/// descriptive spelling; the 16-byte system-random hex suffix is unchanged everywhere.
+#[cfg(windows)]
+pub fn work_prefix(bytes: &[u8; 16]) -> String {
+    format!(".pc-{}", hex(bytes))
+}
+
+#[cfg(not(windows))]
+pub fn work_prefix(bytes: &[u8; 16]) -> String {
+    format!(".photocraft-lite-work-{}-", hex(bytes))
+}
+
 /// Returns the created `TempDir` and the exact prefix of every creation attempt, so tests
 /// can check fresh entropy, exclusive creation and the bounded number of attempts. A tuple
 /// keeps the prefix history usable without a binary-only dead field.
@@ -260,7 +276,7 @@ pub fn private_work_area(parent: &Path, mut entropy: impl FnMut(&mut [u8]) -> Re
     for _ in 0..WORK_ATTEMPTS {
         let mut bytes = [0u8; 16];
         entropy(&mut bytes).map_err(|e| (format!("private work area system entropy failed: {e}"), false))?;
-        let prefix = format!(".photocraft-lite-work-{}-", hex(&bytes));
+        let prefix = work_prefix(&bytes);
         prefixes.push(prefix.clone());
         match tempfile::Builder::new().prefix(&prefix).rand_bytes(0).tempdir_in(parent) {
             Ok(dir) => return Ok((dir, prefixes)),

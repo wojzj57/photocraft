@@ -542,9 +542,10 @@ fn product_tree_probe_rejects_unrelated_git_hosts_and_runs_in_the_product_tree()
 /// needed. No product source, machine-specific path or `cargo` recursion is involved.
 #[test]
 fn private_work_area_uses_fresh_entropy_and_bounded_exclusive_attempts() {
-    let temp = std::env::temp_dir().join(format!("photocraft-lite-work-it-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&temp);
-    fs::create_dir_all(&temp).unwrap();
+    // An atomic exclusive TempDir held to the end of the test: no predictable shared path
+    // is removed and no other test's directory can be touched.
+    let holder = tempfile::tempdir().unwrap();
+    let temp = holder.path().to_path_buf();
     let mut entropy_calls = 0;
     let area = support::private_work_area(&temp, |bytes: &mut [u8]| {
         entropy_calls += 1;
@@ -581,7 +582,13 @@ fn private_work_area_uses_fresh_entropy_and_bounded_exclusive_attempts() {
             *b = (i + calls) as u8;
         }
         seen.push(support::hex(bytes));
-        fs::create_dir_all(coll.join(format!(".photocraft-lite-work-{}-", seen.last().unwrap()))).unwrap();
+        let mut fixed = [0u8; 16];
+        fixed.copy_from_slice(bytes);
+        // Expected spelling is built independently of the implementation under test, so
+        // the collision is not just the function comparing with itself.
+        let expected = if cfg!(windows) { format!(".pc-{}", support::hex(&fixed)) } else { format!(".photocraft-lite-work-{}-", support::hex(&fixed)) };
+        assert_eq!(expected, support::work_prefix(&fixed));
+        fs::create_dir_all(coll.join(expected)).unwrap();
         Ok(())
     })
     .unwrap_err();
@@ -626,7 +633,93 @@ fn private_work_area_uses_fresh_entropy_and_bounded_exclusive_attempts() {
     })
     .unwrap();
     assert_ne!(one.1, two.1);
-    fs::remove_dir_all(temp).unwrap();
+    drop(holder);
+}
+
+/// A Windows LINK LNK1104 regression: a local single-variable fixture with this MSVC
+/// linker measured LNK1104 for a readable input `.rlib` at an unprefixed absolute path of
+/// 260 UTF-16 code units or more. Reconstruct two neutral 97- and 88-unit parent paths
+/// (no machine-specific spelling), concatenate the exact relative library path with the
+/// old and the actual new prefix, and measure the resulting Windows 271 -> 252 and
+/// 262 -> 243 depths. All platforms keep the same content and 16 entropy bytes.
+#[test]
+fn windows_work_prefix_keeps_known_deep_paths_below_the_link_limit() {
+    let utf16 = |s: &str| s.encode_utf16().count();
+    let entropy = [0u8; 16];
+    let hex = support::hex(&entropy);
+    let old_prefix = format!(".photocraft-lite-work-{hex}-");
+    let new_prefix = support::work_prefix(&entropy);
+    assert_eq!(utf16(&old_prefix), 55);
+    assert_eq!(utf16(&hex), 32, "16 entropy bytes are kept on every platform");
+    // The 16-byte hex is a suffix on Windows and an interior segment on other platforms,
+    // where the original descriptive name keeps its trailing hyphen.
+    if cfg!(windows) {
+        assert!(new_prefix.ends_with(&hex), "the 16-byte hex suffix is preserved");
+    } else {
+        assert!(new_prefix.contains(&format!("{hex}-")), "the 16-byte hex segment is preserved");
+    }
+    assert_eq!(new_prefix.matches(&hex).count(), 1, "the entropy hex appears exactly once");
+    if cfg!(windows) {
+        assert_eq!(new_prefix, format!(".pc-{hex}"));
+        assert!(new_prefix.starts_with(".pc-"));
+        assert_eq!(utf16(&new_prefix), 36);
+    } else {
+        assert_eq!(new_prefix, old_prefix);
+        assert!(new_prefix.starts_with(".photocraft-lite-work-"));
+    }
+    let mut other = [0u8; 16];
+    other[15] = 1;
+    assert_ne!(new_prefix, support::work_prefix(&other), "distinct entropy gives a distinct prefix");
+    assert_eq!(support::hex(&[0, 1, 15, 16, 255]), "00010f10ff");
+
+    // Neutral, non-machine parent spellings of exactly 97 and 88 UTF-16 code units. The
+    // non-ASCII component also checks that the measurement is code units, not bytes.
+    let unit = |n: usize| "x".repeat(n);
+    let p97 = format!(r"C:\neutral\{}\{}", unit(73), "案".repeat(12));
+    let p88 = format!(r"C:\neutral\{}\{}", unit(73), "案".repeat(3));
+    assert_eq!(utf16(&p97), 97);
+    assert_eq!(utf16(&p88), 88);
+    assert_eq!(utf16(&p97), p97.chars().count(), "each indexed glyph is one UTF-16 code unit");
+    assert!(p97.len() > utf16(&p97), "the non-ASCII component makes byte length larger");
+    let rel = "target/lite/build/wasm-bindgen-macro-support/1edbdffdf4049f26/out/libwasm_bindgen_macro_support-1edbdffdf4049f26.rlib";
+    let join = |parent: &str, prefix: &str| format!(r"{parent}\{prefix}\{}", rel.replace('/', "\\"));
+    assert_eq!(utf16(&join(&p97, &old_prefix)), 271);
+    assert_eq!(utf16(&join(&p88, &old_prefix)), 262);
+    let d97 = utf16(&join(&p97, &new_prefix));
+    let d88 = utf16(&join(&p88, &new_prefix));
+    if cfg!(windows) {
+        assert_eq!(d97, 252);
+        assert_eq!(d88, 243);
+        assert!(d97 < 260);
+        assert!(d88 < 260);
+    } else {
+        assert_eq!(d97, 271);
+        assert_eq!(d88, 262);
+    }
+    // Same content on all platforms: only the prefix spelling differs on Windows.
+    assert_eq!(join(&p97, &new_prefix).replace(&new_prefix, &old_prefix), join(&p97, &old_prefix));
+
+    // Real private_work_area filename, isolation and cleanup with an atomic exclusive
+    // TempDir held to the end of the test; no predictable shared path is removed.
+    let holder = tempfile::tempdir().unwrap();
+    let temp = holder.path().to_path_buf();
+    let mut entropy_calls = 0;
+    let area = support::private_work_area(&temp, |bytes: &mut [u8]| {
+        entropy_calls += 1;
+        bytes.fill(entropy_calls);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(entropy_calls, 1);
+    assert_eq!(area.1.len(), 1);
+    assert_eq!(area.1[0], support::work_prefix(&[1u8; 16]));
+    let name = area.0.path().file_name().unwrap().to_string_lossy().to_string();
+    assert_eq!(name, area.1[0], "rand_bytes(0) leaves the prefix as the whole name");
+    assert_eq!(area.0.path().parent().unwrap(), temp.as_path(), "work area stays under its parent");
+    assert!(area.0.path().is_dir());
+    drop(area);
+    assert_eq!(fs::read_dir(&temp).unwrap().count(), 0, "TempDir cleanup left a residue");
+    drop(holder);
 }
 
 #[test]

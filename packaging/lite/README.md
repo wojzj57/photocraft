@@ -33,6 +33,13 @@ Windows `core.autocrlf=true` is supported: `.gitattributes` fixes the kit's text
 and the tool verifies every hashed resource at startup. A snapshot export must come from
 `git archive`/`cat-file` blobs, not a CRLF-converted working-tree copy.
 
+By default the private work area is created under the parent directory of `--out`, so it
+holds the deep `target/lite/build/...` inputs of the build. A local single-variable fixture
+with this MSVC linker measured LNK1104 for a readable input library at an unprefixed absolute
+path of 260 characters or more; on Windows a short, non-nested `--out` parent directory is
+therefore recommended. It is not a guarantee for arbitrary hosts or prefix lengths, and the
+outer `--target-dir` controls only the kit's own build cache, not that depth.
+
 ## What the first command does
 
 1. Checks the fixed tool list (`tools.toml`), rejects environment overrides that would change the

@@ -10,7 +10,7 @@ recipeId = "io-bytes-v1"
 # Documentation only: the workspace version at which these two layout families were audited.
 # A pure patch-version bump reuses them; the real version is read from the input and is never gated.
 inputsVersion = "0.24.6"
-kitSha256 = "a10cdb95b72203cf8a8d618d3f4edf522db2b984e7128743652a630e527f75c3"
+kitSha256 = "e417c5ad6776dbcdf3120939f6d6a52e120f83bfda821001b18c3aac15b5c90a"
 recipeSha256 = "0c7ff0d54573a8d9fe9e20b4a1d6eea3c3910fd5b631240971990882e57877d5"
 adapterSha256 = "ee2ad4bd0c3c88fd0d0b4c168e7e34bf47e03b8b0ca655f16d5c87c2291d49af"
 buildRsSha256 = "272c3fbc642fe0a900deb7b05915cdd9fb94df0b24c761abe1d9a42b35d53153"
