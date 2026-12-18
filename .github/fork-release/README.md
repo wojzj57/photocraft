@@ -1,0 +1,369 @@
+# Fork release control logic and HTTP adapter (offline, default OFF)
+
+Fork-specific CI tooling for one all-platform release. It is **not** a Lite
+packaging tool: the Lite product ZIP is read as data only, and the core
+packager must remain independently copyable into the public release without
+this directory. `lite.yml`, `fork-release.yml`, `release.yml`, the Orca
+automation and any other workflow are untouched here. No repository variable,
+credential, ruleset, environment, token, remote setting or real GitHub write is
+created or changed by this directory. **Nothing here is wired into a workflow
+or enabled for production.** The reviewed handoff/environment strategy of
+WIRING-26 §3 is deliberately undecided; only a closed interface and an
+isolated offline test double exist.
+
+## What is in this directory
+
+| File | Role |
+| --- | --- |
+| `fork_release.py` | Pure production decision logic: validate, inventory, draft plan, apply/recheck. No HTTP, no subprocess, no dependency install and no execution of artifact content. |
+| `receipt.py` | Externally reviewed first-production `Receipt`: V/R/B, inventory ID/outer SHA, plan SHA, sums SHA, parity SHA and 29 canonical asset fingerprints. |
+| `github_api.py` | Strictly bounded real REST adapter: read endpoints, read view, streaming handles, an explicitly authorized write entry, and the credential/log policy. Its `urllib_sender` is for a future pinned writer only; **no CLI here constructs it**. |
+| `offline_simulator.py` | Independent offline transport whose response SHAPES were read-only checked against `gh api` on run 48695652290 and WIRING-26. It has its own write gate, never opens a socket, and never imports `urllib_sender`. |
+| `rehearse_api.py` | Runnable rehearsal that uses the same production logic and patches `urllib_sender` out for the entire run. Its `FileAttemptStore` is an isolated offline test double, NOT cross-attempt production storage. |
+| `parity_evidence.py` | Std-lib-only inventory-side parity parser: six reviewed top-level digest fields, strict case equality and a bounded single-gzip `app/parts.txt` reader for the real Web module. |
+| `test_fork_release.py` | 41 behaviour tests of the pure logic. |
+| `test_github_api.py` | 40 adapter, receipt, streaming, three-checkpoint, publisher-final, parts.txt, persistence, write-boundary and rehearsal tests. |
+
+`READ_ENDPOINTS` has 18 GET entries and `WRITE_ENDPOINTS` exactly two POST
+entries: `POST /repos/{repo}/releases` (create draft) and
+`POST /repos/{repo}/releases/{release}/assets` (upload one missing asset).
+A single asset is read with `GET /repos/{repo}/releases/assets/{asset}`;
+`/releases/{D}/assets/{A}` is not a real endpoint. There is no publish,
+patch, delete, tag, dispatch, merge, clobber or rename entry. API hosts are
+limited to `api.github.com` and `uploads.github.com`; a bounded GET-only
+redirect may reach `objects.githubusercontent.com` or an Azure Blob host
+matching `^productionresultssa[0-9]+\.blob\.core\.windows\.net$` (the real
+artifact 302). Signed hosts are read-only and unauthenticated; a query/signature
+is never logged, and after a signed hop `Authorization` is never restored,
+even on the same host. POST/create/upload never follow a redirect.
+`CallLog` stores only redacted URLs (`<query-redacted>`), non-secret headers
+(`Authorization` becomes `<bearer-present>`) and `<signed-download-host>` as
+a host CLASS, so an observer can prove a credential was sent without holding
+its value. Network disconnects, other transport failures and malformed JSON
+bodies are explicit `ApiRefuse` with tokens redacted, never absence.
+
+The write entry is **default OFF**. `WriteTransport` requires an externally
+supplied `WriteAuthorization`, a separate write-scoped `Client`, the frozen
+receipt, the exact 29-name matrix and a `persistent=True` `AttemptStore`
+before a create POST. `WriteAuthorization` has no `enabled`, `test` or
+`dry_run` field; there is no special test switch that can bypass authorization
+in a real environment. Every write rechecks authorization, creates/uploads
+only reviewed intentions, reads back the created draft and each uploaded
+asset, persists the real draft ID into the trusted handoff record, and does
+one final full read-back after the loop. A failed or unknown write result
+stops all writes. The old publisher remains the sole publisher; `publish` is
+always 0.
+
+## Confirmed fixed matrix, streaming and bounded memory
+
+`expected_groups(V)` expands the reviewed finite `{A}` = `x86_64`,`aarch64`
+and `{W}` = `x64`,`arm64` sets into exactly **12 non-Mac groups / 26 platform files**:
+`release-windows-{W}` (3 each), `release-linux-{A}` (5 each),
+`release-flatpak-{A}`, `release-arch-{A}`, `release-freebsd-{A}` (1 each),
+`release-linux-riscv64` (3) and `release-web` (1). No `release-macos` group
+or macOS asset belongs to the reviewed inventory. With the Lite ZIP and its
+`.zip.sha256` sidecar that is **28 hashed files**; the globally computed
+`SHA256SUMS.txt` is the **29th asset**. `expected_asset_names`
+is the exact reviewed name set. Each group must have exactly its listed flat
+members — no directories, links, encryption, duplicate or case-colliding
+names, absolute/traversal paths, zero-byte entries, bad CRC or local/central
+mismatch. A wrong total count never substitutes for the per-name check.
+`contributor-snapshot`, verification/provenance JSON, parity JSON, inventory
+carriers and any extra `release-*` are never published.
+
+The inner product ZIP has a **different** reader (`root=photocraft-lite-<V>/`,
+`subdirs=("licenses",)`): 17 ordinary files (the 13 legacy files plus four
+plain CLI members), `manifest.json` with an exact `cli` contract and
+product/schema/interface/version/target/source.commit/source.tree/limits and
+an inner `SHA256SUMS` over the other 16 root-relative names. The outer Actions
+artifact ZIP reader stays flat. Both stream members in bounded chunks; the
+HTTP adapter writes archives to a temporary directory and produces 29
+`AssetHandle` objects (`path`, `bytes`, `sha256`) rather than holding multi-GB
+data in memory. `MAX_UPLOAD_READ` caps a single `AssetHandle.read()` to
+512 MiB, and the upload step reads exactly one bounded asset.
+`canonical_fingerprints` and `sums_from_fingerprints` produce the 29th asset
+from **already verified** digests: no aggregate asset read, no second
+download of a carrier and no duplicate fingerprint implementation.
+`sums_bytes` is a fixture-only helper. Every archive's REST metadata (ID,
+name, outer `sha256:` digest, size, expiry, `workflow_run` R/F/tag/repo IDs)
+must equal the downloaded bytes. The global `SHA256SUMS.txt` is generated in
+strict ASCII name order and never covers itself. The carrier's real
+`plan.json` bytes and `SHA256SUMS.txt` are bound to `s.plan_sha256` and the
+frozen 31st asset by `verify_inventory_receipt`.
+
+The real `verification.json` has its `summary`/`checks`/`errors` under the
+inner `verification` object, while the top level carries `schema`, `version`,
+`head`, `tree`, `source.kind`/`commit`/`tree`, `packager.version`/`sha256`,
+`zip.sha256`/`bytes`, `abi.interfaceVersion`/`engineVersion`/`hasLiteMarker`
+and `finalWasm.sha256`/`bytes`. All checks must pass with zero errors; the
+final Wasm fingerprint must equal the real inner ZIP member;
+`ci-provenance.json`'s `source-tree` must equal Y. The parity report pins the
+fixed consumer commit `28abc4eda40322866b55efbfd4f17d4e26c61f5e` instead of
+accepting any 40-hex string.
+
+## Parity report: another team's real result
+
+This directory does **not** build Lite, the full Web, or the consumer test and
+fabricates no formal evidence. `parity.json` arrives in the non-`release-*`
+`fork-parity-<R>-1` carrier and is bound to the candidate: `passed` must be
+boolean `true`; `version`, `head`, `tree`, `run-id` and `run-attempt` must
+equal V/F/Y/R/B; `web-artifact-id` must be the real `release-web` ID and
+`lite-artifact-id` the real Lite ID; `consumer-commit` must be the pinned
+consumer commit and all twenty reviewed assertions (the producing side's
+`PARITY_ASSERTIONS` plus `EXTRA_ASSERTIONS`) must be boolean `true`; missing,
+false, `unavailable`/`skipped`, rehearsal-scope or `releaseEligible` markers
+and fields contradicting the pass claim are refused. All seven named
+cases (`blue`, `red`, `OLD`, `NEW`, `shadow`, `bevel`, `adjustments`) must
+carry boolean `true` for `png_equal`/`rgba_equal`, compliant bare lowercase
+hex `psd-sha256`/`lite-png-sha256`/`web-png-sha256`/`rgba-sha256`, strict
+non-negative integers `different-pixels: 0`/`max-channel-delta: 0`, and
+`lite-png-sha256 == web-png-sha256` on EVERY case. A true-sounding
+`png_equal` with different PNG digests is refused. Six top-level fields —
+`web-artifact-sha256`, `lite-artifact-sha256` (Action outer archives),
+`web-zip-sha256`, `lite-zip-sha256` (product ZIPs), `web-wasm-sha256`,
+`lite-wasm-sha256` (actual modules) — must be exact lowercase hex SHA256
+and equal the inventory's independently recomputed values. `parity_evidence.py`
+recovers the Web module from `photocraft-web-<V>/app/parts.txt` as ONE
+continuous gzip stream over ordered, safe, contiguous `.part-aa`… slices,
+bounded to 256 MiB, checks Wasm magic/version and refuses boot, path escapes,
+gaps, extra streams or out-of-order parts. ONLY the Web PRODUCT ZIP admits the
+fixed packager's zero-length Info-ZIP directory entries, `.htaccess`,
+`_headers`, docs, root boot, glue and snippets as ordinary non-executable
+files; links, aliases, encryption, duplicates, traversal, zero-length file
+placeholders and surprising sizes are still refused. Lite/Actions outer layers
+keep their flat strict member rules. The Lite module is read from the product
+ZIP; no downloaded content is executed. Both the in-memory inventory and the
+real streaming handle path recompute the same six digests. No duplicate JSON keys; the independent raw
+`parity.json` SHA256 must equal the trusted `parity_sha256`. Any
+`unavailable`/`skipped`, missing case, only-pixel equality, static expected
+PNG, copied old Web or self-reported pass refuses the inventory. The
+producing team owns the real PNG-byte/RGBA, consumer-ABI, font and text
+assertions; this tool refuses a report that is not bound and complete. No
+parity file becomes a release asset.
+
+## Three fixed call points and exact job names
+
+`build_snapshot(client, s, *, lite_outputs, write_attempts=1, provenance=None,
+task=..., trusted_record=...)` is the one GET-only identity assembly point.
+`J` (`write_attempts`) is the **real `github.run_attempt`**, not a write
+count; attempts `1..J` of the jobs endpoint are enumerated. `B=1` is fixed for
+production. `HISTORICAL_JOB_SET` is the 20-name, read-only sample of completed
+run 48695652290; `NEW_TASK_JOB_SET` is the strict 21-name contract for a
+future, separately reviewed workflow (`fork-release.yml` is NOT wired yet).
+The historical `lite` name is replaced by the exact expanded
+`lite / Build Lite ZIP (read-only)` and
+`lite / Verify downloaded artifact (independent)`; no broad `lite` prefix,
+unlisted expanded `platforms / ...` name or extra job is accepted. The
+skipped names (including `platforms / Server Linux ${{ matrix.arch }}`) are
+exact. REST `check_run_url` numeric tails are retained so `job.check_run_id`
+can be compared to a unique check-run role offline.
+
+There are exactly three allowed `TaskContext` call points:
+`INVENTORY_COLLECTION`, `SAME_RUN_DRAFT` and `PUBLISHER_FINAL` (completed-run
+post-hoc inspection). A same-run trusted write task requires an
+`in_progress` run with null conclusion, `run_attempt == J`, the reviewed
+`approval-source`/`phase`/dispatch-actor/actor-ID/workflow-path/workflow-ID/
+repository/repository-ID/B/J and draft-author model in the external trusted
+record, exact `status`/`check_run_id` job rows, exactly ONE in-progress job
+(the fixed current checkpoint), successful listed prerequisites, and a
+draft-only retry history. Unknown/skipped/queued states, extra tasks,
+unfinished predecessors, another attempt, a mixed rerun or a completed-run
+context cannot be relaxed into an arbitrary `in_progress` write. Final names
+must be independently reconciled with the final YAML before any dispatch.
+The three identities are distinct: original human operator
+`wojzj57` (`run.actor`/`triggering_actor`, ID 44139210, `User`), the
+installation token used by the workflow (which cannot call `/user`), and the
+draft author `github-actions[bot]` (ID 41898282, `Bot`) checked against the
+Release read-back. There is no `/user` endpoint or operator self-report.
+
+The real run API does not have `repository_id`, `head_repository_id`,
+`tree_sha`, `workflow_sha`, `trailers`, `ref_type`, `upstream_release_id` or
+`prerelease`; `TRUSTED_RUN_FIELDS` labels those derived facts and each is
+read from a real endpoint or the external handoff record: repo IDs/head
+SHA/branch from `run.repository.id`, `run.head_repository.id` and the
+already verified Lite artifact `workflow_run`, tree from
+`git/commits/{F}`, workflow SHA from the `contents` blob SHA, trailers from
+the commit message, `prerelease` from the upstream Release, `ref_type` and
+`upstream_release_id` from the externally reviewed record. The inventory
+collection phase has **no inventory self-dependency**: its 15 artifacts are
+the 12 non-Mac groups, Lite, parity and contributor snapshot; `s.lite_artifact_id`
+supplies the identity cross-check. Draft entry has 16 (inventory carrier
+added). Exact control-record names are allowed only for a
+`proven-write-attempt` and never by prefix.
+
+| Step | What the Fork integration must supply and call |
+| --- | --- |
+| `validate` | Exact tag ref, upstream Release by ID, recursive tag dereference, `git/commits/{F}` for tree/trailers, `contents` for workflow SHA, repo ID, run/jobs/artifacts paging, enable UTC and historical exclusion. Derive `Source` and call `build_snapshot` → `fr.validate_source` (returns the derived verdicts). `lite_outputs` are the 12 reviewed `needs.lite.outputs` fields, checked as strings. |
+| `parity` | Read the non-`release-*` parity carrier by artifact ID, supply its independent `_raw_bytes`; `build_inventory` checks the seven named cases, assertions, SHAs, artifact IDs and fixed consumer commit. |
+| `inventory` | First checkpoint with `fr.INVENTORY_COLLECTION` and no inventory ID. Download 12 non-Mac groups + Lite + parity carriers by ID, call `fr.build_inventory(s, snap, archives, parity_report=<independent _raw_bytes copy>, workdir=<dedicated temp>)` (the independent raw copy and bounded workdir are REQUIRED), then `hashlib.sha256(plan_bytes)` → `s.plan_sha256`; roll the reviewed `plan.json`/`SHA256SUMS.txt` into the carrier, rebuild the snapshot, call `ga.build_handles`, then `ga.verify_inventory_receipt(..., trusted_parity=first["plan"]["parity"], handles=handles)` — `build_handles` comes FIRST. `receipt_from_inventory` binds only the 29 fingerprints, inventory/plan/sums/parity SHAs, not the six parity digests; a complete `carrier-verified` result requires the frozen plan's independent parity and all 29 intact DISK handles, from which the six digests are recomputed. A metadata-only preliminary read (`metadata_only=True`) reports `carrier-verified: False` and never claims completion. Omission, `None`, empty or carrier-sourced evidence is refused. The 29 streamed fingerprints must equal the receipt. |
+| `draft` | `ga.read_view` (complete releases/assets/release-by-id plus upstream/tag/authorization/concurrency rechecks) → `fr.draft_plan(..., receipt=..., task=fr.SAME_RUN_DRAFT)` → `fr.apply_draft_plan` with `ga.ReadTransport` and `dry_run=True` by default. Only a separately reviewed, externally authorized writer job may construct `ga.WriteAuthorization`, `ga.WriteTransport`, a durable `AttemptStore` and `dry_run=False`. |
+
+The default CLI is unconditionally a dry-run:
+
+```sh
+python3 .github/fork-release/fork_release.py <offline-fixture-dir>
+python3 .github/fork-release/rehearse_api.py
+python3 .github/fork-release/rehearse_api.py --offline-write-rehearsal
+python3 .github/fork-release/rehearse_api.py --fail run-http-502
+python3 -m unittest discover -s .github/fork-release -p 'test_*.py' -v
+python3 -m py_compile .github/fork-release/*.py
+```
+
+`fork_release.py` reads only `snapshot.json`, `source.json` and `view.json`.
+`rehearse_api.py --offline-write-rehearsal` enables **only the simulator's own
+gate** with an offline token and patches `github_api.urllib_sender` with an
+asserting guard; it cannot reach GitHub. `--fail` takes comma-separated
+labels named after a request purpose stage (`run-http-502`,
+`releases-timeout`, `artifacts-read-disconnect`, `attempt-jobs-http-403`,
+`page-2-failure`, `create-502`, `create-disconnect`, `upload-422`,
+`upload-disconnect`, `artifact-redirect`).
+
+## First-production checklist, operator and enablement limits
+
+1. The original publisher independently reviews the exact tag and its
+   recursive ref, T/M/F/Y, the upstream Release by ID, the four trailers, the
+   approved workflow bytes and the writer's fixed **full commit SHA** plus the
+   SHA256 of `fork_release.py`, `github_api.py` and `parity_evidence.py`
+   (exact committed LF blob bytes, never CRLF working-tree bytes); `receipt.py`
+   is loaded by the same fixed writer commit but has no separate file digest.
+   That record is bound to R before any production dispatch. No event input,
+   tag constant, artifact or report can self-report authorization.
+2. `WriteAuthorization` must come from an externally reviewed Fork-side
+   configuration: `repository`, `repository_id`, `actor`, `tag`, `version`,
+   `enabled_since` UTC, `excluded_history`, `writer_commit`,
+   `writer_logic_sha256`, `writer_adapter_sha256`, `writer_evidence_sha256`
+   and `trusted_record`. The
+   **expected operator** is the human dispatch actor `wojzj57`; the
+   installation token cannot call `/user` and cannot claim to be a personal
+   operator. The draft author is the `github-actions[bot]` identity.
+3. `check_authorization` requires a real read client (no `client=None`
+   self-reported fallback) and uses the upstream API's `published_at` as the
+   only enable-time source, compares parsed UTC instants (never timestamp
+   strings), refuses `version <= 0.24.6`, walks a bounded parent chain from
+   the writer commit to refuse one equal to or descended from the candidate F,
+   and matches all three file digests byte for byte. The first-production
+   restriction therefore lives here on the Fork integration side: only a
+   **new version strictly after the approved enable time** is in scope,
+   historical tags/IDs stay excluded, and Lite packaging never depends on
+   this tool.
+4. Historical candidates, old YAML, old Runs and the Orca automation stay
+   disabled and are never re-dispatched, re-run or adopted. The draft's
+   eventual publication is a separate decision of the original publisher.
+
+## Create-intent persistence and draft recovery (B2/B3)
+
+A create POST is sent only after a `persistent=True` `AttemptStore` confirms
+an `_attempt_record` bound to R/B/U/tag/F/workflow path/SHA/ID/repository/
+repository-ID/inventory ID/outer SHA/plan SHA/sums SHA and the unique marker,
+and returns `create-attempted: True`. The abstract store is a closed
+contract, not a new service, permission or invented GitHub field; a temporary
+disk file or in-process dict is not cross-attempt persistence. The offline
+`FileAttemptStore` test double is isolated from production, needs the explicit
+`offline_test_double=True` flag from the rehearsal module and is never wired
+into a real writer job. A missing or conflicting record keeps the writer OFF.
+On a lost create response the attempt record is deliberately not cleared;
+recovery is read-only, never a blind resend.
+
+A unique machine-readable body flag (`schema`, repo ID, U/tag/T/M/F/Y, R/B,
+inventory ID and outer SHA, plan SHA, sums SHA, parity SHA) plus exact tag,
+`draft=true`, trusted bot author, `GET /releases/{id}` read-back and the
+external handoff record form the **only** recovery anchor. `ga.WriteTransport._create`
+persists the real create-response ID after read-back; no test-side placeholder
+ID is accepted. If the create response was lost but the handoff record says a
+create was attempted, the unique flag is a read-only discovery path: the
+confirmed ID is returned as `persist`, no draft is recreated, and no
+unknown/marker-less/manual/historical/published draft is adopted. An empty
+release list with a recorded attempt stops for publisher review; it never
+retries create. Zero or multiple candidates, an author or fingerprint
+mismatch, a changed frozen plan, a read error, or a published Release means
+zero writes and a conflict for the original publisher. Recovery never uses
+"latest same-name archive", `updated_at`, a reconstructed plan or job `needs`
+outputs. Upload ownership of A by D is proven from D's own fully paged asset
+list before `GET /releases/assets/{A}`; the real 201 may omit `digest`, so the
+ownership row and the single-asset read-back provide the byte identity.
+
+Before any write the complete asset list is scanned. Unknown assets, duplicate
+or case-colliding names, `starter`/non-`uploaded` state, zero or wrong size,
+`digest=None` and digest conflicts, and assets belonging to another Release
+stop **all** writes, even when only the last item is wrong. Only
+`29 - present` assets are uploaded in fixed order with the global sums last;
+no `--clobber`, delete, rename, rebuild, tag creation or publish.
+
+## Reproducible checks made (offline)
+
+```sh
+python3 -m unittest discover -s .github/fork-release -p 'test_*.py' -v
+python3 -m py_compile .github/fork-release/*.py
+python3 .github/fork-release/rehearse_api.py
+python3 .github/fork-release/rehearse_api.py --offline-write-rehearsal
+python3 .github/fork-release/rehearse_api.py --fail <label>
+sha256sum .github/fork-release/*.py
+```
+
+81 behaviour tests (41 pure logic + 40 adapter/rehearsal) cover the reviewed
+matrix, real-archive grouping, source and Lite-output binding, sidecar/inner
+verification/provenance/ABI/packager/finalWasm, fixed consumer commit, parity
+negatives, `B=1`/`J=2` retries, exact job names, three-checkpoint contracts
+and their strict negative set, create/partial/complete/published/conflict
+paths, B2 recovery and real-ID persistence, dry-run zero-write enforcement,
+write-interruption (403/404/429/502/504, disconnects, page-2 failure,
+create-502, upload-422), recheck-before-each-write, final read-back,
+no-overwrite boundaries, cross-Release assets, `digest=None`, UTC enable
+bounds, wrong writer bytes, bounded streaming handles with a reproducible
+memory contract, no duplicate downloads or aggregate asset reads, real REST
+shapes, exact endpoint/method/header contracts, Azure Blob signed redirect
+host CLASS/query redaction, POST redirect refusal and credential redaction.
+The coordinator's counterexample (one case's two PNG digests differ, all
+`ok`/`true`, difference counts and the report/carrier/external SHA
+consistently recomputed) is refused before any write intent, in both the
+in-memory inventory and the authorized offline rehearsal; the offline
+attempt-store file is never created. A separate offline rehearsal with
+`--fail create-disconnect` leaves a durable
+attempt record readable by a second process; a temporary positive test reads
+the real product `photocraft-lite-0.24.6.zip` (e58adf4f) central directory
+and hashes only — its `licenses/` subdirectory is accepted; its contents are
+never run, copied into source, or used as a dependency. Flat outer and
+inner-Lite readers are separately tested with extra/tampered/traversal/
+literal-backslash negatives. All other data is local fake data; no real
+workflow was triggered and no real Release state was read or written.
+
+## Deliberately NOT here (remaining integration, separate review)
+
+* No edits to `fork-release.yml`: wiring `validate`→`lite`/`parity`→
+  `inventory`→`draft`, the per-job `permissions` matrix, replacing the
+  destructive `draft-release` action and the exact-tag source gates belong to
+  the next, separately reviewed CI commit at a fixed reference. The read and
+  write adapters are ready to call but **not wired in**. Final expanded job
+  names must be independently reconciled against the final YAML.
+* No trusted configuration, credential, protected environment/approval,
+  ruleset or repository setting change; no change to `release.yml`,
+  `notify-services.yml`, the Orca automation or the original publisher's
+  prompt. `urllib_sender` is never constructed, so real REST paging, signed
+  artifact URLs, an `actions:read` scoped token and release-event side
+  effects have only been checked read-only with `gh api` and against the
+  simulator's real response shapes, not exercised by this adapter.
+* WIRING-26 §3's protected environment and trusted publisher handoff have no
+  decided real strategy here: only a closed `AttemptStore` interface and an
+  isolated offline test double exist. No new service, policy, token, GitHub
+  field or permission was invented; a temporary disk or in-memory store is
+  explicitly not accepted as cross-attempt production persistence. Codex must
+  still verify the CI trusted inputs and the real recovery landing point.
+* `PUBLISHER_FINAL` is a separate completed-run read-only contract on the
+  exact `NEW_TASK_JOB_SET` (21 expected successful names and two required
+  skipped rows; the shared `platforms / macOS universal` completed/skipped
+  placeholder is optional, four derived verdicts, successful run conclusion);
+  `COMPLETED_RUN_TASK` remains the historical 48695652290
+  sample only. First attempt and a legitimate draft-only J=2 completion are
+  accepted; missing Lite, extra job, mixed retry, wrong identity, wrong
+  status/conclusion and wrong job IDs are refused. No authorization was
+  relaxed. GET-probe wiring belongs to another change; the production paging
+  limit is unchanged.
+* The Fork does not build, sign or release macOS packages, so no real
+  no-publish macOS run or 180-minute budget check is part of this scope.
+  A real `workflow_call` cross-job output check, and a real clean-snapshot
+  parity report with two real modules and the consumer ABI are still pending
+  from their own work streams. The producing team's pure parser is not
+  imported here: reuse of `json_loads`/`verify_digests(...)` is possible only
+  after an independent freeze review at a trusted version. No candidate commit's or
+  downloaded archive's script is available to the writer executor. No end-to-end success, real publish ability or
+  permission to enable the writer is claimed.

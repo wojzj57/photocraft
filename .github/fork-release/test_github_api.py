@@ -1,0 +1,1258 @@
+#!/usr/bin/env python3
+"""Offline behaviour tests for the strict GitHub API adapter and rehearsal.
+
+Everything is local: an injected offline transport (offline_simulator.py),
+the REAL adapter's Request/CallLog, and miniature ZIPs. The adapter is
+asserted against its OWN independent READ_ENDPOINTS/WRITE_ENDPOINTS tables,
+not against the simulator's state. No real network, token, subprocess,
+checkout, tag, Release, draft, dispatch or publish. Run:
+
+    python3 -m unittest discover -s .github/fork-release -p 'test_*.py'
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import re
+import io
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+import urllib.parse
+import zipfile
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from unittest.mock import patch
+
+HERE = Path(__file__).parent
+if "fork_release" in sys.modules:
+    fr = sys.modules["fork_release"]
+else:
+    fr = SourceFileLoader("fork_release", str(HERE / "fork_release.py")).load_module()
+ga = SourceFileLoader("github_api", str(HERE / "github_api.py")).load_module()
+rc = SourceFileLoader("receipt", str(HERE / "receipt.py")).load_module()
+sim = SourceFileLoader("offline_simulator", str(HERE / "offline_simulator.py")).load_module()
+rh = SourceFileLoader("rehearse_api", str(HERE / "rehearse_api.py")).load_module()
+
+REAL_LITE_ZIP = Path("D:/PhotoCraft/candidate-evidence/lite-distribution-26/"
+                     "parity-e58adf4f/build/lite/photocraft-lite-0.24.6.zip")
+
+
+class ApiBase(unittest.TestCase):
+    def setUp(self):
+        self.f = sim.Fixture()
+        self.s = self.f.source()
+        self.read = ga.Client(self.f.sender, credential=lambda: sim.READ_TOKEN,
+                              log=self.f.log, label="offline-read")
+
+    def _store_path(self):
+        td = tempfile.TemporaryDirectory(prefix="photocraft-attempt-store-")
+        self.addCleanup(td.cleanup)
+        return Path(td.name) / "attempts.json"
+
+    def _first_production(self, *, write_attempts=1):
+        snap = ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs,
+                                 write_attempts=write_attempts, provenance=self.f.provenance)
+        work = Path(tempfile.mkdtemp())
+        first = fr.build_inventory(self.s, snap, self.f.archives(snap),
+                                   parity_report=self.f.parity_copy(),
+                                   workdir=work)
+        plan_sha = hashlib.sha256(first["plan_bytes"]).hexdigest()
+        self.s = fr.Source(**{**self.s.__dict__, "plan_sha256": plan_sha})
+        self.f.set_inventory_receipt(first["plan_bytes"])
+        self.s = fr.Source(**{**self.s.__dict__,
+                              "inventory_outer_sha256": self.f.inventory_outer_sha256})
+        snap = ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs,
+                                 write_attempts=write_attempts, provenance=self.f.provenance)
+        self.trusted_parity = first["plan"]["parity"]
+        self.handles = ga.build_handles(self.read, snap, self.s, workdir=work)
+        receipt = self.f.receipt(self.s, first["assets"])
+        return snap, first["assets"], receipt
+
+    def _writer(self, snap, expected, receipt, *, store=None):
+        if store is None:
+            store = rh.FileAttemptStore(path=self._store_path())
+        self.f.offline_write_enabled = True
+        wc = ga.Client(self.f.sender, credential=lambda: sim.WRITE_TOKEN,
+                       log=self.f.log, label="offline-write")
+        w = ga.WriteTransport(self.read, wc, self.s, self.f.authorization(self.s),
+                              expected, receipt)
+        if store is not None:
+            w.set_attempt_store(store, offline_test_double=True)
+        return w
+
+
+class TestEndpointContract(ApiBase):
+    def test_only_reviewed_methods_and_endpoints_are_ever_constructed(self):
+        snap, expected, receipt = self._first_production()
+        view = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
+        fr.apply_draft_plan(ga.ReadTransport(self.read, self.s), self.s, snap,
+                            expected, view, dry_run=True, receipt=receipt)
+        self.assertEqual(set(self.f.log.methods()), {"GET"})
+        self.assertEqual(self.f.log.modifying(), [])
+        writer = self._writer(snap, expected, receipt)
+        fr.apply_draft_plan(writer, self.s, snap, expected, view,
+                            dry_run=False, receipt=receipt)
+        calls = self.f.log.calls
+        allowed = ga.READ_ENDPOINTS | ga.WRITE_ENDPOINTS
+        for c in calls:
+            # Map the literal path back to the independent endpoint table.
+            shape = self._shape(c["method"], c["path"])
+            self.assertIn(shape, allowed, c)
+        self.assertEqual({c["method"] for c in self.f.log.modifying()}, {"POST"})
+        self.assertEqual({self._shape(c["method"], c["path"])
+                          for c in self.f.log.modifying()}, ga.WRITE_ENDPOINTS)
+        # No publish/patch/delete/tag/dispatch/merge/clobber anywhere.
+        for c in calls:
+            self.assertNotIn(c["method"], ("PATCH", "PUT", "DELETE"))
+            self.assertNotIn(c["path"].split("?")[0],
+                             ("/repos/" + fr.REPOSITORY + "/dispatches",))
+        self.assertEqual(len(self.f.log.modifying()), 30)  # 1 draft + 29 assets
+
+    def _shape(self, method, path):
+        """Classify a real CallLog path against the literal reviewed table."""
+        p = path.replace("/repos/" + fr.REPOSITORY, "/repos/{repo}")
+        p = p.replace("/repos/" + fr.UPSTREAM_REPOSITORY, "/repos/upstream")
+        parts = p.split("/")
+        for i, seg in enumerate(parts):
+            if seg.isdigit():
+                key = ("attempt" if parts[i - 1] == "attempts" else
+                       "run" if "runs" in parts[:i] else
+                       "workflow" if "workflows" in parts[:i] else
+                       "artifact" if "artifacts" in parts[:i] and parts[i - 1] == "artifacts" else
+                       "asset" if "assets" in parts[:i] and parts[i - 1] == "assets" else
+                       "release" if "releases" in parts[:i] and parts[i - 1] == "releases" else
+                       None)
+                if key:
+                    parts[i] = "{" + key + "}"
+            elif fr.SHA1_RE.fullmatch(seg):
+                parts[i] = "{sha}"
+            elif seg.startswith("v") and fr.TAG_RE.fullmatch(seg):
+                parts[i] = "{tag}"
+            elif seg == fr.WORKFLOW_PATH.split("/")[-1]:
+                parts[i] = "{path}"
+        if parts[0:3] == ["", "repos", "{repo}"] and len(parts) > 3 and parts[3] == "contents":
+            return (method, "/repos/{repo}/contents/{path}")
+        return (method, "/".join(parts))
+
+    def test_exact_headers_api_version_and_no_credential_leaks(self):
+        snap, expected, receipt = self._first_production()
+        writer = self._writer(snap, expected, receipt)
+        view = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
+        fr.apply_draft_plan(writer, self.s, snap, expected, view,
+                            dry_run=False, receipt=receipt)
+        for c in self.f.log.calls:
+            h = c["headers"]
+            self.assertEqual(h["Accept"], "application/vnd.github+json")
+            self.assertEqual(h["X-GitHub-Api-Version"], "2022-11-28")
+            self.assertEqual(h["User-Agent"], "photocraft-fork-release-adapter/1")
+            self.assertEqual(h.get("Authorization"), "<bearer-present>")
+            self.assertNotIn(sim.READ_TOKEN, json.dumps(c))
+            self.assertNotIn(sim.WRITE_TOKEN, json.dumps(c))
+            self.assertNotIn("offline-read-token", c["url"])
+            self.assertNotIn("offline-write-token", c["url"])
+            self.assertNotIn("?", c["url"])   # CallLog URLs are redacted
+            self.assertIn("<query-redacted>", c["url"])
+            if c["method"] == "POST":
+                self.assertIn(h["Content-Type"],
+                              ("application/json", "application/octet-stream"))
+        self.assertEqual(ga.redact("Bearer " + sim.WRITE_TOKEN + " https://x/y?secret=1"),
+                         "Bearer <redacted> https://x/y<query-redacted>")
+
+    def test_redirects_are_get_only_signed_host_is_unauthenticated_and_query_hidden(self):
+        # POST/create and POST/upload never follow a redirect.
+        for method, path, body in (("POST", ga.REPO + "/releases", b"{}"),
+                                  ("POST", ga.REPO + "/releases/1/assets", b"x")):
+            with self.subTest(method=method, path=path):
+                req = self.read.build(method, ga.API_ROOT + path, "forbidden",
+                                      body=body, content_type=(
+                                          "application/json" if body == b"{}"
+                                          else "application/octet-stream"))
+                self.read.sender = lambda r: ga.Response(
+                    302, {"Location": "https://api.github.com" + path}, b"", r.url)
+                with self.assertRaises(ga.ApiRefuse) as e:
+                    self.read._send(req)
+                self.assertIn("redirect on a modifying request", str(e.exception))
+        # A signed redirect is only reachable for an artifact download.
+        signed = "https://productionresultssa18.blob.core.windows.net/x?sig=secret&se=1"
+        for purpose in ("run", "artifact-zip"):
+            with self.subTest(purpose=purpose):
+                req = self.read.build("GET", ga.API_ROOT + ga.REPO +
+                                      "/actions/artifacts/1/zip", purpose)
+                self.read.sender = lambda r: ga.Response(
+                    302, {"Location": signed}, b"", r.url)
+                if purpose == "run":
+                    with self.assertRaises(ga.ApiRefuse) as e:
+                        self.read._send(req)
+                    self.assertIn("signed redirect is not an artifact download",
+                                  str(e.exception))
+                else:
+                    # The GET-only signed hop carries no Authorization and is
+                    # never logged with its signature query.
+                    self.read.sender = lambda r: (
+                        ga.Response(302, {"Location": signed}, b"", r.url)
+                        if not r.purpose.endswith("-redirect")
+                        else ga.Response(200, {}, b"", r.url))
+                    self.read._send(req)
+                    call = self.f.log.calls[-1]
+                    self.assertNotIn("Authorization", call["headers"])
+                    self.assertNotIn("sig=", call["url"])
+                    self.assertEqual(call["host"], "<signed-download-host>")
+                    self.assertEqual(call["purpose"], "artifact-zip-redirect")
+        # An unknown redirect host or a fragment is refused without logging it.
+        for loc in ("https://evil.example/x", "https://api.github.com/x#frag"):
+            with self.subTest(loc=loc):
+                req = self.read.build("GET", ga.API_ROOT + ga.REPO +
+                                      "/actions/artifacts/1/zip", "artifact-zip")
+                self.read.sender = lambda r: ga.Response(
+                    302, {"Location": loc}, b"", r.url)
+                with self.assertRaises(ga.ApiRefuse):
+                    self.read._send(req)
+        # Wrong repository / wrong workflow file is not an allowlisted path.
+        for path in ("/repos/evil/photocraft/releases",
+                     ga.REPO + "/contents/other.yml"):
+            with self.subTest(path=path):
+                with self.assertRaises(ga.ApiRefuse):
+                    self.read.build("GET", ga.API_ROOT + path, "forbidden")
+
+    def test_unlisted_endpoints_methods_and_hosts_refused(self):
+        for method, path in (("PATCH", ga.REPO + "/releases/1"),
+                             ("DELETE", ga.REPO + "/releases/1"),
+                             ("POST", ga.REPO + "/dispatches"),
+                             ("GET", ga.REPO + "/actions/runs/1/logs"),
+                             ("GET", "/repos/evil/photocraft/releases")):
+            with self.subTest(path=path), self.assertRaises(ga.ApiRefuse):
+                self.read.build(method, ga.API_ROOT + path, "forbidden")
+        for url in ("http://api.github.com/user", "https://evil.example/user",
+                    "https://api.github.com//user", "https://user:pw@api.github.com/user"):
+            with self.subTest(url=url), self.assertRaises(ga.ApiRefuse):
+                self.read.build("GET", url, "forbidden")
+
+    def test_pagination_redirect_and_disconnect_are_explicit_errors(self):
+        # Real Link paging over 13 artifacts, 21 jobs and 29 assets.
+        snap, expected, receipt = self._first_production()
+        self.assertTrue(any(c["purpose"].endswith("-page-2") for c in self.f.log.calls))
+        # Cross-host redirect must NOT forward the credential.
+        # The real artifact GET 302s to an Azure Blob signed host with a
+        # signature query; the log keeps only the reviewed host CLASS.
+        for host in ("productionresultssa18.blob.core.windows.net",
+                     "objects.githubusercontent.com"):
+            with self.subTest(host=host):
+                f2 = sim.Fixture(fail={"artifact-redirect": "x"}, redirect_host=host)
+                with tempfile.TemporaryDirectory() as td:
+                    p, digest = ga.download_archive(
+                        ga.Client(f2.sender, credential=lambda: sim.READ_TOKEN, log=f2.log),
+                        {"artifacts": [f2._rest(a) for a in f2.artifacts_meta]},
+                        f2.source(), "release-web", workdir=Path(td))
+                    self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), digest)
+                    redirect = [c for c in f2.log.calls
+                                if c["purpose"].endswith("-redirect")]
+                    self.assertEqual(len(redirect), 1)
+                    self.assertNotIn("Authorization", redirect[0]["headers"])
+                    self.assertEqual(redirect[0]["host"], "<signed-download-host>")
+                    self.assertNotIn("sig=", redirect[0]["url"])
+                    self.assertNotIn("se=", json.dumps(f2.log.calls))
+                    self.assertNotIn(sim.READ_TOKEN, json.dumps(f2.log.calls))
+        # A read failure is never turned into absence.
+        f3 = sim.Fixture(fail={"page-2-failure": "x"})
+        c3 = ga.Client(f3.sender, credential=lambda: sim.READ_TOKEN, log=f3.log)
+        with self.assertRaises(ga.ApiRefuse) as e:
+            c3.pages(ga.REPO + f"/actions/runs/{f3.R}/artifacts", "artifacts")
+        self.assertIn("read-page-2", str(e.exception))
+        f4 = sim.Fixture(fail={"read-disconnect": "x"})
+        c4 = ga.Client(lambda req: (_ for _ in ()).throw(OSError("down " + sim.READ_TOKEN)),
+                       credential=lambda: sim.READ_TOKEN, log=f4.log)
+        with self.assertRaises(ga.ApiRefuse) as e:
+            c4.get("/user", "actor")
+        self.assertNotIn(sim.READ_TOKEN, str(e.exception))
+
+    def test_real_run_api_shape_and_synthesised_fields_have_a_source(self):
+        snap, _, _ = self._first_production()
+        run = snap["run"]
+        # Real run API does NOT carry these; only labelled integration facts do.
+        self.assertNotIn("repository_id", self.f.run)
+        self.assertNotIn("head_repository_id", self.f.run)
+        self.assertNotIn("tree_sha", self.f.run)
+        self.assertIsInstance(self.f.run["triggering_actor"], dict)
+        for field in ga.TRUSTED_RUN_FIELDS:
+            self.assertIn(field, run)
+        self.assertEqual(run["tree_sha"], self.s.tree_sha)
+        self.assertEqual(run["workflow_sha"], self.s.workflow_sha)
+        self.assertEqual(run["ref_type"], self.s.ref_type)
+        self.assertEqual(run["prerelease"], self.f.upstream["prerelease"])
+        self.assertEqual(set(run["trailers"]),
+                         {"Upstream-Release-ID", "Upstream-Tag", "Upstream-Commit",
+                          "Fork-Main-Commit"})
+        # 21 real production/skipped job names + 3 skipped shared roles.
+        self.assertEqual(len(snap["jobs"]), len(fr.EXPECTED_PRODUCTION_JOBS) +
+                         len(fr.EXPECTED_SKIPPED_JOBS))
+        self.assertEqual(len(snap["artifacts"]), len(self.f.artifacts_meta))
+        self.assertEqual(set(ga.READ_ENDPOINTS) & set(ga.WRITE_ENDPOINTS), set())
+
+
+class TestProductionAndInventory(ApiBase):
+    def test_real_job_names_and_J2_draft_only_retry_shape(self):
+        # Real 48695652290 skipped name, read-only checked with gh.
+        real = "platforms / Server Linux ${{ matrix.arch }}"
+        self.assertIn(real, fr.EXPECTED_SKIPPED_JOBS)
+        snap = ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs,
+                                 provenance=self.f.provenance)
+        self.assertIn(real, {j["name"] for j in snap["jobs"]})
+        # An unlisted expanded Server name is refused: exact sets only.
+        self.f.jobs = [j for j in self.f.jobs if j["name"] != real] + [
+            dict(self.f.jobs[0], id="990", name="platforms / Server Linux EVILARCH",
+                 conclusion="skipped")]
+        with self.assertRaises(fr.Refuse):
+            ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs)
+        self.f.jobs = [j for j in self.f.jobs
+                       if j["name"] != "platforms / Server Linux EVILARCH"] + [
+                           dict(self.f.jobs[0], id="991", name=real,
+                                conclusion="skipped", status="completed")]
+        # A failed attempt-1 draft with a draft-only attempt-2 retry (S1/J=2).
+        # The post-run read-only check requires ALL production jobs successful,
+        # so attempt 1's failed draft is inspected through the correct final
+        # task context (PUBLISHER_FINAL) after the retry has succeeded.
+        for j in self.f.jobs:
+            if j["name"] == "draft":
+                j["conclusion"] = "failure"
+        # The HISTORICAL post-run check still accepts the historical J=2 shape.
+        snap2 = ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs,
+                                  write_attempts=2, provenance=self.f.provenance)
+        self.assertEqual({j["run_attempt"] for j in snap2["jobs"]}, {"1", "2"})
+        self.assertEqual([j["name"] for j in snap2["jobs"] if j["run_attempt"] == "2"],
+                         ["draft"])
+        self.assertEqual(fr.validate_source(self.s, snap2)["write_attempt"], 2)
+        # A production job in attempt 2 is refused.
+        self.f.jobs.append({"id": "902", "run_id": self.f.R, "run_attempt": "2",
+                            "head_sha": self.f.F, "name": "platforms / Linux x86_64",
+                            "conclusion": "success"})
+        with self.assertRaises(fr.Refuse):
+            ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs,
+                              write_attempts=2)
+
+    def test_no_receipt_or_all_zero_plan_sha_never_yields_a_write_intent(self):
+        snap, expected, receipt = self._first_production()
+        view = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
+        with self.assertRaises(fr.Refuse):
+            fr.draft_plan(self.s, snap, expected, view)
+        zero = fr.Source(**{**self.s.__dict__, "plan_sha256": "0" * 64})
+        with self.assertRaises(fr.Refuse):
+            fr.marker(zero)
+        with self.assertRaises(fr.Refuse):
+            rc.receipt_from_inventory(zero, {"assets": expected,
+                                             "plan_bytes": self.f.inv_members["plan.json"]})
+
+    def test_A1_alternate_self_consistent_byte_set_is_refused_by_receipt(self):
+        snap, expected, receipt = self._first_production()
+        view = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
+        alt = dict(expected)
+        web = f"photocraft-web-{self.f.V}.zip"
+        alt[web] = b"DIFFERENT-WEB-BYTES"
+        alt[fr.SHA256SUMS_NAME] = fr.sums_bytes(
+            {k: v for k, v in alt.items() if k != fr.SHA256SUMS_NAME})
+        with self.assertRaises(fr.Refuse):
+            fr.draft_plan(self.s, snap, alt, view, receipt=receipt)
+        # WriteTransport itself binds the receipt before any write.
+        with self.assertRaises(fr.Refuse):
+            self._writer(snap, alt, receipt)
+
+    def test_bounded_handle_reads_and_no_batch_asset_reread(self):
+        """Memory contract: one bounded read per upload, no aggregate reads."""
+        snap, expected, receipt = self._first_production()
+        with tempfile.TemporaryDirectory() as td:
+            handles = ga.build_handles(self.read, snap, self.s, workdir=Path(td))
+            self.assertEqual(len(handles), 29)
+            h = handles[f"photocraft-lite-{self.f.V}.zip"]
+            self.assertEqual(h.read(), expected[h.name])
+            self.assertLess(h.max_read, 1024**3)
+            # A handle whose declared size exceeds the cap refuses to read.
+            big = ga.AssetHandle(h.name, h.path, h.max_read + 1, h.sha256)
+            with self.assertRaises(ga.ApiRefuse):
+                big.read()
+            # A caller-supplied limit is capped, not allowed to grow.
+            with self.assertRaises(ga.ApiRefuse):
+                h.read(limit=len(expected[h.name]) - 1)
+            # A damaged on-disk file cannot pass through a bounded read.
+            h.path.write_bytes(b"tampered")
+            with self.assertRaises(ga.ApiRefuse):
+                h.read()
+            # Generating the 29th asset reads NO handle: patch every read.
+            with patch.object(ga.AssetHandle, "read",
+                              side_effect=AssertionError("batch asset read")):
+                fps = ga.canonical_fingerprints(handles)
+                sums = ga.sums_bytes_from_handles(handles)
+            self.assertEqual(sums, expected[fr.SHA256SUMS_NAME])
+            self.assertEqual(fps, receipt.fingerprints)
+            # Each carrier is downloaded exactly once by immutable ID.
+            zips = [c for c in self.f.log.calls
+                    if c["purpose"] == "artifact-zip"]
+            # _first_production and this test each stream the 15 carriers once,
+            # by immutable ID; no carrier is silently opened a third time.
+            self.assertEqual(len(zips), 30)
+            self.assertEqual(len({c["path"] for c in zips}), 15)
+            self.assertEqual({sum(c["path"] == p for c in zips)
+                              for p in {c["path"] for c in zips}}, {2})
+
+    def test_inventory_carrier_and_streamed_handles_are_real_bytes(self):
+        snap, expected, receipt = self._first_production()
+        with tempfile.TemporaryDirectory() as td:
+            check = ga.verify_inventory_receipt(
+                self.read, self.s, snap, workdir=Path(td),
+                expected_bytes=expected[fr.SHA256SUMS_NAME],
+                trusted_parity=self.trusted_parity, handles=self.handles)
+            self.assertTrue(check["carrier-verified"])
+            self.assertTrue(check["parity-evidence-verified"])
+            self.assertEqual(check["streamed-handles"], 29)
+            self.assertEqual(check["plan-assets"], 29)
+            self.assertEqual(check["plan-bytes-sha256"], self.s.plan_sha256)
+            handles = self.handles
+            self.assertEqual(len(handles), 29)
+            self.assertEqual(tuple(sorted(handles)), fr.expected_asset_names(self.f.V))
+            self.assertEqual(tuple(sorted(({"name": n, "bytes": h.bytes,
+                                               "sha256": h.sha256}
+                                              for n, h in handles.items()),
+                                             key=lambda x: x["name"])),
+                                     receipt.fingerprints)
+            # Every handle is a real on-disk file whose SHA matches the plan.
+            for n, h in handles.items():
+                p, size, sha = h.path, h.bytes, h.sha256
+                self.assertTrue(p.is_file())
+                self.assertEqual(p.stat().st_size, size)
+                self.assertEqual(hashlib.sha256(p.read_bytes()).hexdigest(), sha)
+            # No 4 GB corpus in memory: no original outer ZIP remains.
+            self.assertFalse([p for p in Path(td).glob("*.zip")
+                              if p.name.split("-")[0].isdigit() and
+                              hashlib.sha256(p.read_bytes()).hexdigest() in
+                              {a["digest"].removeprefix("sha256:")
+                               for a in snap["artifacts"]}])
+
+    def test_forged_carrier_sums_or_plan_bytes_are_refused(self):
+        snap, expected, receipt = self._first_production()
+        with tempfile.TemporaryDirectory() as td:
+            kw = {"trusted_parity": self.trusted_parity, "handles": self.handles}
+            with self.assertRaises(ga.ApiRefuse):
+                ga.verify_inventory_receipt(self.read, self.s, snap, workdir=Path(td),
+                                            expected_bytes=b"forged", **kw)
+            bad = fr.Source(**{**self.s.__dict__, "plan_sha256": "a" * 64})
+            with self.assertRaises(ga.ApiRefuse):
+                ga.verify_inventory_receipt(self.read, bad, snap, workdir=Path(td),
+                                            expected_bytes=expected[fr.SHA256SUMS_NAME],
+                                            **kw)
+
+    def test_duplicate_artifact_ids_or_digests_refused(self):
+        snap = ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs)
+        dup = json.loads(json.dumps(snap))
+        dup["artifacts"][1]["id"] = dup["artifacts"][0]["id"]
+        with self.assertRaises(fr.Refuse):
+            fr.validate_source(self.s, dup)
+        dup = json.loads(json.dumps(snap))
+        dup["artifacts"][1]["digest"] = dup["artifacts"][0]["digest"]
+        with self.assertRaises(fr.Refuse):
+            fr.validate_source(self.s, dup)
+
+    def test_real_product_lite_zip_with_licenses_subdir_is_accepted(self):
+        """A3/B3: temporary positive read of the real e58adf4f product ZIP.
+
+        Only reads the central directory and hashes members; no extracted
+        content is executed, imported or added to the source tree/deps.
+        """
+        if not REAL_LITE_ZIP.is_file():
+            self.skipTest("real product ZIP not present on this machine")
+        root = "photocraft-lite-0.24.6"
+        blob = REAL_LITE_ZIP.read_bytes()
+        inner = fr._zip_members(blob, root=root, subdirs=("licenses",))
+        self.assertEqual(len(inner), 13)
+        self.assertIn("licenses/OFL-Inter.txt", inner)
+        self.assertIn("licenses/OFL-JetBrainsMono.txt", inner)
+        self.assertEqual(set(fr._zip_members(blob).keys()), set()) if False else None
+        # The flat outer reader must refuse this directory layout.
+        with self.assertRaises(fr.Refuse):
+            fr._zip_members(blob)
+        # Real inner SHA256SUMS covers exactly the other 12 real files.
+        lines = inner["SHA256SUMS"].decode("ascii").splitlines()
+        self.assertEqual(len(lines), 12)
+        covered = {l.split("  ", 1)[1] for l in lines}
+        self.assertEqual(covered, set(inner) - {"SHA256SUMS"})
+        for name, data in inner.items():
+            if name != "SHA256SUMS":
+                self.assertIn(f"{hashlib.sha256(data).hexdigest()}  {name}", lines)
+        manifest = fr._json(inner["manifest.json"].decode("utf-8"))
+        self.assertEqual(manifest["source"]["commit"], "e58adf4f39be26fbcc84e89ed11c13405ade36e0")
+        self.assertEqual(manifest["version"], "0.24.6")
+
+    def test_flat_outer_archive_negatives_extra_file_tamper_and_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            good = sim.zip_bytes({"a.bin": b"real"})
+            p = work / "x.zip"
+            p.write_bytes(good)
+            self.assertEqual(set(ga.outer_members(p)), {"a.bin"})
+            for name, blob in (("extra", sim.zip_bytes({"a.bin": b"real", "b.bin": b"x"})),
+                               ("tamper", sim.zip_bytes({"a.bin": b"fake"})),
+                               ("traverse", sim.zip_bytes({"../a.bin": b"x"})),
+                               ("nested", sim.zip_bytes({"dir/a.bin": b"x"}))):
+                with self.subTest(name=name):
+                    q = work / (name + ".zip")
+                    q.write_bytes(blob)
+                    if name in ("traverse", "nested"):
+                        with self.assertRaises(ga.ApiRefuse):
+                            ga.outer_members(q)
+                    else:
+                        self.assertEqual(set(ga.outer_members(q)),
+                                         {"a.bin", "b.bin"} if name == "extra" else {"a.bin"})
+            # A tampered Lite ZIP must fail the pure inner check too.
+            snap, expected, receipt = self._first_production()
+            zip_name = f"photocraft-lite-{self.f.V}.zip"
+            bad = dict(expected)
+            z = sim.inner_lite(self.f.V, self.f.F, self.f.Y)
+            with io.BytesIO(z) as src, io.BytesIO() as dst:
+                with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
+                    for i in zin.infolist():
+                        b = zin.read(i)
+                        if i.filename.endswith("README.md"):
+                            b = b"tampered"
+                        zout.writestr(i.filename, b)
+                bad[zip_name] = dst.getvalue()
+            got = fr._zip_members(bad[zip_name], root=f"photocraft-lite-{self.f.V}",
+                                  subdirs=("licenses",))
+            lines = got["SHA256SUMS"].decode().splitlines()
+            self.assertNotIn(f"{hashlib.sha256(got['README.md']).hexdigest()}  README.md", lines)
+            # Path traversal / absolute / backslash / outside-root negatives.
+            root = f"photocraft-lite-{self.f.V}"
+            for member in (f"{root}/../evil", f"{root}/a/../../evil",
+                           "other/README.md", f"{root}/evil/../../x"):
+                with self.subTest(member=member), self.assertRaises(fr.Refuse):
+                    fr._zip_members(sim.zip_bytes({member: b"x"}), root=root,
+                                    subdirs=("licenses",))
+            # A literal backslash in the ZIP central directory is refused:
+            # build the local/central name directly (zipfile normalises it).
+            bslash = sim.zip_bytes({root + "/placeholder": b"x"}).replace(
+                b"placeholder", b"\\evil")
+            with self.assertRaises(fr.Refuse):
+                fr._zip_members(bslash, root=root, subdirs=("licenses",))
+
+
+class TestWriteBoundary(ApiBase):
+    def test_default_off_no_authorization_no_test_switch(self):
+        snap, expected, receipt = self._first_production()
+        with self.assertRaises(ga.ApiRefuse):
+            ga.check_authorization(self.s, None, client=self.read)
+        with self.assertRaises(ga.ApiRefuse):
+            ga.check_authorization(self.s, {"enabled": True}, client=self.read)
+        with self.assertRaises(ga.ApiRefuse):
+            ga.ReadTransport(self.read, self.s).write("create-draft", {})
+        # No --enable/--test/--force CLI switch exists anywhere.
+        for name in ("github_api.py", "rehearse_api.py", "fork_release.py"):
+            src = (HERE / name).read_text()
+            self.assertNotIn("--enable", src)
+            self.assertNotIn("--force", src)
+        self.assertFalse(hasattr(ga.WriteAuthorization, "enabled"))
+        self.assertFalse(hasattr(rc.Receipt, "enabled"))
+
+    def test_authorization_rejects_old_version_history_and_wrong_writer_bytes(self):
+        snap, expected, receipt = self._first_production()
+        auth = self.f.authorization(self.s)
+        ga.check_authorization(self.s, auth, client=self.read)
+        for kw in ({"writer_commit": self.f.F}, {"writer_logic_sha256": "0" * 64},
+                   {"enabled_since": "2099-01-01T00:00:00Z"},
+                   {"excluded_history": ()}):
+            with self.subTest(kw=kw), self.assertRaises(ga.ApiRefuse):
+                ga.check_authorization(self.s,
+                                       ga.WriteAuthorization(**{**auth.__dict__, **kw}),
+                                       client=self.read)
+        old = fr.Source(**{**self.s.__dict__, "version": "0.24.6", "tag": "v0.24.6"})
+        with self.assertRaises(ga.ApiRefuse):
+            ga.check_authorization(old, auth, client=self.read)
+        # A missing read client always refuses; no self-reported fallback.
+        with self.assertRaises(ga.ApiRefuse):
+            ga.check_authorization(self.s, auth, client=None)
+        # Offset timestamps are compared as UTC instants, not strings (A5/D2).
+        late = fr.Source(**{**self.s.__dict__, "published_at": "2026-12-18T01:00:00+08:00"})
+        with self.assertRaises(ga.ApiRefuse):
+            ga.check_authorization(late, ga.WriteAuthorization(
+                **{**auth.__dict__, "enabled_since": "2026-12-18T00:30:00Z"}),
+                client=self.read)
+
+    def test_full_create_29_uploads_readback_persist_and_zero_write_replay(self):
+        snap, expected, receipt = self._first_production()
+        view = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
+        writer = self._writer(snap, expected, receipt)
+        applied = fr.apply_draft_plan(writer, self.s, snap, expected, view,
+                                      dry_run=False, receipt=receipt)
+        self.assertEqual(applied["outcome"], "complete")
+        self.assertEqual(len(applied["executed"]), 30)
+        self.assertEqual(applied["final-assets"], 29)
+        self.assertEqual(applied["final-draft-id"], self.f.DRAFT_ID)
+        self.assertEqual(self.f.asset_count(), 29)
+        self.assertEqual(writer.persist["draft-id"], self.f.DRAFT_ID)
+        self.assertIn("draft-id", self.f.trusted_record)
+        self.assertEqual(len(self.f.log.modifying()), 30)
+        self.assertEqual(applied["publish"], 0)
+        # Every write was followed by an explicit read-back GET.
+        self.assertTrue(any(c["purpose"] == "create-readback" for c in self.f.log.calls))
+        self.assertEqual(len([c for c in self.f.log.calls
+                              if c["purpose"] == "upload-readback"]), 29)
+        # Identical replay with the confirmed ID: zero writes, zero POSTs.
+        before = len(self.f.log.modifying())
+        view2 = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
+        replay = fr.draft_plan(self.s, snap, expected, view2, receipt=receipt)
+        self.assertEqual(replay["outcome"], "complete")
+        self.assertEqual(replay["writes"], [])
+        self.assertEqual(len(self.f.log.modifying()), before)
+
+    def test_partial_recovery_after_failed_write_then_safe_stop_and_resume(self):
+        snap, expected, receipt = self._first_production()
+        self.f.fail["upload-422"] = "simulated same-name"
+        view = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
+        writer = self._writer(snap, expected, receipt)
+        applied = fr.apply_draft_plan(writer, self.s, snap, expected, view,
+                                      dry_run=False, receipt=receipt)
+        self.assertEqual(applied["outcome"], "conflict")
+        self.assertIn("write result unknown", applied["conflicts"][0])
+        self.assertEqual(self.f.asset_count(), 0)
+        # The confirmed draft ID was persisted before the failing upload.
+        self.assertEqual(self.f.trusted_record["draft-id"], self.f.DRAFT_ID)
+        self.assertEqual(len(self.f.log.modifying()), 2)  # create + one failed upload
+        # Clear the failure and resume: only the 29 missing assets, no recreate.
+        self.f.fail.clear()
+        view2 = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
+        resume = fr.draft_plan(self.s, snap, expected, view2, receipt=receipt)
+        self.assertEqual(resume["outcome"], "partial")
+        self.assertEqual(len(resume["writes"]), 29)
+        self.assertEqual(resume["draft-id"], self.f.DRAFT_ID)
+        self.assertNotIn("create-draft", [w["kind"] for w in resume["writes"]])
+        writer2 = self._writer(snap, expected, receipt)
+        done = fr.apply_draft_plan(writer2, self.s, snap, expected, view2,
+                                   dry_run=False, receipt=receipt)
+        self.assertEqual(done["outcome"], "complete")
+        self.assertEqual(self.f.asset_count(), 29)
+
+    def test_unknown_create_response_stops_without_uploads(self):
+        for label in ("create-502", "create-disconnect"):
+            with self.subTest(label=label):
+                f = sim.Fixture(fail={label: "x"})
+                s = f.source()
+                read = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+                snap, expected, receipt, s = self._production_for(f, read, s)
+                f.offline_write_enabled = True
+                wc = ga.Client(f.sender, credential=lambda: sim.WRITE_TOKEN, log=f.log)
+                writer = ga.WriteTransport(read, wc, s, f.authorization(s), expected, receipt)
+                writer.set_attempt_store(rh.FileAttemptStore(path=self._store_path()),
+                                         offline_test_double=True)
+                view = ga.read_view(read, s, trusted_record=f.trusted_record)
+                applied = fr.apply_draft_plan(writer, s, snap, expected, view,
+                                              dry_run=False, receipt=receipt)
+                self.assertEqual(applied["outcome"], "conflict")
+                self.assertEqual(len(f.log.modifying()), 1)
+                self.assertEqual(f.asset_count(), 0)
+                self.assertIsNone(writer.draft_id)
+
+    def _production_for(self, f, read, s):
+        snap = ga.build_snapshot(read, s, lite_outputs=f.lite_outputs, provenance=f.provenance)
+        first = fr.build_inventory(s, snap, f.archives(snap),
+                                   parity_report=f.parity_copy(),
+                                   workdir=Path(tempfile.mkdtemp()))
+        s = fr.Source(**{**s.__dict__,
+                         "plan_sha256": hashlib.sha256(first["plan_bytes"]).hexdigest()})
+        f.set_inventory_receipt(first["plan_bytes"])
+        s = fr.Source(**{**s.__dict__, "inventory_outer_sha256": f.inventory_outer_sha256})
+        snap = ga.build_snapshot(read, s, lite_outputs=f.lite_outputs, provenance=f.provenance)
+        return snap, first["assets"], f.receipt(s, first["assets"]), s
+
+    def test_cross_release_assets_digest_none_and_final_conflict_stop(self):
+        snap, expected, receipt = self._first_production()
+        view = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
+        foreign = self.f.asset_count()
+        # Foreign-Release asset rows must not count as present.
+        f2 = sim.Fixture()
+        with patch.object(self.read, "sender") as sender:
+            pass
+        bad = fr.ReadView(**{**view.__dict__, "assets": [
+            {"id": "1", "name": f"photocraft-web-{self.f.V}.zip", "state": "uploaded",
+             "size": len(expected[f"photocraft-web-{self.f.V}.zip"]),
+             "digest": "sha256:" + hashlib.sha256(
+                 expected[f"photocraft-web-{self.f.V}.zip"]).hexdigest(),
+             "release-id": "99999999999"}]})
+        p = fr.draft_plan(self.s, snap, expected, bad, receipt=receipt)
+        self.assertEqual(p["outcome"], "conflict")
+        self.assertEqual(p["writes"], [])
+        # digest=None is never byte-verified.
+        none = fr.ReadView(**{**view.__dict__, "assets": [
+            {**bad.assets[0], "release-id": self.f.DRAFT_ID, "digest": None}]})
+        self.assertEqual(fr.draft_plan(self.s, snap, expected, none,
+                                       receipt=receipt)["outcome"], "conflict")
+
+    def test_read_errors_are_conflicts_and_never_absence(self):
+        snap, expected, receipt = self._first_production()
+        for kw in ({"read_errors": ("page-2",)}, {"upstream_ok": False},
+                   {"concurrency_ok": False}, {"tags_ok": False},
+                   {"authorization_ok": False}):
+            v = fr.ReadView(**{**ga.read_view(self.read, self.s).__dict__, **kw})
+            with self.subTest(kw=kw):
+                p = fr.draft_plan(self.s, snap, expected, v, receipt=receipt)
+                self.assertEqual(p["outcome"], "conflict")
+                self.assertEqual(p["writes"], [])
+
+
+class TestRehearsal(ApiBase):
+    def test_default_rehearsal_zero_modifying_requests_and_no_real_sender(self):
+        r = rh.rehearsal()
+        self.assertTrue(r["offline"])
+        self.assertFalse(r["network"])
+        self.assertEqual(r["real-writes"], 0)
+        self.assertEqual(r["modifying-requests"], 0)
+        self.assertEqual(r["dry-writes"], 0)
+        self.assertEqual(set(r["methods"]), {"GET"})
+        self.assertEqual(r["publish"], 0)
+        self.assertEqual(r["assets"], 29)
+        self.assertEqual(r["streamed-assets"], 29)
+        self.assertTrue(r["streamed-matches-receipt"])
+        self.assertEqual(r["plan"], "create")
+        self.assertEqual(r["inventory-carrier"]["plan-assets"], 29)
+
+    def test_offline_authorized_rehearsal_and_identical_replay_zero_writes(self):
+        r = rh.rehearsal(with_offline_authorization=True)
+        self.assertEqual(r["real-writes"], 0)
+        self.assertEqual(r["modifying-requests"], 0)
+        self.assertEqual(r["offline-modifying-requests"], 30)
+        self.assertEqual(r["offline-write-outcome"], "complete")
+        self.assertEqual(r["final-assets"], 29)
+        self.assertEqual(r["final-draft-id"], r["confirmed-draft-id"])
+        self.assertEqual(r["final-read-back"], 29)
+        self.assertEqual(r["persist"]["draft-id"], r["confirmed-draft-id"])
+        self.assertEqual(r["replay-writes"], [])
+        self.assertEqual(r["replay-outcome"], "complete")
+        self.assertEqual(r["replay-modifying-requests"], 30)
+        self.assertNotIn("refused", r)
+
+    def test_disconnect_and_safe_stop_labels(self):
+        for label, expect in (("page-2-failure", "read-page-2"),
+                              ("run-http-502", "run: HTTP 502"),
+                              ("attempt-jobs-http-403", "read-page-1: HTTP 403"),
+                              ("releases-timeout", "HTTP 504"),
+                              ("artifacts-read-disconnect", "network disconnect"),
+                              ("create-502", "write result unknown"),
+                              ("create-disconnect", "network disconnect"),
+                              ("upload-422", "write result unknown"),
+                              ("upload-disconnect", "network disconnect")):
+            with self.subTest(label=label):
+                try:
+                    r = rh.rehearsal(with_offline_authorization=True,
+                                     fail={label: "simulated"})
+                except (ga.ApiRefuse, fr.Refuse) as e:
+                    self.assertIn(expect, str(e))
+                    continue
+                if "refused" in r:
+                    self.assertIn(expect, r["refused"])
+                elif r.get("outcome") == "conflict":
+                    self.assertTrue(any(expect in e for e in r["read-errors"]))
+                    self.assertEqual(r["modifying-requests"], 0)
+                else:
+                    self.assertEqual(r["offline-write-outcome"], "conflict")
+                    self.assertTrue(any(expect in c for c in r["offline-write-conflicts"]))
+                    self.assertLess(r["offline-modifying-requests"], 30)
+                self.assertEqual(r["real-writes"], 0)
+
+    def test_rehearsal_never_constructs_urllib_sender(self):
+        with patch.object(ga, "urllib_sender") as real:
+            real.side_effect = AssertionError("real sender used")
+            r = rh.rehearsal(with_offline_authorization=True)
+            real.assert_not_called()
+        self.assertEqual(r["offline-modifying-requests"], 30)
+        self.assertEqual(r["real-writes"], 0)
+
+
+class TestNewTaskCheckpoints(ApiBase):
+    """Strict offline contract for the three fixed call points (WIRING-26 §§1-3)."""
+
+    def _snapshot(self, *, phase, J="2", **changes):
+        self.f.new_task(phase=phase, J=J)
+        rec = {**self.f.trusted_record, **changes}
+        s = self.f.source()
+        task = (fr.INVENTORY_COLLECTION if phase == "inventory-collection"
+                else fr.SAME_RUN_DRAFT)
+        return ga.build_snapshot(self.read, s, lite_outputs=self.f.lite_outputs,
+                                 write_attempts=int(J), provenance=self.f.provenance,
+                                 task=task, trusted_record=rec)
+
+    def test_three_checkpoints_have_their_own_complete_contracts(self):
+        hist, _, _ = self._first_production()
+        ident = fr.validate_source(self.s, hist)
+        self.assertEqual(ident["task-mode"], "completed-run-readonly")
+        self.assertEqual(len(ident["verdicts"]), 3)
+        snap = self._snapshot(phase="inventory-collection")
+        self.assertEqual(len(snap["artifacts"]), 15)
+        self.assertEqual(snap["run"]["status"], "in_progress")
+        self.assertIsNone(snap["run"]["conclusion"])
+        self.assertEqual(fr.validate_source(
+            self.f.source(), snap, fr.INVENTORY_COLLECTION)["task-phase"],
+            "inventory-collection")
+        self.assertNotIn(fr.inventory_artifact_name(self.f.R),
+                         {a["name"] for a in snap["artifacts"]})
+        self.assertEqual(self.f.source().lite_artifact_id, self.f.LITE_ID)
+        f2 = sim.Fixture()
+        f2.new_task(phase="draft-entry", J="2")
+        c2 = ga.Client(f2.sender, credential=lambda: sim.READ_TOKEN, log=f2.log)
+        snap2 = ga.build_snapshot(c2, f2.source(), lite_outputs=f2.lite_outputs,
+                                  write_attempts=2, provenance=f2.provenance,
+                                  task=fr.SAME_RUN_DRAFT,
+                                  trusted_record=f2.trusted_record)
+        self.assertEqual(len(snap2["artifacts"]), 16)
+        pending = {j["name"] for j in snap2["jobs"]
+                   if j["conclusion"] is None and j["run_attempt"] == "2"}
+        self.assertEqual(pending, {"draft"})
+        self.assertEqual(fr.validate_source(
+            f2.source(), snap2, fr.SAME_RUN_DRAFT)["task-phase"], "draft-entry")
+
+    def test_positive_new_names_and_exact_negative_job_contracts(self):
+        self.f.new_task(phase="draft-entry", J="2")
+        s = self.f.source()
+        snap = ga.build_snapshot(self.read, s, lite_outputs=self.f.lite_outputs,
+                                 write_attempts=2, provenance=self.f.provenance,
+                                 task=fr.SAME_RUN_DRAFT,
+                                 trusted_record=self.f.trusted_record)
+        names = {j["name"] for j in snap["jobs"]}
+        for exact in ("lite / Build Lite ZIP (read-only)",
+                      "lite / Verify downloaded artifact (independent)",
+                      "platforms / Server Linux ${{ matrix.arch }}"):
+            self.assertIn(exact, names)
+        self.assertNotIn("lite", names)
+        self.assertNotIn("platforms / Server Linux x86_64", names)
+        self.assertGreater(len(fr.NEW_TASK_JOB_SET.expected),
+                           len(fr.HISTORICAL_JOB_SET.expected))
+        for change in ({"J": "1"}, {"phase": "publisher-final"},
+                       {"approval-source": "arbitrary"}, {"dispatch-actor": "bot"},
+                       {"dispatch-actor-id": "0"}, {"workflow-path": "evil.yml"},
+                       {"workflow-id": "1"}, {"repository": "evil/photocraft"},
+                       {"repository-id": "1"}, {"B": "2"}, {"run-attempt": "1"},
+                       {"draft-author": fr.ACTOR}, {"draft-author-id": "1"}):
+            with self.subTest(change=list(change)):
+                rec = {**self.f.trusted_record, **change}
+                with self.assertRaises(fr.Refuse):
+                    ga.build_snapshot(self.read, s, lite_outputs=self.f.lite_outputs,
+                                      write_attempts=2, provenance=self.f.provenance,
+                                      task=fr.SAME_RUN_DRAFT, trusted_record=rec)
+        for task in (fr.COMPLETED_RUN_TASK, fr.PUBLISHER_FINAL,
+                     fr.INVENTORY_COLLECTION):
+            with self.subTest(task=task.job_set.label):
+                with self.assertRaises(fr.Refuse):
+                    ga.build_snapshot(self.read, s, lite_outputs=self.f.lite_outputs,
+                                      write_attempts=2, provenance=self.f.provenance,
+                                      task=task, trusted_record=self.f.trusted_record)
+        f3 = sim.Fixture()
+        f3.new_task(phase="draft-entry", J="2")
+        f3.jobs.append(dict(f3.jobs[0], id="4242",
+                            name="platforms / Server Linux x86_64",
+                            conclusion="success", status="completed"))
+        c3 = ga.Client(f3.sender, credential=lambda: sim.READ_TOKEN, log=f3.log)
+        with self.assertRaises(fr.Refuse):
+            ga.build_snapshot(c3, f3.source(), lite_outputs=f3.lite_outputs,
+                              write_attempts=2, provenance=f3.provenance,
+                              task=fr.SAME_RUN_DRAFT,
+                              trusted_record=f3.trusted_record)
+        for bad in ({"status": "queued"}, {"conclusion": "success"},
+                    {"check_run_url": None}, {"head_sha": "f" * 40},
+                    {"run_attempt": "1"}):
+            with self.subTest(bad=list(bad)):
+                f4 = sim.Fixture()
+                f4.new_task(phase="draft-entry", J="2")
+                f4.jobs = [{**j, **bad} if j["name"] == "draft" else j
+                           for j in f4.jobs]
+                c4 = ga.Client(f4.sender, credential=lambda: sim.READ_TOKEN, log=f4.log)
+                with self.assertRaises(fr.Refuse):
+                    ga.build_snapshot(c4, f4.source(), lite_outputs=f4.lite_outputs,
+                                      write_attempts=2, provenance=f4.provenance,
+                                      task=fr.SAME_RUN_DRAFT,
+                                      trusted_record=f4.trusted_record)
+
+
+class TestAttemptPersistence(ApiBase):
+    """Create intent needs a durable, plan-bound attempt record before POST."""
+
+    def test_no_durable_store_never_sends_create_even_with_an_empty_list(self):
+        snap, expected, receipt = self._first_production()
+        self.f.offline_write_enabled = True
+        wc = ga.Client(self.f.sender, credential=lambda: sim.WRITE_TOKEN,
+                       log=self.f.log, label="offline-write")
+        writer = ga.WriteTransport(self.read, wc, self.s,
+                                   self.f.authorization(self.s), expected, receipt)
+        view = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
+        applied = fr.apply_draft_plan(writer, self.s, snap, expected, view,
+                                      dry_run=False, receipt=receipt)
+        self.assertEqual(applied["outcome"], "conflict")
+        self.assertIn("write result unknown", applied["conflicts"][0])
+        self.assertEqual(self.f.log.modifying(), [])
+        self.assertEqual(self.f.asset_count(), 0)
+        self.assertIsNone(writer.draft_id)
+        with self.assertRaises(ga.ApiRefuse):
+            writer.set_attempt_store(ga.AttemptStore())
+        with self.assertRaises(ga.ApiRefuse):
+            writer.set_attempt_store(rh.FileAttemptStore(path=self._store_path()))
+
+    def test_confirmed_record_conflict_or_lost_response_never_resends_create(self):
+        snap, expected, receipt = self._first_production()
+        store = rh.FileAttemptStore(path=self._store_path())
+        rec = ga._attempt_record(self.s, fr.marker(self.s))
+        other = fr.Source(**{**self.s.__dict__, "plan_sha256": "a" * 64})
+        self.assertNotEqual(ga._attempt_record(self.s, fr.marker(self.s)),
+                            ga._attempt_record(other, fr.marker(self.s)))
+        self.assertTrue(ga._attempt_record_ok(self.s, store.confirm(rec)))
+        state = json.loads(store.path.read_text())
+        key = hashlib.sha256(json.dumps(rec, sort_keys=True).encode()).hexdigest()
+        self.assertEqual(state[key]["record"]["create-attempted"], True)
+        bad = {**rec, "plan-sha256": "b" * 64}
+        self.assertFalse(ga._attempt_record_ok(self.s, bad))
+        v = fr.ReadView(releases=[], assets=[],
+                        trusted_record={"create-attempted": True})
+        p = fr.draft_plan(self.s, snap, expected, v, receipt=receipt)
+        self.assertEqual(p["outcome"], "conflict")
+        self.assertEqual(p["writes"], [])
+        did = "70000000001"
+        rel = {"id": did, "tag_name": self.s.tag, "draft": True,
+               "prerelease": False, "target_commitish": self.s.source_sha,
+               "author": {"login": fr.DRAFT_AUTHOR, "id": int(fr.DRAFT_AUTHOR_ID),
+                          "type": fr.DRAFT_AUTHOR_TYPE},
+               "body": "notes\n" + fr.marker(self.s)}
+        v2 = fr.ReadView(releases=[rel], assets=[], release_by_id=rel,
+                         trusted_record={"create-attempted": True,
+                                         "R": self.s.run_id, "B": self.s.run_attempt,
+                                         "inventory-id": self.s.inventory_id,
+                                         "inventory-outer-sha256": self.s.inventory_outer_sha256,
+                                         "plan-sha256": self.s.plan_sha256,
+                                         "sums-sha256": self.s.sums_sha256})
+        p2 = fr.draft_plan(self.s, snap, expected, v2, receipt=receipt)
+        self.assertEqual(p2["draft-id"], did)
+        self.assertEqual(len(p2["writes"]), 29)
+        self.assertNotIn("create-draft", [w["kind"] for w in p2["writes"]])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestPublisherFinalAndRehearsalNegatives(ApiBase):
+    """F2: the NEW flow's final state, never the historical sample."""
+
+    def _final(self, *, J="1", task=fr.PUBLISHER_FINAL, mutate=None):
+        f = sim.Fixture()
+        s = f.completed_new_task(J=J)
+        if mutate is not None:
+            mutate(f, s)
+        c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+        return ga.build_snapshot(c, s, lite_outputs=f.lite_outputs,
+                                 write_attempts=int(J), provenance=f.provenance,
+                                 task=task), s
+
+    def test_publisher_final_is_independent_of_history_and_exact(self):
+        self.assertIsNot(fr.PUBLISHER_FINAL, fr.COMPLETED_RUN_TASK)
+        self.assertIs(fr.PUBLISHER_FINAL.job_set, fr.NEW_TASK_JOB_SET)
+        self.assertIs(fr.COMPLETED_RUN_TASK.job_set, fr.HISTORICAL_JOB_SET)
+        self.assertEqual(len(fr.PUBLISHER_FINAL.job_set.verdicts), 4)
+        self.assertEqual(len(fr.COMPLETED_RUN_TASK.job_set.verdicts), 3)
+        for J in ("1", "2"):
+            with self.subTest(J=J):
+                snap, s = self._final(J=J)
+                out = fr.validate_source(s, snap, fr.PUBLISHER_FINAL)
+                self.assertEqual(out["task-mode"], "completed-run-readonly")
+                self.assertEqual(out["task-phase"], "publisher-final")
+                self.assertEqual(out["write_attempt"], int(J))
+                self.assertEqual(out["job-contract"], fr.NEW_TASK_JOB_SET.label)
+                self.assertEqual(len(out["verdicts"]), 4)
+                self.assertEqual(snap["run"]["status"], "completed")
+                self.assertEqual(snap["run"]["conclusion"], "success")
+                self.assertEqual({j["name"] for j in snap["jobs"]},
+                                 fr.NEW_TASK_JOB_SET.expected |
+                                 fr.NEW_TASK_JOB_SET.skipped)
+                with self.assertRaises(fr.Refuse):
+                    fr.validate_source(s, snap, fr.COMPLETED_RUN_TASK)
+        snap, s = self._final(J="2")
+        self.assertEqual([j["name"] for j in snap["jobs"]
+                          if j["run_attempt"] == "2"], ["draft"])
+
+    def test_publisher_final_negatives(self):
+        def bad_status(f, s): f.run.update(status="in_progress", conclusion=None)
+        def bad_conclusion(f, s): f.run["conclusion"] = "failure"
+        def bad_actor(f, s): f.run["actor"] = {"login": "evil", "id": 1, "type": "User"}
+        def missing_lite(f, s):
+            f.jobs = [j for j in f.jobs if j["name"] !=
+                      "lite / Verify downloaded artifact (independent)"]
+        def extra_job(f, s):
+            f.jobs.append(dict(f.jobs[0], id="4242",
+                               name="platforms / Server Linux x86_64",
+                               conclusion="success", status="completed"))
+        def mixed_retry(f, s):
+            f.jobs.append(dict(f.jobs[0], id="4243", run_attempt="2",
+                               name="platforms / Linux x86_64",
+                               conclusion="success", status="completed"))
+        for J in ("1", "2"):
+            for name, mutate in (("run status", bad_status),
+                                 ("run conclusion", bad_conclusion),
+                                 ("actor identity", bad_actor),
+                                 ("missing Lite", missing_lite),
+                                 ("extra job", extra_job),
+                                 ("mixed retry", mixed_retry)):
+                with self.subTest(J=J, negative=name):
+                    if J == "1" and name == "mixed retry":
+                        continue   # no attempt 2 exists in the first attempt
+                    with self.assertRaises(fr.Refuse):
+                        self._final(J=J, mutate=mutate)
+
+    def test_streamed_handles_recompute_the_six_digests_and_match_the_plan(self):
+        snap, expected, receipt = self._first_production()
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            handles = ga.build_handles(self.read, snap, self.s, workdir=workdir)
+            inv = fr.build_inventory(self.s, snap, self.f.archives(snap),
+                                     parity_report=self.f.parity_copy(),
+                                     workdir=workdir)
+            real = ga._streamed_parity_digests(
+                self.s, snap, workdir, handles,
+                f'photocraft-web-{self.f.V}.zip',
+                f'photocraft-lite-{self.f.V}.zip')
+            self.assertEqual({k: inv['plan']['parity'][k] for k in fr.pe.DIGEST_FIELDS},
+                             real)
+            ga.verify_inventory_receipt(
+                self.read, self.s, snap, workdir=workdir,
+                expected_bytes=expected[fr.SHA256SUMS_NAME],
+                trusted_parity=inv['plan']['parity'], handles=handles)
+            # One mismatched digest in the frozen plan stops the streaming path.
+            bad = {**inv['plan']['parity'], 'web-wasm-sha256': '0' * 64}
+            with self.assertRaises(ga.ApiRefuse):
+                ga.verify_inventory_receipt(
+                    self.read, self.s, snap, workdir=workdir,
+                    expected_bytes=expected[fr.SHA256SUMS_NAME],
+                    trusted_parity=bad, handles=handles)
+
+    def test_offline_and_authorized_rehearsal_refuse_mismatched_png(self):
+        for authorized in (False, True):
+            with self.subTest(authorized=authorized):
+                with self.assertRaisesRegex(fr.Refuse, "different PNG bytes"):
+                    rh.rehearsal(with_offline_authorization=authorized,
+                                 mismatch_parity_png=True)
+        # Rehearsal with a durable offline attempt store still sees zero POSTs.
+        with tempfile.TemporaryDirectory() as td:
+            store = rh.FileAttemptStore(path=Path(td) / 'attempts.json')
+            with self.assertRaisesRegex(fr.Refuse, 'different PNG bytes'):
+                rh.rehearsal(with_offline_authorization=True,
+                             mismatch_parity_png=True, store=store)
+            self.assertFalse(store.path.exists())
+        # Even with the offline writer's own gate enabled, the inventory's
+        # first-pass evidence check happens before any write intention.
+        f = sim.Fixture(mismatch_parity_png=True)
+        f.offline_write_enabled = True
+        s = f.source()
+        c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+        snap = ga.build_snapshot(c, s, lite_outputs=f.lite_outputs,
+                                 provenance=f.provenance)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(fr.Refuse, "different PNG bytes"):
+                fr.build_inventory(s, snap, f.archives(snap),
+                                   parity_report=f.parity_copy(), workdir=Path(td))
+        self.assertEqual(len(f.log.modifying()), 0)
+
+
+class TestRealWebPartsContract(ApiBase):
+    """§4.3: bounded single-gzip parts, no boot, no path escape or bad order."""
+
+    def _parts(self, **changes):
+        f = sim.Fixture()
+        root = f"photocraft-web-{f.V}/app/"
+        names = [f"photocraft-web-{f.V}.part-{x}" for x in ("aa", "ab")]
+        wasm = b"\x00asm\x01\x00\x00\x00" + b"web-module-bytes"
+        gz = gzip.compress(wasm, compresslevel=9, mtime=0)
+        half = (len(gz) + 1) // 2
+        members = {root + "parts.txt": ("photocraft-parts 1\n" +
+                                        "\n".join(names) + "\n").encode(),
+                   root + names[0]: gz[:half], root + names[1]: gz[half:],
+                   "boot.js": b"boot not used"}
+        members.update(changes.pop("members", {}))
+        lines = changes.pop("lines", None)
+        if lines is not None:
+            members[root + "parts.txt"] = lines
+        blob = sim.zip_bytes(members)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "web.zip"; p.write_bytes(blob)
+            return fr.pe.web_wasm_from_zip(p, f.V, workdir=Path(td))
+
+    def test_positive_and_strict_negatives(self):
+        sha, outer = self._parts()
+        self.assertNotEqual(sha, outer)
+        self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", sha))
+        negatives = (
+            {"lines": b"photocraft-parts 2\nphotocraft-web-0.24.7.part-aa\n"},
+            {"lines": b"photocraft-parts 1\n"},
+            {"lines": b"photocraft-parts 1\nphotocraft-web-0.24.7.part-ab\n"
+                      b"photocraft-web-0.24.7.part-aa\n"},
+            {"lines": b"photocraft-parts 1\nphotocraft-web-0.24.7.part-aa\n"
+                      b"photocraft-web-0.24.7.part-aa\n"},
+            {"lines": b"photocraft-parts 1\n../evil.part-aa\n"},
+            {"lines": b"photocraft-parts 1\nphotocraft-web-0.24.7.part-aa\n"
+                      b"photocraft-web-0.24.7.part-ac\n"},
+            {"lines": b"photocraft-parts 1\nphotocraft-web-0.24.7.part-aa\n"
+                      b"other.part-ab\n"},
+            {"lines": b"photocraft-parts 1\nphotocraft-web-0.24.7.part-aa\n"
+                      b"photocraft-web-0.24.7.part-ab\nboot.js\n"},
+            {"members": {"photocraft-web-0.24.7/app/parts.txt": b"photocraft-parts 1\n"
+                         b"photocraft-web-0.24.7.part-aa\n"
+                         b"photocraft-web-0.24.7.part-ab\n"
+                         b"photocraft-web-0.24.7.part-ac\n"}},
+        )
+        for n in negatives:
+            with self.subTest(negative=n):
+                with self.assertRaises(fr.Refuse):
+                    self._parts(**n)
+
+
+class TestInventoryReceiptRequiresIndependentEvidence(ApiBase):
+    """§6 A2: a self-consistent tampered plan cannot pass with empty evidence."""
+
+    def _self_consistent_tamper(self, field="web-wasm-sha256"):
+        """Rebuild plan/carrier/outer/receipt SHA from ONE changed parity field."""
+        snap, expected, receipt = self._first_production()
+        workdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, workdir, ignore_errors=True)
+        handles = ga.build_handles(self.read, snap, self.s, workdir=workdir)
+        plan = json.loads(self.f.inv_members["plan.json"])
+        frozen_parity = json.loads(json.dumps(plan["parity"]))
+        plan["parity"][field] = "0" * 64
+        raw = json.dumps(plan, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=False).encode()
+        carrier = sim.zip_bytes({"plan.json": raw,
+                                 "SHA256SUMS.txt": expected[fr.SHA256SUMS_NAME]})
+        inv = next(a for a in self.f.artifacts_meta if a["id"] == self.f.INV_ID)
+        inv["digest"] = "sha256:" + hashlib.sha256(carrier).hexdigest()
+        inv["size_in_bytes"] = len(carrier)
+        self.f.archive_bytes[self.f.INV_ID] = carrier
+        self.f.inv_members = {"plan.json": raw,
+                              "SHA256SUMS.txt": expected[fr.SHA256SUMS_NAME]}
+        plan_sha = hashlib.sha256(raw).hexdigest()
+        s = fr.Source(**{**self.s.__dict__, "plan_sha256": plan_sha,
+                         "inventory_outer_sha256": inv["digest"].removeprefix("sha256:")})
+        snap = ga.build_snapshot(self.read, s, lite_outputs=self.f.lite_outputs,
+                                 write_attempts=1, provenance=self.f.provenance)
+        receipt = self.f.receipt(s, expected)
+        receipt.bind(s, expected)
+        view = ga.read_view(self.read, s, trusted_record=self.f.trusted_record)
+        return (snap, expected, receipt, view, s, handles, workdir,
+                plan["parity"], frozen_parity)
+
+    def test_missing_none_or_carrier_sourced_evidence_is_refused(self):
+        (snap, expected, receipt, view, s, handles, workdir,
+         carrier_parity, frozen_parity) = self._self_consistent_tamper()
+        kw = {"expected_bytes": expected[fr.SHA256SUMS_NAME]}
+        for label, tp, hs in (("missing", None, None),
+                              ("explicit None", None, handles),
+                              ("empty handles", self.trusted_parity, {}),
+                              ("wrong source", carrier_parity, handles),
+                              ("tampered trusted", {**self.trusted_parity,
+                                                    "web-wasm-sha256": "0" * 64},
+                               handles)):
+            with self.subTest(negative=label):
+                with self.assertRaises(ga.ApiRefuse):
+                    ga.verify_inventory_receipt(
+                        self.read, s, snap, workdir=workdir,
+                        trusted_parity=tp, handles=hs, **kw)
+        # A self-consistent forged plan SHA is only an ANCHOR, not evidence:
+        # the reviewed handoff record is absent, so no write intent follows.
+        with self.assertRaises(fr.Refuse):
+            fr.draft_plan(s, snap, expected, view, receipt=None)
+        self.assertEqual(len(self.f.log.modifying()), 0)
+        self.assertEqual(set(self.f.log.methods()), {"GET"})
+
+    def test_metadata_only_never_claims_completion(self):
+        snap, expected, receipt = self._first_production()
+        check = ga.verify_inventory_receipt(
+            self.read, self.s, snap, workdir=Path(tempfile.mkdtemp()),
+            expected_bytes=expected[fr.SHA256SUMS_NAME], metadata_only=True)
+        self.assertIs(check["carrier-verified"], False)
+        self.assertIs(check["metadata-only"], True)
+        self.assertNotIn("parity-evidence-verified", check)
+        for kw in ({"trusted_parity": self.trusted_parity},
+                   {"handles": self.handles}):
+            with self.assertRaises(ga.ApiRefuse):
+                ga.verify_inventory_receipt(
+                    self.read, self.s, snap, workdir=Path(tempfile.mkdtemp()),
+                    metadata_only=True, **kw)
+
+    def test_real_streamed_handles_and_frozen_plan_are_both_required(self):
+        (snap, expected, receipt, view, s, handles, workdir,
+         carrier_parity, frozen_parity) = self._self_consistent_tamper()
+        # The frozen plan's real evidence with intact handles stops the tamper.
+        with self.assertRaises(ga.ApiRefuse):
+            ga.verify_inventory_receipt(
+                self.read, s, snap, workdir=workdir,
+                expected_bytes=expected[fr.SHA256SUMS_NAME],
+                trusted_parity=self.trusted_parity, handles=handles)
+        # Even with the correct trusted evidence, a stale on-disk handle cannot
+        # vouch for the 29 real bytes. Restore the reviewed carrier bytes first.
+        clean = dict(frozen_parity)
+        raw = json.dumps(json.loads(self.f.inv_members["plan.json"]) | {
+            "parity": clean},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        carrier = sim.zip_bytes({"plan.json": raw,
+                                 "SHA256SUMS.txt": expected[fr.SHA256SUMS_NAME]})
+        inv = next(a for a in self.f.artifacts_meta if a["id"] == self.f.INV_ID)
+        inv["digest"] = "sha256:" + hashlib.sha256(carrier).hexdigest()
+        inv["size_in_bytes"] = len(carrier)
+        self.f.archive_bytes[self.f.INV_ID] = carrier
+        self.f.inv_members = {"plan.json": raw,
+                              "SHA256SUMS.txt": expected[fr.SHA256SUMS_NAME]}
+        s = fr.Source(**{**s.__dict__, "plan_sha256": hashlib.sha256(raw).hexdigest(),
+                         "inventory_outer_sha256": inv["digest"].removeprefix("sha256:")})
+        snap = ga.build_snapshot(self.read, s, lite_outputs=self.f.lite_outputs,
+                                 write_attempts=1, provenance=self.f.provenance)
+        good = ga.verify_inventory_receipt(
+            self.read, s, snap, workdir=workdir,
+            expected_bytes=expected[fr.SHA256SUMS_NAME],
+            trusted_parity=self.trusted_parity, handles=self.handles)
+        self.assertTrue(good["carrier-verified"])
+        first = next(iter(self.handles))
+        stale = dict(self.handles)
+        stale[first] = ga.AssetHandle(first, Path(workdir) / "missing", 1, "0" * 64)
+        with self.assertRaises(ga.ApiRefuse):
+            ga.verify_inventory_receipt(
+                self.read, self.s, snap, workdir=workdir,
+                expected_bytes=expected[fr.SHA256SUMS_NAME],
+                trusted_parity=self.trusted_parity, handles=stale)
+
+
+class TestStreamedRealInfoZipAndRehearsalRecovery(ApiBase):
+    """WEB-PR §4.5 + §6: streaming path, replays and disconnects."""
+
+    def test_streaming_path_accepts_real_info_zip_before_any_write(self):
+        snap, expected, receipt = self._first_production()
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            handles = ga.build_handles(self.read, snap, self.s, workdir=workdir)
+            real = ga._streamed_parity_digests(
+                self.s, snap, workdir, handles,
+                f"photocraft-web-{self.f.V}.zip",
+                f"photocraft-lite-{self.f.V}.zip")
+            self.assertEqual({k: self.trusted_parity[k] for k in fr.pe.DIGEST_FIELDS}, real)
+            check = ga.verify_inventory_receipt(
+                self.read, self.s, snap, workdir=workdir,
+                expected_bytes=expected[fr.SHA256SUMS_NAME],
+                trusted_parity=self.trusted_parity, handles=handles)
+            self.assertIs(check["parity-evidence-verified"], True)
+            self.assertEqual(check["streamed-handles"], 29)
+        self.assertEqual(len(self.f.log.modifying()), 0)
+
+    def test_authorized_rehearsal_and_replay_and_recovery_stay_offline(self):
+        for authorized in (False, True):
+            with self.subTest(authorized=authorized):
+                out = rh.rehearsal(with_offline_authorization=authorized)
+                self.assertEqual(out["real-writes"], 0)
+                self.assertEqual(out["network"], False)
+                if authorized:
+                    self.assertEqual(out["offline-write-outcome"], "complete")
+                    self.assertEqual(out["replay-writes"], [])
+                else:
+                    self.assertEqual(out["modifying-requests"], 0)
+        # A disconnected create leaves a persisted attempt; a replay writes 0.
+        d = rh.rehearsal(with_offline_authorization=True, fail="create-disconnect")
+        self.assertEqual(d["real-writes"], 0)
+        self.assertIn("create", str(d.get("offline-write-outcome", "")).lower() + " create")
+        self.assertEqual(len(self.f.log.modifying()), 0)

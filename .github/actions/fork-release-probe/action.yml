@@ -1,0 +1,198 @@
+# READ-ONLY cross-job probe for the no-publish, no-Mac rehearsal.
+# The Fork no longer builds, signs, verifies or releases macOS packages. This
+# probe keeps only the base read-only Lite/credits GET path; any actual macOS
+# job row (including queued, in-progress, cancelled or differently named) or
+# macOS artifact is refused, never treated as required. Only the shared
+# upstream's exact completed/skipped dry-run placeholder is optional.
+#
+# This composite does NOT contain a second HTTP implementation. It loads the
+# frozen Fork release adapter from the trusted FIXED PATH W
+# (`.github/fork-release/` of 1ac57f55d2c523939a8ce80589490afb3b18c135, whose
+# four actually imported LF-blob SHA256 are pinned in probe-entry.py), and
+# drives only its reviewed GET surface: Client.get, Client.pages,
+# download_archive and outer_members. Production tag/Source/TaskContext gates,
+# WriteAuthorization, WriteTransport, AttemptStore, build_snapshot, read_view
+# and draft_plan are never called. No write client is constructed and CallLog
+# must show zero modifying requests. When W or the reviewed fixed launcher is
+# absent, this composite explicitly refuses rather than skipping checks or
+# falling back to another HTTP implementation.
+#
+# Scheme A: the no-publish rehearsal is limited to an externally pre-reviewed
+# same-repo head H/Y whose event merge P has the same tree and the reviewed
+# parents. P is NOT an independent trust anchor and grants no production trust.
+# Each clean runner checks out P ONCE into its workspace root with
+# persist-credentials:false; the local composite resolves from that root.
+# GITHUB_TOKEN is given to ONE GET step only. The reviewed launcher is loaded
+# by absolute path with -I -S -B and constrains every request before the
+# audited urllib sender runs; CallLog records no credential or signed query.
+name: Fork release read-only probe
+description: Drive the frozen read-only GET adapter by immutable ID, with signed download and streaming checks
+
+inputs:
+  source-sha:
+    description: H, the exact pull request head commit (never the merge commit)
+    required: true
+  merge-sha:
+    description: P, the exact pull request merge commit from the event
+    required: true
+  head-tree:
+    description: Y, tree of H, checked by the validate job
+    required: true
+  pr-number:
+    description: Numeric pull request number used to build refs/pull/<number>/merge
+    required: true
+  run-id:
+    description: Immutable workflow run ID R of this rehearsal
+    required: true
+  run-attempt:
+    description: Immutable workflow run attempt B of this rehearsal
+    required: true
+  lite-artifact-id:
+    description: Immutable ID of this run's verified Lite artifact
+    required: true
+  lite-artifact-name:
+    description: Name of this run's verified Lite artifact
+    required: true
+  zip-name:
+    description: The 12-output ZIP file name inside this run's Lite artifact
+    required: true
+  zip-sha256:
+    description: The 12-output SHA-256 of this run's real Lite ZIP bytes
+    required: true
+  credits-artifact-name:
+    description: Name of this run's contributor snapshot
+    required: true
+  macos-result:
+    description: The Fork has no macOS job; only the default 'not-verified' is accepted
+    required: false
+    default: not-verified
+  trusted-checkout:
+    description: Absolute path of the caller's checked-out reviewed fixed integration commit
+    required: true
+  trusted-sha:
+    description: Full SHA of the reviewed fixed integration commit
+    required: true
+  trusted-launcher-sha256:
+    description: Committed byte SHA-256 of probe_launcher.py in the trusted checkout
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Confirm the reviewed workspace root and its fixed launcher
+      shell: bash
+      env:
+        TRUSTED_CHECKOUT: ${{ inputs.trusted-checkout }}
+        TRUSTED_SHA: ${{ inputs.trusted-sha }}
+        TRUSTED_LAUNCHER_SHA256: ${{ inputs.trusted-launcher-sha256 }}
+      run: |
+        set -euo pipefail
+        # Absence, a wrong commit, links, extra importable files or a changed
+        # launcher is a hard refusal: never skip checks, never fall back to
+        # gh api or copied HTTP code, never arrange an online run from an
+        # unverified tree. A clean-root checkout P is scheme A's reviewed
+        # same-tree source, NOT an independent production trust anchor.
+        if [[ "$TRUSTED_CHECKOUT" != "$GITHUB_WORKSPACE" || ! -f "$TRUSTED_CHECKOUT/.git/HEAD" ]]; then
+          echo "Reviewed clean-root checkout is absent: $TRUSTED_CHECKOUT" >&2
+          exit 1
+        fi
+        got="$(git -C "$TRUSTED_CHECKOUT" rev-parse HEAD)"
+        if [[ "$got" != "$TRUSTED_SHA" || "$TRUSTED_SHA" != "$GITHUB_SHA" ||
+              ! "$TRUSTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "Workspace is not this event's reviewed merge P" >&2
+          exit 1
+        fi
+        W="$TRUSTED_CHECKOUT/.github/fork-release"
+        for f in github_api.py fork_release.py receipt.py parity_evidence.py; do
+          if [[ ! -f "$W/$f" || -L "$W/$f" ]]; then
+            echo "Frozen read-only GET adapter file is absent or a link: $W/$f" >&2
+            echo "This rehearsal refuses to run without it." >&2
+            exit 1
+          fi
+        done
+        # Reject a same-name package, bytecode or any extra importable file
+        # next to the four reviewed W modules and the two probe files.
+        for d in "$W" "$TRUSTED_CHECKOUT/.github/actions/fork-release-probe"; do
+          if [[ ! -d "$d" || -L "$d" ]]; then echo "Reviewed code directory is not a real directory" >&2; exit 1; fi
+          while IFS= read -r extra; do
+            echo "Unreviewed extra importable file next to reviewed code: $extra" >&2
+            exit 1
+          done < <(find "$d" -maxdepth 1 -mindepth 1 -type f -name '*.py' \
+                     ! -name 'github_api.py' ! -name 'fork_release.py' ! -name 'receipt.py' \
+                     ! -name 'parity_evidence.py' ! -name 'probe-entry.py' ! -name 'probe_launcher.py' -print -quit)
+          if [[ -d "$d/__pycache__" || -d "$d/probe_launcher" || -d "$d/github_api" ]]; then
+            echo "Unreviewed bytecode or same-name package next to reviewed code" >&2
+            exit 1
+          fi
+        done
+        entry="$TRUSTED_CHECKOUT/.github/actions/fork-release-probe/probe-entry.py"
+        launcher="$TRUSTED_CHECKOUT/.github/actions/fork-release-probe/probe_launcher.py"
+        if [[ ! -f "$entry" || -L "$entry" || ! -f "$launcher" || -L "$launcher" ]]; then
+          echo "Reviewed probe entry or fixed launcher is absent or a link" >&2
+          exit 1
+        fi
+        digest="$(sha256sum "$launcher" | cut -d' ' -f1)"
+        if [[ "$digest" != "$TRUSTED_LAUNCHER_SHA256" || ! "$TRUSTED_LAUNCHER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "Fixed launcher bytes are not the reviewed launcher" >&2
+          exit 1
+        fi
+        echo "PROBE_ADAPTER_DIR=$W" >> "$GITHUB_ENV"
+        echo "PROBE_ENTRY=$entry" >> "$GITHUB_ENV"
+        echo "PROBE_LAUNCHER=$launcher" >> "$GITHUB_ENV"
+        # Only the byte-verified launcher's digest, never a PR-set boolean.
+        echo "PROBE_TRUSTED_SENDER=$digest" >> "$GITHUB_ENV"
+
+    - name: Read-only adapter probe by immutable ID
+      shell: bash
+      env:
+        # One GET step with one consistent token name. Only actions:read and
+        # contents:read are in scope, and the signed host never gets a credential.
+        GITHUB_TOKEN: ${{ github.token }}
+        PROBE_OUT: ${{ runner.temp }}/fork-release-probe
+        # H/P/Y and the numeric PR ref shape, never the production tag gate.
+        SOURCE_SHA: ${{ inputs.source-sha }}
+        MERGE_SHA: ${{ inputs.merge-sha }}
+        HEAD_TREE: ${{ inputs.head-tree }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+        PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+        ACTOR: ${{ github.actor }}
+        ACTOR_ID: ${{ github.actor_id }}
+        TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        RUN_ID: ${{ inputs.run-id }}
+        RUN_ATTEMPT: ${{ inputs.run-attempt }}
+        LITE_ARTIFACT_ID: ${{ inputs.lite-artifact-id }}
+        LITE_ARTIFACT_NAME: ${{ inputs.lite-artifact-name }}
+        ZIP_NAME: ${{ inputs.zip-name }}
+        ZIP_SHA256: ${{ inputs.zip-sha256 }}
+        CREDITS_ARTIFACT_NAME: ${{ inputs.credits-artifact-name }}
+        # No macOS artifact name is ever supplied to the no-Mac probe. The
+        # current YAML still passes `macos-result: not-verified` (also the
+        # composite default); any other value is refused by the frozen entry
+        # before any network GET. The cancelled local macos/macos-probe jobs
+        # must not appear; only the shared completed/skipped placeholder is
+        # optionally accepted.
+        MACOS_RESULT: ${{ inputs.macos-result }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$PROBE_OUT"
+        # Fixed system interpreter; -I -S -B keeps the reviewed absolute files
+        # as the only importable Python payload (no site, cwd or bytecode).
+        # Only the reviewed launcher runs the audited sender; offline fixtures
+        # are never selectable from CI and live outside the candidate tree.
+        /usr/bin/python3 -I -S -B "$PROBE_ENTRY" "$PROBE_ADAPTER_DIR"
+        {
+          echo '### No-publish read-only adapter probe'
+          echo
+          echo 'Rehearsal evidence only: never a Release, draft, publication input or production gate.'
+          echo
+          echo '- The frozen GET adapter was loaded from the reviewed fixed checkout W with pinned LF blob SHA256.'
+          echo '- Client.get/pages, signed download_archive and chunked outer_members used the same adapter.'
+          echo '- Pagination uses the adapter'"'"'s fixed PER_PAGE=100; a separate gh api --paginate'
+          echo '  spot-check, if kept, is NOT the adapter'"'"'s real pagination proof.'
+          echo '- The redacted summary records roles/attempt/status/IDs, outer size/digest,'
+          echo '  signed download host class, member lists and the real Lite ZIP/sidecar check.'
+          echo
+          echo 'Not verifiable here: draft visibility, real author, 201/disconnect/starter,'
+          echo 'protected-environment approvals, full production platforms or same-version Web parity.'
+        } >> "$GITHUB_STEP_SUMMARY"
