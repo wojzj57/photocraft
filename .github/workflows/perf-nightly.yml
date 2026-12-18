@@ -36,6 +36,7 @@ env:
 jobs:
   perf:
     name: perf (macOS, Apple GPU)
+    if: github.repository != 'wojzj57/photocraft'
     # Pinned image, not -latest: the machine class must stay fixed for comparisons.
     runs-on: macos-15
     timeout-minutes: 120
