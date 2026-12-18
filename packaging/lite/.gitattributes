@@ -1,0 +1,11 @@
+# The kit's exact-byte resources must never be CRLF-converted by a receiving project.
+* -text
+*.rs text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.mjs text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.psd binary
+*.png binary
+*.ttf binary
