@@ -27,10 +27,16 @@ const ok = (name, pass) => {
   if (!pass) out.errors.push(name);
 };
 
+// This process owns one exclusive root created with mkdtemp. Nothing outside it is
+// ever written or removed: no shared directory, no fixed name, no second copy and no
+// 8.3 short-name lookup. Callers may isolate TEMP/TMP/TMPDIR themselves; the root
+// stays under that isolated temp even when those variables change afterwards.
+let cleaned = false;
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'photocraft-lite-cli-smoke-'));
 const cleanup = () => {
+  if (cleaned) return;
+  cleaned = true;
   try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ }
-  try { fs.rmSync(path.join(os.tmpdir(), 'pclite-smoke'), { recursive: true, force: true }); } catch { /* best effort */ }
 };
 process.on('exit', cleanup);
 const dir = path.join(root, '中文 目录', `photocraft-lite-${version}`);
@@ -96,24 +102,17 @@ ok('render accepts repeated --font', renderFonts.status === 0 && fs.readFileSync
 
 // Platform launcher: the POSIX or .cmd wrapper that this host can actually execute, from
 // another cwd; only the launcher's own bytes (never an external package) are involved.
+// The .cmd lives in the original package directory, whose path has spaces and Chinese
+// characters. /s /c plus one fully quoted command line keeps those quotes intact;
+// windowsVerbatimArguments stops Node from re-quoting the cmd.exe command line.
+// Without /s, cmd.exe strips the outer quotes and the same path fails, so the test
+// really measures the original wrapper at its original location.
 const launcher = process.platform === 'win32' ? path.join(dir, 'photocraft-lite.cmd') : path.join(dir, 'photocraft-lite');
-// cmd.exe's /s /c command string needs an unquoted, space-free path. A separate
-// short-name copy of the same audited resources keeps the real wrapper's %~dp0
-// and exit-code behaviour measurable without changing the shipped package.
-const windowsDir = process.platform === 'win32' ? path.join(os.tmpdir(), 'pclite-smoke') : null;
-let winLauncher = launcher;
-if (windowsDir) {
-  fs.mkdirSync(windowsDir, { recursive: true });
-  for (const name of ['photocraft-lite.cmd', 'photocraft-lite.mjs', 'package.json', 'ag-psd-photocraft.js', 'ag-psd-photocraft_bg.wasm']) {
-    fs.copyFileSync(path.join(dir, name), path.join(windowsDir, name));
-  }
-  fs.copyFileSync(path.join(dir, 'manifest.json'), path.join(windowsDir, 'manifest.json'));
-  const short = spawnSync('cmd.exe', ['/d', '/c', `for %I in (${windowsDir}) do @echo %~sI`], { encoding: 'utf8' });
-  const shortDir = short.status === 0 ? short.stdout.trim() : null;
-  if (shortDir && !shortDir.includes(' ')) winLauncher = path.join(shortDir, 'photocraft-lite.cmd');
-}
+const quote = s => `"${s}"`;
 const launch = (argv) => process.platform === 'win32'
-  ? spawnSync('cmd.exe', ['/d', '/s', '/c', winLauncher, ...argv], { cwd: root, encoding: 'utf8' })
+  ? spawnSync('cmd.exe', [`/d /s /c ""${launcher}" ${argv.map(quote).join(' ')}"`], {
+      cwd: root, encoding: 'utf8', windowsVerbatimArguments: true,
+    })
   : spawnSync(launcher, argv, { cwd: root, encoding: 'utf8' });
 const launched = launch(['--version']);
 ok('platform launcher runs the CLI from another cwd', launched.status === 0 && launched.stdout.trim() === version);

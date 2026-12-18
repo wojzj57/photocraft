@@ -218,6 +218,19 @@ fn kit_recipe_and_resources_are_self_consistent() {
     );
     assert!(kit::KIT_FILES.contains(&"rustfmt.toml"));
     assert!(kit::KIT_FILES.contains(&"binding/cargo-config.toml"));
+    // The smoke host owns exactly one mkdtemp root. It must not name a fixed or shared
+    // directory, copy the package elsewhere, or depend on 8.3 short names; cleanup and
+    // the Windows /s /c quote boundary must stay in the audited resource's bytes.
+    let smoke = fs::read_to_string(kit::resource("cli-smoke.mjs")).unwrap();
+    assert!(smoke.contains("fs.mkdtempSync(path.join(os.tmpdir(), 'photocraft-lite-cli-smoke-'))"));
+    assert_eq!(smoke.matches("mkdtempSync").count(), 1);
+    assert!(!smoke.contains("pclite-smoke"));
+    assert!(!smoke.contains("%~sI"));
+    assert!(!smoke.contains("windowsDir"));
+    assert!(smoke.contains("if (cleaned) return;"));
+    assert!(smoke.contains("process.on('exit', cleanup)"));
+    assert!(smoke.contains("windowsVerbatimArguments: true"));
+    assert!(smoke.contains("/d /s /c"));
     let sums = fs::read_to_string(kit::resource("fixtures/SHA256SUMS")).unwrap();
     for line in sums.lines() {
         let (h, f) = line.split_once("  ").unwrap();

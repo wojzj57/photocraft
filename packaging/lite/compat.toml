@@ -10,8 +10,8 @@ recipeId = "io-bytes-v1"
 # Documentation only: the workspace version at which these two layout families were audited.
 # A pure patch-version bump reuses them; the real version is read from the input and is never gated.
 inputsVersion = "0.24.6"
-kitSha256 = "fc241ca35fda3d9dca0c1cdd2146dab621bc14b4aeb43deec41d4188f4cd9114"
-recipeSha256 = "209d30c3bbd61c99440aeeb0238c5d141a4c0c055c0fb4c64c5920b835ddbd6e"
+kitSha256 = "a10cdb95b72203cf8a8d618d3f4edf522db2b984e7128743652a630e527f75c3"
+recipeSha256 = "0c7ff0d54573a8d9fe9e20b4a1d6eea3c3910fd5b631240971990882e57877d5"
 adapterSha256 = "ee2ad4bd0c3c88fd0d0b4c168e7e34bf47e03b8b0ca655f16d5c87c2291d49af"
 buildRsSha256 = "272c3fbc642fe0a900deb7b05915cdd9fb94df0b24c761abe1d9a42b35d53153"
 bindingSha256 = "c7a3da891e7a6080e23f234dee3f8e6a5ffaa20f7032b0da626322c4734daf6e"
@@ -20,7 +20,7 @@ cliCmdSha256 = "1721281e93b495a85bcef4c549bb1c918baddaf7e8aa9a6b26768c7c4bfd3d21
 cliLauncherSha256 = "af579d308d442707a067b747c66c8032bc695b139032f0f0e88af6392caa9921"
 cliPackageTplSha256 = "102e8a103970795986cec8bcf34f11be4192bc2e5916d187ea436f16c671aa42"
 cliContractSha256 = "d43c64cae296de8cc8751e8c20e87c92ad753f622eee8496006ff0e525af45d3"
-cliSmokeSha256 = "db9bb8a8dd7018157ac1e758ab6d68d6d43058fdd777e9ee974127c187ac3f6a"
+cliSmokeSha256 = "f42f97218fc777f22c204006169d23d4b2f1ba665e91bf621f07ec1a9dcd9bfc"
 
 anchorImportSha256 = "7badd2402fee6cea3ad82654c7c1dda4c8b447d2e92c3f678a768d1e41673e22"
 anchorExportSha256 = "395c52903ce47a2b4698587a673abd104c63cc07ad9e33aeddf0140437ed04d9"
