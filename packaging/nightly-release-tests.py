@@ -819,7 +819,7 @@ FORK_SHARED_CALLEE = SHARED + "release.yml@" + FORK_STABLE_RELEASE_REF["fork-rel
 FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_STABLE_RELEASE_REF["fork-release.yml"]
 # Reviewed digest of the pinned fork-release.yml, UTF-8 with only CRLF normalised to LF.
 # Fixed after the pin change and independent review; never recomputed by the tests.
-REVIEWED_FORK_RELEASE_SHA256 = "225a528f2a371d9069e14c09522df3e81db795587a83bcd8a6566d341b61f26b"
+REVIEWED_FORK_RELEASE_SHA256 = "50fca23391caf8adb8e575d605cfd2c1067fdb5200be9c19da34d3944b288ee9"
 
 
 def app_workflows():
@@ -983,7 +983,7 @@ INSPECTED_KEYS = {"environment", "uses"}
 # scalars only; expressions, repeated keys, extra keys and extra permissions refuse rather than
 # being parsed as YAML. These are relations/literal identities of the reviewed caller, not a
 # second YAML parser. The whole-file digest below guards everything this reader deliberately
-# does not restate (triggers, guard script, needs and the other write jobs).
+# does not restate (triggers, guard script, needs and the other write job).
 FORK_TOP_PERMISSIONS = (("permissions:", "one root permissions block"),
                         ("  contents: read", "root contents: read"))
 FORK_DISPATCH = (("on:", "one on block"),
@@ -1020,6 +1020,18 @@ FORK_PLATFORMS_WITH = {"dry-run": "true", "app-name": "photocraft", "app-title":
                        "craft-fonts-ref": "cc9269cd8d8258785dac603fba3122e5d2556795",
                        "contributors-artifact": "${{ needs.credits.outputs.artifact-name }}"}
 FORK_ALLOWED_EXPRESSION_ROW = "      contributors-artifact: ${{ needs.credits.outputs.artifact-name }}"
+
+# The one reviewed Lite read-only build call in fork-release.yml. Plain block rows only;
+# the same whole-file digest keeps every other row of that caller under review.
+FORK_LITE_JOB = ("  lite:", "    needs: validate", "    permissions:",
+                 "      contents: read", "      actions: read",
+                 "    uses: ./.github/workflows/lite.yml", "    with:",
+                 "      expected_source_sha: ${{ github.sha }}")
+FORK_LITE_PERMISSIONS = {"contents": "read", "actions": "read"}
+FORK_LITE_WITH = {"expected_source_sha": "${{ github.sha }}"}
+FORK_LITE_FORBIDDEN_LINES = ("    secrets:", "      secrets:", "    if:", "    runs-on:",
+                             "    steps:", "    env:", "    outputs:", "    strategy:",
+                             "    container:", "    services:", "    continue-on-error:")
 
 
 def fork_block(source, header, problems):
@@ -1135,6 +1147,41 @@ def fork_business_problems(source):
     if not platforms:
         problems.append("fork-release.yml platforms job is missing")
 
+    # lite: exactly one job, gated by validate, same-commit callee and read-only scope.
+    lite = fork_block(source, "  lite:", problems)
+    if lite != list(FORK_LITE_JOB):
+        problems.append("fork-release.yml lite job differs from the reviewed read-only caller")
+    for forbidden in FORK_LITE_FORBIDDEN_LINES:
+        if forbidden in lite:
+            problems.append("fork-release.yml lite has a forbidden key " + forbidden.strip())
+    if lite:
+        permission_rows, with_rows = [], []
+        if "    permissions:" in lite:
+            for row in lite[lite.index("    permissions:") + 1:]:
+                if row.startswith("      ") and ":" in row:
+                    permission_rows.append(row)
+                elif row.startswith("    "):
+                    break
+        if "    with:" in lite:
+            for row in lite[lite.index("    with:") + 1:]:
+                if row.startswith("      ") and ":" in row:
+                    with_rows.append(row)
+        permission_map, with_map = {}, {}
+        for row in permission_rows:
+            key, value = row.strip().split(":", 1)
+            permission_map.setdefault(key, []).append(value.strip())
+        for row in with_rows:
+            key, value = row.strip().split(":", 1)
+            with_map.setdefault(key, []).append(value.strip())
+        if permission_map != {key: [value] for key, value in FORK_LITE_PERMISSIONS.items()}:
+            problems.append("fork-release.yml lite permissions differ from the reviewed read-only bound")
+        if with_map != {key: [value] for key, value in FORK_LITE_WITH.items()}:
+            problems.append("fork-release.yml lite with inputs differ from the reviewed literals")
+    # Exactly one local reusable-workflow call, and it is the reviewed Lite adapter.
+    local = [row.strip()[len("uses: "):] for row in lines
+             if row.startswith("    uses: ./")]
+    if local != ["./.github/workflows/lite.yml"]:
+        problems.append("fork-release.yml local reusable calls differ from the reviewed Lite adapter")
     # No secrets, inherit, environment or extra job-level permissions anywhere in the file.
     for number, key in keys:
         if key.casefold() in ("secrets", "environment", "id-token"):
@@ -1142,8 +1189,6 @@ def fork_business_problems(source):
     for line in lines:
         if re.fullmatch(r"\s*secrets:\s*inherit\s*", line):
             problems.append("fork-release.yml must not inherit secrets")
-    # The pre-existing draft and macos jobs are out of scope; the reviewed digest keeps them
-    # unchanged, including the draft's existing contents: write permission.
     return problems
 
 
@@ -1172,7 +1217,7 @@ def fork_release_contract_problems(workflows):
     problems.extend(fork_business_problems(fork_source))
 
     # A reviewed whole-file digest guards the remaining triggers, guard script, needs and write
-    # jobs. UTF-8, with CRLF normalised to LF only (Windows/Ubuntu checkouts must agree); the
+    # job. UTF-8, with CRLF normalised to LF only (Windows/Ubuntu checkouts must agree); the
     # expected value is fixed, never recomputed. Any later edit, even a comment, needs review.
     normalised = fork_source.encode("utf-8").replace(b"\r\n", b"\n")
     if hashlib.sha256(normalised).hexdigest() != REVIEWED_FORK_RELEASE_SHA256:
@@ -1412,6 +1457,71 @@ class ForkReleaseContract(unittest.TestCase):
                 self.assertTrue(any(re.fullmatch(expected, problem) for problem in problems),
                                 f"{label}: expected {expected!r}, got {problems}")
                 self.assertNotEqual(problems, ["fork-release.yml reviewed digest differs"])
+
+    def test_lite_call_has_its_own_literal_diagnostics(self):
+        cases = {
+            "a wrong source SHA binding": (
+                self.variant(self.source, "      expected_source_sha: ${{ github.sha }}",
+                             "      expected_source_sha: ${{ github.event.pull_request.head.sha }}"),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "a hard-coded different full SHA": (
+                self.variant(self.source, "      expected_source_sha: ${{ github.sha }}",
+                             "      expected_source_sha: " + "a" * 40),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "a missing validate gate": (
+                self.variant(self.source, "  lite:\n    needs: validate", "  lite:"),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "a gate on credits instead": (
+                self.variant(self.source, "  lite:\n    needs: validate", "  lite:\n    needs: credits"),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "a foreign local callee": (
+                self.variant(self.source, "    uses: ./.github/workflows/lite.yml",
+                             "    uses: ./.github/workflows/lite-old.yml"),
+                r"fork-release\.yml local reusable calls differ from the reviewed Lite adapter"),
+            "an extra local call": (
+                self.variant(self.source, "    uses: ./.github/workflows/lite.yml",
+                             "    uses: ./.github/workflows/lite.yml\n  again:\n    uses: ./.github/workflows/lite.yml"),
+                r"fork-release\.yml local reusable calls differ from the reviewed Lite adapter"),
+            "widened lite permissions": (
+                self.variant(self.source, "  lite:\n    needs: validate\n    permissions:\n      contents: read",
+                             "  lite:\n    needs: validate\n    permissions:\n      contents: write"),
+                r"fork-release\.yml lite permissions differ from the reviewed read-only bound"),
+            "an extra lite permission": (
+                self.variant(self.source, "      actions: read\n    uses: ./.github/workflows/lite.yml",
+                             "      actions: read\n      packages: write\n    uses: ./.github/workflows/lite.yml"),
+                r"fork-release\.yml lite permissions differ from the reviewed read-only bound"),
+            "secrets inherit": (
+                self.variant(self.source, "    uses: ./.github/workflows/lite.yml",
+                             "    secrets: inherit\n    uses: ./.github/workflows/lite.yml"),
+                r"fork-release\.yml has a forbidden secrets key \(line \d+\)"),
+            "an ignored failure": (
+                self.variant(self.source, "    uses: ./.github/workflows/lite.yml",
+                             "    continue-on-error: true\n    uses: ./.github/workflows/lite.yml"),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "an if bypass": (
+                self.variant(self.source, "    uses: ./.github/workflows/lite.yml",
+                             "    if: always()\n    uses: ./.github/workflows/lite.yml"),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "a restored macOS job": (
+                self.source + "  macos:\n    runs-on: macos-15\n    steps: []\n",
+                None),
+            "a restored old draft job": (
+                self.source + "  draft:\n    needs: [validate, platforms]\n    runs-on: ubuntu-24.04\n"
+                             "    permissions:\n      contents: write\n    steps: []\n",
+                None),
+        }
+        for label, (source, expected) in cases.items():
+            with self.subTest(case=label):
+                problems = fork_business_problems(source)
+                if expected is not None:
+                    self.assertTrue(any(re.fullmatch(expected, problem) for problem in problems),
+                                    f"{label}: expected {expected!r}, got {problems}")
+                full = trust_closure_problems({**self.tree, "fork-release.yml": source}, fork_mode=True)
+                if expected is not None:
+                    self.assertTrue(any(re.fullmatch(expected, problem) for problem in full),
+                                    f"{label}: expected {expected!r} in the full scan, got {full}")
+                if expected is None:
+                    self.assertEqual(full, ["fork-release.yml reviewed digest differs"])
 
     def test_business_variants_hit_their_own_diagnostic(self):
         cases = {

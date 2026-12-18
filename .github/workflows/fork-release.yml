@@ -87,3 +87,11 @@ jobs:
   # The fork's release path is build-only: the jobs above keep each platform's
   # Actions artifacts. No draft or release is created, modified or published here;
   # the owner of the eventual draft/release write path is not yet decided.
+  lite:
+    needs: validate
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/lite.yml
+    with:
+      expected_source_sha: ${{ github.sha }}
