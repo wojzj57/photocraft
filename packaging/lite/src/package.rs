@@ -499,7 +499,7 @@ pub fn assert_cli_acceptance(v: &Value, wasm: &[u8], version: &str) -> Result<()
             return err("negative labels disagree with the audited contract");
         }
         let found: Vec<&Value> = cases.iter().filter(|c| c["label"] == label).collect();
-        if found.len() != 1 || found[0]["exit"].as_i64().is_none_or(|x| x == 0) || found[0]["category"] != category {
+        if found.len() != 1 || found[0]["exit"].as_i64().is_none_or(|x| x == 0) || found[0]["category"].as_str() != Some(category) {
             return err("a negative case lacks a nonzero exit or its expected category");
         }
     }

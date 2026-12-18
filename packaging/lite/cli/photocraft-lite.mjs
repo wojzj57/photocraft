@@ -19,8 +19,9 @@ Usage:
   node photocraft-lite.mjs <same arguments>
 Requires Node.js >= 22. No install and no network. --font may be repeated;
 the engine loads extra fonts only for this invocation. Paths may contain spaces
-and non-ASCII characters. Render writes a new PNG and never overwrites an existing
-file; text-bounds writes one JSON object to stdout.`;
+and non-ASCII characters; a name starting with a dash needs a ./ prefix.
+Render writes a new PNG and never replaces an existing name; text-bounds writes
+one JSON object to stdout.`;
 
 function fail(category, detail) {
   process.stderr.write(`photocraft-lite: ${category}: ${detail}\n`);
@@ -47,11 +48,12 @@ function parse(argv) {
     const a = argv[i];
     if (a === '--font' || a === '-o') {
       const v = argv[++i];
-      if (v === undefined || v === '' || v.startsWith('--')) fail('usage', `${a} needs a path`);
+      // A dash-leading option-looking token is not a path. Use ./ for such a filename.
+      if (v === undefined || v === '' || v.startsWith('-')) fail('usage', `${a} needs a path`);
       if (a === '--font') fonts.push(v);
       else if (output !== null) fail('usage', '-o may appear only once');
       else output = v;
-    } else if (a === '--help' || a === '--version' || a.startsWith('--')) {
+    } else if (a === '--help' || a === '--version' || a.startsWith('-')) {
       fail('usage', `unknown option ${JSON.stringify(a)}`);
     } else if (input === null) {
       input = a;
@@ -95,7 +97,13 @@ async function run() {
   if (args.command === 'render') {
     output = path.resolve(args.output);
     if (sameLocation(input, output)) fail('output', 'input and output are the same file');
-    if (fs.existsSync(output)) fail('output', `output already exists: ${JSON.stringify(args.output)}`);
+    // lstat sees a dangling symlink too; existsSync alone would miss one.
+    try {
+      fs.lstatSync(output);
+      fail('output', 'output name already exists');
+    } catch (e) {
+      if (e.code !== 'ENOENT') fail('output', 'output name cannot be inspected');
+    }
     try {
       if (!fs.statSync(path.dirname(output)).isDirectory()) fail('output', 'output parent is not a directory');
     } catch {
@@ -132,14 +140,41 @@ async function run() {
     return;
   }
   if (!result.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) fail('render', 'the Engine did not produce PNG bytes');
-  const temp = `${output}.photocraft-lite-${process.pid}.tmp`;
+  // Exclusive temporary creation, then an atomic no-replace publication. Only a
+  // temporary file this process actually created is ever removed on failure.
+  let temp = null;
+  let fd = null;
+  let failed = false;
   try {
-    fs.writeFileSync(temp, result, { flag: 'wx' });
-    fs.renameSync(temp, output);
+    for (let n = 0; n < 100 && fd === null; n++) {
+      const candidate = `${output}.photocraft-lite-${process.pid}-${n}.tmp`;
+      try {
+        fd = fs.openSync(candidate, 'wx', 0o600);
+        temp = candidate;
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+      }
+    }
+    if (fd === null) {
+      failed = true;
+    } else {
+      fs.writeFileSync(fd, result);
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+      fs.linkSync(temp, output);
+    }
   } catch {
-    try { fs.unlinkSync(temp); } catch { /* nothing was left behind */ }
-    fail('output', `cannot write ${JSON.stringify(args.output)}`);
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+    }
+    failed = true;
+  } finally {
+    if (temp !== null) {
+      try { fs.unlinkSync(temp); } catch { /* only this process's own temp */ }
+    }
   }
+  if (failed) fail('output', `cannot write ${JSON.stringify(args.output)}`);
 }
 
 run().catch(() => fail('internal', 'unexpected failure'));
