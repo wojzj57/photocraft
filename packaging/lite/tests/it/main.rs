@@ -34,7 +34,7 @@ fn zip_is_deterministic_and_round_trips() {
     let f = files();
     let z = package::zip_store(&f).unwrap();
     assert_eq!(z, package::zip_store(&f).unwrap());
-    assert_eq!(package::unzip_store(&z).unwrap(), f);
+    assert_eq!(package::unzip_store_modes(&z).unwrap().0, f);
 }
 
 #[test]
@@ -43,10 +43,10 @@ fn zip_rejects_duplicates_extra_entries_and_tail_data() {
     let z = package::zip_store(&f).unwrap();
     let mut tail = z.clone();
     tail.extend_from_slice(b"trailing bytes");
-    assert!(package::unzip_store(&tail).unwrap_err().contains("canonical"));
+    assert!(package::unzip_store_modes(&tail).unwrap_err().contains("canonical"));
     let mut truncated = z.clone();
     truncated.truncate(z.len() - 22);
-    assert!(package::unzip_store(&truncated).is_err());
+    assert!(package::unzip_store_modes(&truncated).is_err());
     // A duplicate local entry is rejected before canonical reconstruction.
     let mut dup = Vec::new();
     let first = z.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
@@ -54,7 +54,7 @@ fn zip_rejects_duplicates_extra_entries_and_tail_data() {
     dup.extend_from_slice(&z[..second]);
     dup.extend_from_slice(&z[first..second]);
     dup.extend_from_slice(&z[second..]);
-    assert!(package::unzip_store(&dup).unwrap_err().contains("duplicate"));
+    assert!(package::unzip_store_modes(&dup).unwrap_err().contains("duplicate"));
 }
 
 #[test]
@@ -131,8 +131,46 @@ fn report_must_match_real_wasm_hash_length_and_abi() {
             "abi": {"hasLiteMarker": true}
         }
     });
+    let contract: Value = serde_json::from_slice(&fs::read(kit::resource("cli/contract.json")).unwrap()).unwrap();
+    let checks: Vec<Value> = contract["checks"].as_array().unwrap().iter().map(|n| json!({"name": n, "pass": true})).collect();
+    let cases: Vec<Value> =
+        contract["negatives"].as_array().unwrap().iter().map(|n| json!({"label": n["label"], "exit": 1, "category": n["category"]})).collect();
+    let cli = package::cli_bytes("0.24.6").unwrap();
+    let cli_acceptance = json!({
+        "schema": 1, "version": "0.24.6", "wasmSha256": hash,
+        "entrySha256": support::digest(&cli["photocraft-lite.mjs"]),
+        "cmdSha256": support::digest(&cli["photocraft-lite.cmd"]),
+        "launcherSha256": support::digest(&cli["photocraft-lite"]),
+        "packageJsonSha256": support::digest(&cli["package.json"]),
+        "checks": checks,
+        "summary": {"total": checks.len(), "passed": checks.len(), "failed": 0},
+        "errors": [], "cases": cases,
+    });
+    assert!(package::assert_cli_acceptance(&cli_acceptance, wasm, "0.24.6").is_ok());
+    let mut good = good;
+    good["cliAcceptance"] = cli_acceptance.clone();
     let parts = package::ReportParts { manifest: &manifest, zip_hash: "zip", zip_bytes: 1234, version: "0.24.6", compat: &compat, wasm, abi: &abi };
     assert!(package::check_report(&parts, &good).is_ok());
+
+    // A self-consistent report that drops a required check, duplicates another in its place,
+    // or forges a successful negative cannot pass on counts alone.
+    let mut dropped = good.clone();
+    let n = {
+        let a = dropped["cliAcceptance"]["checks"].as_array_mut().unwrap();
+        a.remove(0);
+        a.len()
+    };
+    let summary = &mut dropped["cliAcceptance"]["summary"];
+    summary["total"] = json!(n);
+    summary["passed"] = json!(n);
+    assert!(package::check_report(&parts, &dropped).unwrap_err().contains("CLI acceptance"));
+    let mut duplicate = good.clone();
+    let a = duplicate["cliAcceptance"]["checks"].as_array_mut().unwrap();
+    a[0] = a[1].clone();
+    assert!(package::check_report(&parts, &duplicate).unwrap_err().contains("CLI acceptance"));
+    let mut pseudo = good.clone();
+    pseudo["cliAcceptance"]["cases"][0]["exit"] = json!(0);
+    assert!(package::check_report(&parts, &pseudo).unwrap_err().contains("CLI acceptance"));
     let forged = "a".repeat(64);
     let mut self_consistent = good.clone();
     self_consistent["acceptance"]["sizes"]["final"] = json!({"sha256": forged.clone()});

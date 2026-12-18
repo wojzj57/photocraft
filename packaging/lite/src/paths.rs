@@ -641,17 +641,19 @@ fn member_class(name: &str) -> (&'static str, bool, bool) {
         "manifest.json" => ("manifest", true, true),
         "README.md" => ("readme", false, true),
         "SHA256SUMS" => ("sums", false, false),
+        "photocraft-lite.mjs" | "photocraft-lite.cmd" | "photocraft-lite" => ("cli", false, true),
+        "package.json" => ("package", true, true),
         "LICENSE-MIT" | "LICENSE-APACHE" | "NOTICE" | "ATTRIBUTION.md" => ("notice", false, false),
         _ if name.starts_with("licenses/") => ("licence", false, false),
         _ => ("other", false, true),
     }
 }
 
-/// The required second layer: check the actual 13 package bytes and the exact two
+/// The required second layer: check the actual 17 package bytes and the exact two
 /// serialized external buffers before any external directory is created or written.
 /// Errors contain only the phase, member category and root category/count.
 pub fn delivery_gate(files: &BTreeMap<String, Vec<u8>>, sidecar: &[u8], report: &[u8], roots: &[Root]) -> Result<(), String> {
-    if files.len() != 13 {
+    if files.len() != 17 {
         return Err("delivery gate: unexpected package file count".into());
     }
     let mut all: Vec<(&'static str, bool, bool, &[u8])> = files
@@ -818,13 +820,21 @@ pub fn preflight_self_test(dir: &std::path::Path) {
     assert!(!e.contains("PSEUDO-PRIVATE-ROOT") && e.contains("audited flags"));
     let roots = vec![Root { spelling: "C:\\Host\\Private".into(), category: "host-root", to: "/pc/src" }];
     let mut files = std::collections::BTreeMap::new();
-    for i in 0..13 {
+    for i in 0..17 {
         files.insert(format!("photocraft-lite-0.24.6/f{i}"), b"ordinary text /pc/src/rel".to_vec());
     }
     assert!(delivery_gate(&files, b"hash  photocraft-lite-0.24.6.zip\n", b"{}", &roots).is_ok());
     files.insert("photocraft-lite-0.24.6/f3".into(), b"C:\\Host\\Private\\generated.rs".to_vec());
     let e = delivery_gate(&files, b"hash  photocraft-lite-0.24.6.zip\n", b"{}", &roots).unwrap_err();
     assert!(e.contains("delivery gate") && e.contains("host-root"));
+    assert!(!e.contains("Host") && !e.contains("Private"));
+    files.insert("photocraft-lite-0.24.6/f3".into(), br#"{"x":"C:\\Host\\Private\\x"}"#.to_vec());
+    let e = delivery_gate(&files, b"hash  photocraft-lite-0.24.6.zip\n", b"{}", &roots).unwrap_err();
+    assert!(e.contains("delivery gate") && e.contains("host-root"), "{e}");
+    assert!(!e.contains("Host") && !e.contains("Private"));
+    files.insert("photocraft-lite-0.24.6/f3".into(), b"C:/Host/Private/generated.rs".to_vec());
+    let e = delivery_gate(&files, b"hash  photocraft-lite-0.24.6.zip\n", b"{}", &roots).unwrap_err();
+    assert!(e.contains("delivery gate") && e.contains("host-root"), "{e}");
     assert!(!e.contains("Host") && !e.contains("Private"));
 }
 

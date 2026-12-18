@@ -20,9 +20,9 @@ PowerShell runs each line as one command; check `$LASTEXITCODE`. `--source` is t
 `--out` a new or empty directory outside the kit and source, `--target-dir` only the kit's own
 build cache. `--plan` prints the selected recipe, tools and output without creating a build copy
 or writing outputs. Add `--offline` to force offline product compilation after warming caches.
-`--verify-only` alone needs no source or report. With `--source` it is the strict CI form: it reads
-and fully checks `verification.json`, so `--require-report` is implied (spelling it out is allowed
-and has the same effect). Each single-value option may appear at most once. Strict verification and
+`--verify-only` alone needs no source or report and also accepts a historical 13-file package.
+With `--source` it is the strict CI form: it reads and fully checks `verification.json`, so
+`--require-report` is implied (spelling it out is allowed and has the same effect). Strict verification and
 `--plan` also refuse the build-changing environment overrides and parent Cargo configurations that
 a build refuses; they never run a script from the external package. Strict verification also
 accepts a clean checkout's LF/CRLF spellings of the audited `.cargo/config.toml` as a cwd; any
@@ -56,16 +56,76 @@ and the tool verifies every hashed resource at startup. A snapshot export must c
    `crates/io/Cargo.toml` feature/target dep, one `Cargo.lock` dependency edge, exclusive
    `crates/io/build.rs` and `crates/io/src/lite.rs`, and three exact `lib.rs` anchor edits.
    Unknown conflicts fail. Nothing is written to the input source.
-5. Builds one cdylib from the private copy (`cargo rustc --locked ... -- --cfg
-   photocraft_lite_entry`), binds web ESM glue with wasm-bindgen 0.2.130, optimizes with
-   wasm-opt `-Oz`, runs ABI, compression and offline behaviour hosts, then builds a canonical
-   store-only ZIP, external `.zip.sha256` sidecar and `verification.json`. Results move to
+   store-only ZIP, external `.zip.sha256` sidecar and `verification.json`. Before packaging, an
+   isolated directory is assembled from the audited CLI resources and the fresh glue/WASM, and
+   the real public commands, launchers and negative categories are exercised with Node. Results move to
    `--out` only after a full read-back; the private area is released.
 
 Output: `photocraft-lite-<V>.zip`, `photocraft-lite-<V>.zip.sha256`, `verification.json`. `<V>`
-comes only from the input's `[workspace.package] version`. Same-version packages from different
+comes only from the input's `[workspace.package] version`; the shipped `package.json` and
+`--version` use that same version. The ZIP contains the original 13 names plus four CLI files
+under `photocraft-lite-<V>/`: `photocraft-lite.mjs`, `photocraft-lite.cmd`, `photocraft-lite`
+and `package.json`; `SHA256SUMS` covers the other 16 exactly. The root extensionless
+`photocraft-lite` is the only member with Unix creator 3 and mode `0100755`; every other member
+is `0100644`. Same-version packages from different
 sources go to different `--out` directories; an existing non-empty output is refused.
 
+## Unpacking and using the CLI
+
+Unzip the store-only ZIP with any ordinary unpacker into its own directory; do not run a script
+from an external package as part of verification. Requirements: Node.js >= 22 on `PATH`, no npm
+install, no network and no extra files. The CLI loads the ESM glue and WASM beside its own
+script, so it works from any cwd, including one with spaces or non-ASCII characters and a parent
+CommonJS `package.json`.
+
+```sh
+mkdir lite && cd lite
+unzip ../photocraft-lite-0.24.6.zip
+./photocraft-lite-0.24.6/photocraft-lite --version
+./photocraft-lite-0.24.6/photocraft-lite --help
+./photocraft-lite-0.24.6/photocraft-lite render INPUT.psd -o OUTPUT.png --font FONT.ttf
+./photocraft-lite-0.24.6/photocraft-lite text-bounds INPUT.psd --font FONT.ttf
+```
+
+On Windows use `photocraft-lite.cmd` with the same arguments; it forwards the exit code. On any
+platform, `node photocraft-lite.mjs <same arguments>` is the fallback if an unpacker drops the
+POSIX executable bit. `--font` may be repeated. `render` writes a new PNG through a private
+temporary file and refuses an existing output or the input as output; `text-bounds` prints one
+JSON object on stdout. Errors exit nonzero with a fixed category on stderr (`usage`, `input`,
+`font`, `output`, `runtime`, `render`, `text-bounds`, `internal`) and leave no half-written
+output. The CLI is PSD/flat-PNG only, uses the CPU compositor, has no GUI or automation interface,
+and loads extra font bytes only for one invocation.
+
+## Public-source independent build
+
+A public PhotoCraft source needs no hidden state: copy this whole kit directory into a separate
+project, warm both locked caches (`tools.toml`, "Offline warm-up"), and point `--source` at a
+clean `git archive` snapshot or clean checkout. The copied kit is its own workspace with its own
+`Cargo.lock`; `--out` must be a new or empty directory outside both the kit and the source.
+
+```sh
+cargo +1.100.0 run --locked --offline --manifest-path tools/pc-lite/Cargo.toml --target-dir ./host-cache -- --source ../public-0.24.6 --out ./out --offline
+cargo +1.100.0 run --locked --offline --manifest-path tools/pc-lite/Cargo.toml --target-dir ./host-cache -- --verify-only ./out/photocraft-lite-0.24.6.zip --source ../public-0.24.6 --require-report
+```
+
+The same command works on the Fork layout: the recipe is selected by exact source images, not
+a product name. The kit never downloads the source, tools or fixtures and never inherits a parent
+Cargo configuration.
+
+## CLI acceptance record
+
+`verification.json` carries `cliAcceptance` at the top level, separate from the 49-item
+`verification` object. It records `schema: 1`, the product `version`, `wasmSha256`, the four
+trusted CLI resource digests (`entrySha256`, `cmdSha256`, `launcherSha256`,
+`packageJsonSha256`), `checks[]`, `cases[]`, `summary` and `errors`. Its exact check names and
+negative labels/categories come from `cli/contract.json`, the single expectation list shared by
+the build host and strict verification. Build and strict verification both require unique,
+complete check names, a complete unique set of negative cases with nonzero exits and the expected
+fixed categories, a complete passing summary, empty errors, and digests bound to this package's
+WASM, product version and the kit's audited CLI bytes. `--source`/`--require-report` also check
+the ZIP's own four CLI byte streams against those audited kit bytes, so rewriting `SHA256SUMS`,
+the sidecar and `verification.json` together cannot bless a changed CLI. No script from the
+external ZIP is executed by verification.
 ## Verification boundary
 
 `verification.json` is written only when the automatic checks are non-empty, complete and entirely
@@ -78,7 +138,7 @@ with an OFL-derived non-built-in family, damaged-input errors, reuse and `disabl
 reference PNGs are regression fixtures, not a same-commit full-Web comparison.
 
 `--verify-only` checks the external sidecar, the canonical ZIP byte format (duplicates, extra
-entries, path traversal, CRC, central directory, tail data), the exact 13-file whitelist,
+entries, path traversal, CRC, central directory, tail data), the historical 13-file or complete 17-file whitelist,
 `SHA256SUMS` in both directions, manifest schema/version/product/recipe, final WASM hash and the
 ABI measured from those WASM bytes through Node. It **does not** replay the seven fixtures, prove
 the publisher's identity or confirm a same-commit full-Web comparison; it reports `scope`
@@ -124,7 +184,7 @@ host-specific regression.
 
 ### Build-time path protection
 
-A new build now injects one target-cfg `--config` array of `--remap-path-prefix` flags into the isolated product Cargo subprocess, keeping the audited triple/cfg flags, entry cfg and `--target-dir`/`--offline` adjacent. It also refuses build-changing environment and Cargo config overrides early; the one byte-identical audited `.cargo/config.toml` in the private copy is allowed by its exact path and hash, and every other config layer keeps the full key, include and remap checks. Before any external output is created, the exact 13 package bytes and the two serialized external buffers are scanned for the build machine's private roots in raw, escaped, JSON and unaligned UTF-16 spellings. The scan compares whole absolute component sequences and bounds every start by the shortest non-empty needle, so a preceding binary length byte cannot hide a complete root, empty or short buffers are safe, and a sibling directory name is not mistaken for one. Filename punctuation continuing the last component (`R2/x`, `R_copy/x`, `R-copy/x`, `R.copy/x`) stays clean when only `R` is private, while a private parent root, a real separator, quote, control byte, escape or binary byte after `R` still counts; only fixed member/root categories appear in failures. The root list lives in memory only and never enters the recipe, report, plan or source copy. Subprocess and parser diagnostics are reduced to fixed categories. `--plan`, bare `--verify-only` and strict report verification keep their original boundaries and are not subject to the build-machine gate. Each copied kit should still use its own `CARGO_TARGET_DIR` for the self-tests.
+A new build now injects one target-cfg `--config` array of `--remap-path-prefix` flags into the isolated product Cargo subprocess, keeping the audited triple/cfg flags, entry cfg and `--target-dir`/`--offline` adjacent. It also refuses build-changing environment and Cargo config overrides early; the one byte-identical audited `.cargo/config.toml` in the private copy is allowed by its exact path and hash, and every other config layer keeps the full key, include and remap checks. Before any external output is created, the exact 17 package bytes and the two serialized external buffers are scanned for the build machine's private roots in raw, escaped, JSON and unaligned UTF-16 spellings. The scan compares whole absolute component sequences and bounds every start by the shortest non-empty needle, so a preceding binary length byte cannot hide a complete root, empty or short buffers are safe, and a sibling directory name is not mistaken for one. Filename punctuation continuing the last component (`R2/x`, `R_copy/x`, `R-copy/x`, `R.copy/x`) stays clean when only `R` is private, while a private parent root, a real separator, quote, control byte, escape or binary byte after `R` still counts; only fixed member/root categories appear in failures. The root list lives in memory only and never enters the recipe, report, plan or source copy. Subprocess and parser diagnostics are reduced to fixed categories. `--plan`, bare `--verify-only` and strict report verification keep their original boundaries and are not subject to the build-machine gate. Each copied kit should still use its own `CARGO_TARGET_DIR` for the self-tests.
 
 ### Offline warm-up (optional)
 
@@ -161,5 +221,7 @@ licences are described in `ATTRIBUTION.md`.
 The kit records actual source kind, commit/tree (or `null` for a snapshot), content/lock digests,
 tool versions and adaptation hashes. It does not forge a Git identity, treat a public package as
 an official release, or grant Fork CI/release qualification; those remain with the calling
-publisher's independent checks. Node `*.mjs` files are offline test/verification hosts and
-compression helpers, not product runtime code.
+publisher's independent checks. Kit `*.mjs` files are offline test/verification hosts and
+compression helpers. The shipped `cli/photocraft-lite.mjs` resource is a version-bound CLI
+entry: it, the two launchers, `cli/package.tpl.json`, `cli/contract.json` and `cli-smoke.mjs` are
+exact LF audited kit resources recorded in `compat.toml` and the kit digest.

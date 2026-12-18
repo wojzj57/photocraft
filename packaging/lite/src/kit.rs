@@ -31,6 +31,12 @@ pub const KIT_FILES: &[&str] = &[
     "abi.mjs",
     "compress.mjs",
     "verify.mjs",
+    "cli-smoke.mjs",
+    "cli/photocraft-lite.mjs",
+    "cli/photocraft-lite.cmd",
+    "cli/photocraft-lite",
+    "cli/package.tpl.json",
+    "cli/contract.json",
     "rustfmt.toml",
     "binding/build.rs",
     "binding/cargo-config.toml",
@@ -115,7 +121,20 @@ pub fn check_kit(compat: &Value) -> Result<String, String> {
         ));
     }
     // Reject CRLF in the hashed text resources explicitly: a clear Windows autocrlf diagnostic.
-    for name in ["binding/io-adapter.json", "binding/lite.rs", "compat.toml", "tools.toml", "src/main.rs"] {
+    // The CLI entry, launchers and package template must stay LF for both ZIP bytes and POSIX execution.
+    for name in [
+        "binding/io-adapter.json",
+        "binding/lite.rs",
+        "compat.toml",
+        "tools.toml",
+        "src/main.rs",
+        "cli/photocraft-lite.mjs",
+        "cli/photocraft-lite.cmd",
+        "cli/photocraft-lite",
+        "cli/package.tpl.json",
+        "cli/contract.json",
+        "cli-smoke.mjs",
+    ] {
         if read(&resource(name))?.windows(2).any(|w| w == b"\r\n") {
             return Err(format!("kit resource {name} has CRLF line endings; copy with `* -text` attributes"));
         }
@@ -174,7 +193,16 @@ fn check_recipe_data(json: &Value, text: &str) -> Result<(), String> {
     if digest(&read(&resource("binding/cargo-config.toml"))?) != front {
         return Err("binding/cargo-config.toml does not match the audited front image".into());
     }
-    for (res, key) in [("binding/build.rs", "buildRsSha256"), ("binding/lite.rs", "bindingSha256")] {
+    for (res, key) in [
+        ("binding/build.rs", "buildRsSha256"),
+        ("binding/lite.rs", "bindingSha256"),
+        ("cli/photocraft-lite.mjs", "cliEntrySha256"),
+        ("cli/photocraft-lite.cmd", "cliCmdSha256"),
+        ("cli/photocraft-lite", "cliLauncherSha256"),
+        ("cli/package.tpl.json", "cliPackageTplSha256"),
+        ("cli/contract.json", "cliContractSha256"),
+        ("cli-smoke.mjs", "cliSmokeSha256"),
+    ] {
         if digest(&read(&resource(res))?) != json[key].as_str().unwrap_or("") {
             return Err(format!("{res} does not match the audited recipe"));
         }
@@ -238,6 +266,7 @@ pub fn acceptance_nodes(tools: &Value, sizes: &Value) -> Value {
             "generated glue initSync and async init through Node",
             "seven legal local PSD samples' PNG bytes and decoded RGBA (regression references)",
             "font, text-bounds, visibility, damaged-input, disable and reuse behaviour",
+            "CLI smoke: --version, --help, render, text-bounds, fonts, spaces/Unicode paths and negative categories",
             "non-builtin font family registration, isolation and restore",
             "verification summary: non-empty, complete and entirely passing",
             "ZIP hash sidecar, SHA256SUMS, compression round-trip, canonical ZIP re-read"

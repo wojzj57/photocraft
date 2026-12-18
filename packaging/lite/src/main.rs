@@ -284,6 +284,19 @@ fn verify_stage(stage: &Path, copy: &Path) -> Result<Value, String> {
     serde_json::from_slice(&out).map_err(|e| format!("verification host returned invalid JSON: {e}"))
 }
 
+/// Assemble the CLI from audited kit resources and this build's fresh glue/WASM in an
+/// isolated directory, then really exercise the public commands with Node processes.
+/// No script from an external package is ever read or executed here.
+fn cli_smoke(stage: &Path, kit: &Path, version: &str, wasm: &[u8]) -> Result<Value, String> {
+    let out = output(
+        Command::new("node").arg(kit::script("cli-smoke.mjs")?).args(["--stage"]).arg(stage).args(["--kit"]).arg(kit).args(["--version", version]),
+        "node cli-smoke.mjs (offline CLI acceptance host)",
+    )?;
+    let v: Value = serde_json::from_slice(&out).map_err(|e| format!("CLI smoke host returned invalid JSON: {e}"))?;
+    package::assert_cli_acceptance(&v, wasm, version)?;
+    Ok(v)
+}
+
 fn compression(stage: &Path, cargo_wasm: &[u8], glue_wasm: &[u8]) -> Result<Value, String> {
     let out = output(Command::new("node").arg(kit::script("compress.mjs")?).arg(stage.join("final.wasm")).arg(stage.join("compression")), "node compress.mjs")?;
     let mut v: Value = serde_json::from_slice(&out).map_err(|e| format!("compression host returned invalid JSON: {e}"))?;
@@ -383,6 +396,7 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
     let abi = abi_stage(&stage)?;
     let verification = verify_stage(&stage, &copy)?;
     package::assert_verification(&verification, &final_wasm, &abi)?;
+    let cli_acceptance = cli_smoke(&stage, &kit, &src.version, &final_wasm)?;
     let mut sizes = compression(&stage, &cargo_wasm, &glue_wasm)?;
 
     // The ZIP's own hash is external (sidecar + verification.json), so there is no circular write.
@@ -404,11 +418,12 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
         final_wasm: &final_wasm,
         abi: &abi,
         verification: &verification,
+        cli_acceptance: &cli_acceptance,
         tools: &tools_value,
     })?;
 
     // Serialize the two external files once and check those exact buffers together with
-    // all 13 actual package bytes. Nothing outside the private area is created on a hit.
+    // all 17 actual package bytes. Nothing outside the private area is created on a hit.
     let report = json_pretty(&rec)?;
     delivery_gate(&files, sidecar.as_bytes(), &report, &private)?;
 
@@ -437,7 +452,11 @@ fn run_build(a: &Args, compat: &Value, kit_sha: &str) -> Result<(), String> {
     println!("PhotoCraft Lite {}: {}", src.version, zip_name);
     println!("  {} bytes, sha256 {}", zip.len(), digest(&zip));
     println!("  source: {} / {:?} / {}", src.kind, src.commit, src.content_sha);
-    println!("  verification: verification.json / {} checks passed", verification["checks"].as_array().map(|a| a.len()).unwrap_or(0));
+    println!(
+        "  verification: verification.json / {} WASM checks, {} CLI checks passed",
+        verification["checks"].as_array().map(|a| a.len()).unwrap_or(0),
+        cli_acceptance["checks"].as_array().map(|a| a.len()).unwrap_or(0)
+    );
     Ok(())
 }
 

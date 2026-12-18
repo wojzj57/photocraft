@@ -767,8 +767,8 @@ pub fn check_paths(kit: &Path, source: &Path, out: &Path, tmp: Option<&Path>) ->
     Ok(())
 }
 
-/// The fixed set of names `SHA256SUMS` must cover (13 package files total).
-pub fn expected_files() -> BTreeSet<String> {
+/// The 13 original package names, kept byte-for-byte in every newer package.
+pub fn legacy_files() -> BTreeSet<String> {
     [
         "README.md",
         "LICENSE-MIT",
@@ -787,4 +787,16 @@ pub fn expected_files() -> BTreeSet<String> {
     .iter()
     .map(|s| s.to_string())
     .collect()
+}
+
+/// The four CLI files added under the same package root; `SHA256SUMS` covers the other 16.
+pub fn cli_files() -> BTreeSet<String> {
+    ["photocraft-lite.mjs", "photocraft-lite.cmd", "photocraft-lite", "package.json"].iter().map(|s| s.to_string()).collect()
+}
+
+/// The complete 17-file contract for a package built by this kit.
+pub fn expected_files() -> BTreeSet<String> {
+    let mut files = legacy_files();
+    files.extend(cli_files());
+    files
 }

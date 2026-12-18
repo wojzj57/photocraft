@@ -4,6 +4,8 @@
 *.toml text eol=lf
 *.json text eol=lf
 *.mjs text eol=lf
+*.cmd text eol=lf
+cli/photocraft-lite text eol=lf
 *.md text eol=lf
 *.txt text eol=lf
 *.psd binary
