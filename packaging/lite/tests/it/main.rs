@@ -1,0 +1,590 @@
+//! Integration tests for the portable kit's contracts: canonical ZIP, strict re-read,
+//! verification summary assertion and kit resource integrity. One binary per crate.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+
+use serde_json::{Value, json};
+
+// The same canonical writer/reader logic, exercised by including the tool's modules here
+// (no second implementation). `#![allow(dead_code)]` only covers this test crate's inclusion:
+// the binary itself is clippy-clean under -D warnings.
+#[path = "../../src/kit.rs"]
+mod kit;
+#[path = "../../src/package.rs"]
+mod package;
+#[path = "../../src/paths.rs"]
+mod paths;
+#[path = "../../src/source.rs"]
+mod source;
+#[path = "../../src/support.rs"]
+mod support;
+
+fn files() -> BTreeMap<String, Vec<u8>> {
+    let mut f = BTreeMap::new();
+    f.insert("pkg/b.txt".to_string(), b"two".to_vec());
+    f.insert("pkg/a.txt".to_string(), b"one".to_vec());
+    f
+}
+
+#[test]
+fn zip_is_deterministic_and_round_trips() {
+    let f = files();
+    let z = package::zip_store(&f).unwrap();
+    assert_eq!(z, package::zip_store(&f).unwrap());
+    assert_eq!(package::unzip_store(&z).unwrap(), f);
+}
+
+#[test]
+fn zip_rejects_duplicates_extra_entries_and_tail_data() {
+    let f = files();
+    let z = package::zip_store(&f).unwrap();
+    let mut tail = z.clone();
+    tail.extend_from_slice(b"trailing bytes");
+    assert!(package::unzip_store(&tail).unwrap_err().contains("canonical"));
+    let mut truncated = z.clone();
+    truncated.truncate(z.len() - 22);
+    assert!(package::unzip_store(&truncated).is_err());
+    // A duplicate local entry is rejected before canonical reconstruction.
+    let mut dup = Vec::new();
+    let first = z.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+    let second = z[first + 4..].windows(4).position(|w| w == b"PK\x03\x04").unwrap() + first + 4;
+    dup.extend_from_slice(&z[..second]);
+    dup.extend_from_slice(&z[first..second]);
+    dup.extend_from_slice(&z[second..]);
+    assert!(package::unzip_store(&dup).unwrap_err().contains("duplicate"));
+}
+
+#[test]
+fn verification_summary_must_be_non_empty_complete_and_all_passing() {
+    let abi = json!({"interfaceVersion": 1, "engineVersion": 1, "arities": {"engine_render_png": 3}, "externrefTableLength": 1028});
+    let checks = vec![json!({"name": "a", "pass": true}), json!({"name": "b", "pass": true})];
+    let good = json!({
+        "checks": checks,
+        "summary": {"total": 2, "passed": 2, "failed": 0},
+        "errors": [],
+        "artifacts": {"wasm": {"sha256": "abc"}},
+        "abi": {"hasLiteMarker": true},
+    });
+    assert!(package::assert_verification(&good, b"anything", &abi).is_err()); // hash must match final WASM
+    let good2 = json!({
+        "checks": checks,
+        "summary": {"total": 2, "passed": 2, "failed": 0},
+        "errors": [],
+        "artifacts": {"wasm": {"sha256": support::digest(b"module")}},
+        "abi": {"hasLiteMarker": true},
+    });
+    assert!(package::assert_verification(&good2, b"module", &abi).is_ok());
+    for bad in [
+        json!({"checks": [], "summary": {"total": 0, "passed": 0, "failed": 0}, "errors": [], "artifacts": {"wasm": {"sha256": support::digest(b"module")}}, "abi": {"hasLiteMarker": true}}),
+        json!({"checks": checks, "summary": {"total": 2, "passed": 1, "failed": 1}, "errors": ["b"], "artifacts": {"wasm": {"sha256": support::digest(b"module")}}, "abi": {"hasLiteMarker": true}}),
+        json!({"checks": [json!({"name":"a","pass":true}), json!({"name":"b","pass":false})], "summary": {"total": 2, "passed": 2, "failed": 0}, "errors": [], "artifacts": {"wasm": {"sha256": support::digest(b"module")}}, "abi": {"hasLiteMarker": true}}),
+    ] {
+        assert!(package::assert_verification(&bad, b"module", &abi).is_err());
+    }
+}
+
+/// Q-01: a declared recipe/anchor digest is a recomputed value, not an unchecked record.
+#[test]
+fn recipe_and_anchor_digests_are_recomputed_and_tampering_is_rejected() {
+    let compat = kit::load_compat().unwrap();
+    let text = fs::read_to_string(kit::resource("compat.toml")).unwrap();
+    assert_eq!(kit::recipe_digest(&text), compat["recipeSha256"].as_str().unwrap());
+    let adapter: Value = serde_json::from_slice(&fs::read(kit::resource("binding/io-adapter.json")).unwrap()).unwrap();
+    let (import, export) = kit::anchor_digests(&adapter).unwrap();
+    assert_eq!(import, compat["anchorImportSha256"].as_str().unwrap());
+    assert_eq!(export, compat["anchorExportSha256"].as_str().unwrap());
+    assert_eq!(
+        import,
+        support::digest(adapter["edits"].as_array().unwrap().iter().find(|e| e["id"] == "import").unwrap()["before"].as_str().unwrap().as_bytes())
+    );
+    // Changing the audited recipe data alone changes the recomputed digest.
+    let changed = text.replace("inputsVersion = \"0.24.6\"", "inputsVersion = \"9.9.9\"");
+    assert_ne!(kit::recipe_digest(&changed), compat["recipeSha256"].as_str().unwrap());
+    let mut bad = adapter.clone();
+    bad["edits"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == "import").unwrap()["before"] = json!("fn other(\n");
+    assert_eq!(kit::anchor_digests(&bad).unwrap().0, support::digest(b"fn other(\n"));
+    assert_ne!(kit::anchor_digests(&bad).unwrap().0, import);
+}
+
+/// Q-02: a report whose WASM hashes are mutually consistent but differ from the real ZIP WASM
+/// must fail; the same failure covers a forged byte length or ABI.
+#[test]
+fn report_must_match_real_wasm_hash_length_and_abi() {
+    let compat = kit::load_compat().unwrap();
+    let wasm = b"real module bytes";
+    let hash = support::digest(wasm);
+    let abi = json!({"interfaceVersion": 1, "engineVersion": 1, "arities": {"engine_render_png": 3}, "externrefTableLength": 1028, "exportCount": 18});
+    let manifest = json!({"source": {"commit": null, "tree": null, "recipeId": "io-bytes-v1"}, "packager": {"kitSha256": compat["kitSha256"], "recipeId": compat["recipeId"], "recipeSha256": compat["recipeSha256"]}});
+    let good = json!({
+        "version": "0.24.6", "head": null, "tree": null,
+        "zip": {"sha256": "zip", "bytes": 1234},
+        "finalWasm": {"sha256": hash, "bytes": wasm.len()},
+        "abi": abi,
+        "source": manifest["source"], "packager": manifest["packager"],
+        "verification": {
+            "checks": [{"name": "a", "pass": true}],
+            "summary": {"total": 1, "passed": 1, "failed": 0}, "errors": [],
+            "artifacts": {"wasm": {"sha256": hash, "bytes": wasm.len()}},
+            "abi": {"hasLiteMarker": true}
+        }
+    });
+    let parts = package::ReportParts { manifest: &manifest, zip_hash: "zip", zip_bytes: 1234, version: "0.24.6", compat: &compat, wasm, abi: &abi };
+    assert!(package::check_report(&parts, &good).is_ok());
+    let forged = "a".repeat(64);
+    let mut self_consistent = good.clone();
+    self_consistent["acceptance"]["sizes"]["final"] = json!({"sha256": forged.clone()});
+    for path in ["/finalWasm/sha256", "/verification/artifacts/wasm/sha256", "/acceptance/sizes/final/sha256"] {
+        let mut node = &mut self_consistent;
+        for seg in path.trim_start_matches('/').split('/') {
+            node = node.get_mut(seg).unwrap();
+        }
+        *node = json!(forged);
+    }
+    let err = package::check_report(&parts, &self_consistent).unwrap_err();
+    assert!(err.contains("final module") || err.contains("package WASM"), "{err}");
+    let mut wrong_len = good.clone();
+    wrong_len["finalWasm"]["bytes"] = json!(wasm.len() + 1);
+    assert!(package::check_report(&parts, &wrong_len).unwrap_err().contains("byte length"));
+    let mut wrong_abi = good.clone();
+    wrong_abi["abi"]["exportCount"] = json!(17);
+    assert!(package::check_report(&parts, &wrong_abi).unwrap_err().contains("report ABI"));
+    let mut wrong_recipe = good.clone();
+    wrong_recipe["packager"]["recipeSha256"] = json!("0".repeat(64));
+    assert!(package::check_report(&parts, &wrong_recipe).unwrap_err().contains("disagrees with manifest"));
+}
+
+#[test]
+fn kit_recipe_and_resources_are_self_consistent() {
+    let compat = kit::load_compat().unwrap();
+    let kit_sha = kit::check_kit(&compat).unwrap();
+    assert_eq!(kit_sha, compat["kitSha256"].as_str().unwrap());
+    assert_eq!(compat["recipeId"], kit::RECIPE_ID);
+    let inputs = compat["inputs"].as_array().unwrap();
+    assert_eq!(inputs.len(), 2);
+    for r in inputs {
+        assert_eq!(r["recipeId"], kit::RECIPE_ID);
+        assert_eq!(r["post"].as_object().unwrap().len(), 4);
+    }
+    // The kit must carry the audited `.cargo/config.toml` bytes: strict report checking
+    // without --source needs them even from a clean cwd with no parent Cargo config.
+    let front = compat["inputs"].as_array().unwrap().iter().find_map(|r| r["front"][".cargo/config.toml"].as_str()).unwrap();
+    assert_eq!(support::digest(&fs::read(kit::resource("binding/cargo-config.toml")).unwrap()), front);
+    // The copied kit carries its own formatting configuration as exact LF bytes. Never
+    // read a file above the kit: an independent copy has no parent project to inherit from.
+    assert_eq!(
+        fs::read(kit::resource("rustfmt.toml")).unwrap(),
+        b"# Same style as the other craft apps (EffectCraft, FilmCraft): wide lines, compact small items.\nmax_width = 160\nuse_small_heuristics = \"Max\"\n"
+    );
+    assert!(kit::KIT_FILES.contains(&"rustfmt.toml"));
+    assert!(kit::KIT_FILES.contains(&"binding/cargo-config.toml"));
+    let sums = fs::read_to_string(kit::resource("fixtures/SHA256SUMS")).unwrap();
+    for line in sums.lines() {
+        let (h, f) = line.split_once("  ").unwrap();
+        assert_eq!(support::digest(&fs::read(kit::resource(&format!("fixtures/{f}"))).unwrap()), h);
+    }
+    let _: Value = kit::tools_spec().unwrap();
+    let _ = kit::kit_dir();
+}
+
+/// Run `git` in `dir` and return its stdout, with stderr in any failure message.
+fn git_bytes(dir: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let out = std::process::Command::new("git").args(["--no-optional-locks", "--no-lazy-fetch", "-C"]).arg(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
+/// Optional `git show <spec>` bytes: an unrelated host's missing blob is not an error.
+fn head_blob(root: &std::path::Path, spec: &str) -> Option<Vec<u8>> {
+    std::process::Command::new("git")
+        .args(["--no-optional-locks", "--no-lazy-fetch", "-C"])
+        .arg(root)
+        .args(["show", spec])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+}
+
+const AUDITED_PRODUCT_BLOBS: &[(&str, &str)] = &[
+    ("crates/io/Cargo.toml", "9a9e68399b1c56cc7b5ebf98639cf0a606486eab543a30a71247818081fdc131"),
+    ("crates/io/src/lib.rs", "907eda471499e07341b80515afa9e9463451bd75de4205fd12dcef2b1ab5d3f1"),
+];
+
+/// The independently audited product identity: these two front-image blobs are recorded in
+/// `compat.toml`'s fork family and are product-only source files, not kit resources or host
+/// lock files. A marker is called on every candidate root with the root's own `head_blob`;
+/// the same conditions decide whether the product-tree assertions must execute.
+fn audited_product_marker(root: &std::path::Path, head: &str, compat: &Value) -> bool {
+    AUDITED_PRODUCT_BLOBS.iter().all(|(path, digest)| {
+        let Ok(family) = compat["inputs"].as_array().ok_or("no input recipes") else {
+            return false;
+        };
+        let recorded = family.iter().any(|r| r["front"][path] == *digest);
+        recorded && head_blob(root, &format!("{head}:{path}")).is_some_and(|data| support::digest(&data) == *digest)
+    })
+}
+
+/// Is `root` really the product tree this kit was built from? An unrelated Git project can
+/// also have `.git`, `Cargo.toml`, `Cargo.lock`, or commit a copy of the kit. Require the Git
+/// top level, a concrete HEAD and the audited six-file front image from HEAD blobs. Only
+/// read-only `git` commands are used.
+fn product_tree(root: &std::path::Path) -> Option<(String, Vec<support::FileItem>)> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let top = String::from_utf8(git_bytes(root, &["rev-parse", "--show-toplevel"])).ok()?;
+    if std::path::Path::new(top.trim()) != support::absolute(root).ok()? {
+        return None;
+    }
+    let head = String::from_utf8(git_bytes(root, &["rev-parse", "HEAD"])).ok()?;
+    let head = head.trim();
+    if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let show = |p: &str| head_blob(root, &format!("{head}:{p}"));
+    let mut items: Vec<support::FileItem> = Vec::new();
+    for p in [".cargo/config.toml", "Cargo.lock", "Cargo.toml", "crates/io/Cargo.toml", "crates/io/src/lib.rs", "rust-toolchain.toml"] {
+        let data = show(p)?;
+        items.push((p.to_string(), data.clone(), support::digest(&data)));
+    }
+    let version = source::toml_version_bytes(&items.iter().find(|(p, _, _)| p == "Cargo.toml")?.1).ok()?;
+    let (six, _) = source::six_sha(&items, &version).ok()?;
+    let compat = kit::load_compat().ok()?;
+    if !compat["inputs"].as_array()?.iter().any(|r| r["sixSha256"] == six) {
+        return None;
+    }
+    Some((version, items))
+}
+
+/// Concrete HEAD of a Git root, or an empty string when there is no top-level `.git` or the
+/// HEAD is not a concrete sha. The marker and the product-tree probe must see the same HEAD.
+fn concrete_head(root: &std::path::Path) -> String {
+    if !root.join(".git").exists() {
+        return String::new();
+    }
+    let head = String::from_utf8_lossy(&git_bytes(root, &["rev-parse", "HEAD"])).trim().to_string();
+    if head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) { head } else { String::new() }
+}
+
+/// Assert the product-tree identity and return its version and six-file front image. The
+/// audited marker requires the assertions to run in the real product tree; every built-in
+/// negative goes through the same marker decision and the same `product_tree` call, so a
+/// regression that returns early cannot pass silently in either direction.
+fn assert_product_tree(root: &std::path::Path, head: &str, compat: &Value) -> Option<(String, Vec<support::FileItem>)> {
+    let product = audited_product_marker(root, head, compat);
+    let recognised = product_tree(root);
+    assert_eq!(product, recognised.is_some(), "the audited product marker and product_tree disagree for {}", root.display());
+    recognised
+}
+
+const FIXTURE_VERSION: &str = "0.24.6";
+
+/// A minimal six-file Git source, built only from the kit's audited Cargo config front image
+/// and small synthetic LF text. No product checkout, host layout, external path or second
+/// `cargo test` is involved. Its version-normalized six-file image is computable, so the
+/// same `plan` code path can be exercised with a recipe entry derived from that image.
+fn fixture_git_source(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fs::create_dir_all(root).unwrap();
+    git_bytes(root, &["init", "-q"]);
+    git_bytes(root, &["config", "user.name", "Portable Kit Test"]);
+    git_bytes(root, &["config", "user.email", "kit-test@example.invalid"]);
+    let files: Vec<(String, Vec<u8>)> = vec![
+        (".cargo/config.toml".into(), fs::read(kit::resource("binding/cargo-config.toml")).unwrap()),
+        ("Cargo.lock".into(), format!("[[package]]\nname = \"fixture-local\"\nversion = \"{FIXTURE_VERSION}\"\n\n[[package]]\nname = \"fixture-registry\"\nversion = \"1.0.0\"\nsource = \"registry+https://example.invalid/index\"\n").into_bytes()),
+        ("Cargo.toml".into(), format!("[workspace.package]\nversion = \"{FIXTURE_VERSION}\"\n").into_bytes()),
+        ("crates/io/Cargo.toml".into(), b"[package]\nname = \"fixture-io\"\n".to_vec()),
+        ("crates/io/src/lib.rs".into(), b"pub fn fixture() {}\n".to_vec()),
+        ("rust-toolchain.toml".into(), b"[toolchain]\nchannel = \"1.100.0\"\n".to_vec()),
+    ];
+    for (p, data) in &files {
+        let dest = root.join(p);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, data).unwrap();
+    }
+    git_bytes(root, &["add", "-A"]);
+    git_bytes(root, &["commit", "-q", "-m", "self-contained front image"]);
+    files
+}
+
+/// A `compat` whose first recipe entry matches the fixture's six-file image. Everything else,
+/// including the kit digest, recipe id and product baselines, stays exactly as audited.
+fn fixture_compat(compat: &Value, items: &[support::FileItem]) -> Value {
+    let (six, _) = source::six_sha(items, FIXTURE_VERSION).unwrap();
+    let mut out = compat.clone();
+    out["inputs"][0]["sixSha256"] = json!(six);
+    let only: Vec<Value> = vec![out["inputs"][0].clone()];
+    out["inputs"] = json!(only);
+    out
+}
+
+fn git_status(root: &std::path::Path) -> Vec<u8> {
+    git_bytes(root, &["status", "--porcelain=v1", "--untracked-files=all"])
+}
+
+/// The Git `--plan` contract: HEAD-tree blobs, not a CRLF-converted worktree or a plain
+/// snapshot, and no source writes. `compat` matches this fixture's audited six-file image.
+fn assert_git_plan_contract(fixture: &std::path::Path, compat: &Value, temp: &std::path::Path) -> Vec<u8> {
+    let (_, _, content, items) = source::git_tree_digest_items(fixture).unwrap();
+    let head_lock = items.iter().find(|(p, _, _)| p == "Cargo.lock").unwrap().1.clone();
+    let fixture_compat = fixture_compat(compat, &items);
+    let before = git_status(fixture);
+    assert!(before.is_empty());
+    let checkout = temp.join("checkout");
+    assert!(std::process::Command::new("git").args(["clone", "-q", "--depth", "1", "--no-checkout"]).arg(fixture).arg(&checkout).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["-C"]).arg(&checkout).args(["config", "core.autocrlf", "true"]).status().unwrap().success());
+    assert!(std::process::Command::new("git").args(["-C"]).arg(&checkout).args(["checkout", "HEAD", "--", "."]).status().unwrap().success());
+    assert!(git_status(&checkout).is_empty(), "CRLF worktree is not a clean checkout");
+    let crlf_lock = fs::read(checkout.join("Cargo.lock")).unwrap();
+    assert!(crlf_lock.windows(2).any(|w| w == b"\r\n"));
+    assert_ne!(crlf_lock, head_lock);
+    let (_, _, crlf_content, crlf_items) = source::git_tree_digest_items(&checkout).unwrap();
+    assert_eq!(crlf_items.iter().find(|(p, _, _)| p == "Cargo.lock").unwrap().1, head_lock);
+    assert_eq!(crlf_content, content);
+    let (six, _) = source::six_sha(&crlf_items, FIXTURE_VERSION).unwrap();
+    let plan = source::plan(&checkout, std::path::Path::new("."), &fixture_compat).unwrap();
+    assert_eq!(plan["kit"], compat["kitSha256"]);
+    assert_eq!(plan["recipeId"], kit::RECIPE_ID);
+    assert_eq!(plan["writes"], json!([]));
+    assert_eq!(plan["publishes"], json!([]));
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["version"], FIXTURE_VERSION);
+    assert_eq!(plan["recipe"]["sixSha256"], six);
+    assert_eq!(plan["source"], json!(checkout.to_string_lossy()));
+    assert_eq!(git_status(&checkout), Vec::<u8>::new());
+    // A dirty Git tree is refused even when its worktree bytes are otherwise readable.
+    fs::write(checkout.join("Cargo.lock"), b"dirty").unwrap();
+    assert!(source::git_tree_digest_items(&checkout).unwrap_err().contains("not clean"));
+    assert!(source::plan(&checkout, std::path::Path::new("."), &fixture_compat).unwrap_err().contains("not clean"));
+    // A plain snapshot keeps its exact on-disk bytes: CRLF bytes are not silently fixed.
+    let snapshot = temp.join("snapshot");
+    for (p, data, _) in &items {
+        let dest = snapshot.join(p);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, if p == "Cargo.lock" { &crlf_lock } else { data }).unwrap();
+    }
+    assert!(source::plan(&snapshot, std::path::Path::new("."), &fixture_compat).is_err(), "a plain snapshot still reads exact worktree bytes");
+    // The same structure at another patch version gives the same normalized image; the real
+    // version and exact LF bytes come from the snapshot, not from the Git HEAD tree.
+    for (p, data, _) in &items {
+        if p == "Cargo.toml" || p == "Cargo.lock" {
+            let text = String::from_utf8(data.clone()).unwrap().replace(&format!("version = \"{FIXTURE_VERSION}\"\n"), "version = \"0.24.7\"\n");
+            fs::write(snapshot.join(p), text).unwrap();
+        }
+    }
+    let snap_plan = source::plan(&snapshot, std::path::Path::new("."), &fixture_compat).unwrap();
+    assert_eq!(snap_plan["version"], "0.24.7");
+    assert_eq!(snap_plan["recipe"]["sixSha256"], six);
+    assert_eq!(git_status(fixture), before, "plan wrote to its Git source");
+    head_lock
+}
+
+/// The portable regression always runs on a self-contained fixture, including an independent
+/// kit copy inside a README-only Git host. No parent checkout is assumed.
+#[test]
+fn git_plan_matches_head_blobs_and_snapshot_plan_keeps_worktree_bytes() {
+    let compat = kit::load_compat().unwrap();
+    let temp = std::env::temp_dir().join(format!("photocraft-lite-plan-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir_all(&temp).unwrap();
+    let host = temp.join("host");
+    fs::create_dir_all(&host).unwrap();
+    git_bytes(&host, &["init", "-q"]);
+    git_bytes(&host, &["config", "user.name", "Portable Kit Test"]);
+    git_bytes(&host, &["config", "user.email", "kit-test@example.invalid"]);
+    fs::write(host.join("README.md"), b"# README-only host\n").unwrap();
+    git_bytes(&host, &["add", "README.md"]);
+    git_bytes(&host, &["commit", "-q", "-m", "README-only host"]);
+    let fixture = host.join("packaging/lite/fixture");
+    let files = fixture_git_source(&fixture);
+    let items: Vec<support::FileItem> = files.iter().map(|(p, d)| (p.clone(), d.clone(), support::digest(d))).collect();
+    assert_eq!(source::six_sha(&items, FIXTURE_VERSION).unwrap().0, fixture_compat(&compat, &items)["inputs"][0]["sixSha256"]);
+    assert!(product_tree(&host).is_none(), "a README-only host is not the product tree");
+    let held = assert_git_plan_contract(&fixture, &compat, &temp);
+    assert_eq!(held, fs::read(fixture.join("Cargo.lock")).unwrap());
+    fs::remove_dir_all(temp).unwrap();
+}
+
+/// The product-tree probe must reject a README-only Git host, an unrelated Rust host with
+/// `Cargo.toml`/`Cargo.lock`, and one that committed a copy of the kit. In the real product
+/// tree the probe succeeds and the product-specific assertions actually execute.
+#[test]
+fn product_tree_probe_rejects_unrelated_git_hosts_and_runs_in_the_product_tree() {
+    let compat = kit::load_compat().unwrap();
+    let temp = std::env::temp_dir().join(format!("photocraft-lite-probe-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir_all(&temp).unwrap();
+    // Graded negatives: no Rust files, a Rust root with an untracked kit, only the root lock
+    // committed, the minimal false-positive pair (root lock plus compat.toml), and two hosts
+    // that committed every kit byte (at the product path and at a different path). Each goes
+    // through the same marker decision and the same product-tree assertion as the real root.
+    for (name, rust_host, commits) in [
+        ("readme", false, &[][..]),
+        ("rust-host", true, &[][..]),
+        ("rust-lock-head", true, &["Cargo.lock"][..]),
+        ("rust-compat-min", true, &["Cargo.lock", "packaging/lite/compat.toml"][..]),
+        ("kit-copy-host", true, &["packaging"][..]),
+        ("kit-copy-tools-host", true, &["tools"][..]),
+    ] {
+        let host = temp.join(name);
+        fs::create_dir_all(&host).unwrap();
+        git_bytes(&host, &["init", "-q"]);
+        git_bytes(&host, &["config", "user.name", "Portable Kit Test"]);
+        git_bytes(&host, &["config", "user.email", "kit-test@example.invalid"]);
+        fs::write(host.join("README.md"), b"# Unrelated host\n").unwrap();
+        if rust_host {
+            fs::write(host.join("Cargo.toml"), b"[workspace.package]\nversion = \"9.9.9\"\n").unwrap();
+            fs::write(host.join("Cargo.lock"), b"[[package]]\nname = \"host\"\nversion = \"9.9.9\"\n").unwrap();
+        }
+        if commits.contains(&"packaging") || commits.contains(&"tools") {
+            let sub = if commits.contains(&"tools") { "tools/lite" } else { "packaging/lite" };
+            for file in kit::KIT_FILES {
+                let dest = host.join(sub).join(file);
+                fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                fs::write(dest, fs::read(kit::resource(file)).unwrap()).unwrap();
+            }
+        }
+        git_bytes(&host, &["add", "-A"]);
+        for spec in commits {
+            if *spec == "packaging" {
+                git_bytes(&host, &["add", "-f", "packaging/lite"]);
+            } else if *spec == "tools" {
+                git_bytes(&host, &["add", "-f", "tools/lite"]);
+            }
+        }
+        git_bytes(&host, &["commit", "-q", "-m", "unrelated host"]);
+        let head = concrete_head(&host);
+        assert!(!audited_product_marker(&host, &head, &compat), "{name} has the audited product blobs");
+        assert!(assert_product_tree(&host, &head, &compat).is_none(), "{name} was mistaken for the product tree");
+    }
+    let root = kit::kit_dir().join("../..");
+    let head = concrete_head(&root);
+    if let Some((version, items)) = assert_product_tree(&root, &head, &compat) {
+        let (six, _) = source::six_sha(&items, &version).unwrap();
+        let before = git_status(&root);
+        // A clean product checkout can actually run `--plan`; a tree with local edits is
+        // expected to be refused, which is the dirty-tree guard rather than a skip.
+        if before.is_empty() {
+            let plan = source::plan(&root, std::path::Path::new("."), &compat).unwrap();
+            assert_eq!(plan["kit"], compat["kitSha256"]);
+            assert_eq!(plan["recipe"]["sixSha256"], six);
+            assert_eq!(plan["version"], version);
+            assert_eq!(plan["writes"], json!([]));
+            assert_eq!(plan["dry_run"], true);
+            eprintln!("product-tree plan assertions executed: {version} / {six}");
+        } else {
+            assert!(source::plan(&root, std::path::Path::new("."), &compat).unwrap_err().contains("not clean"));
+            eprintln!("product-tree dirty-tree assertion executed: {version} / {six}");
+        }
+        assert_eq!(git_status(&root), before, "the probe did not write to the product tree");
+    } else {
+        eprintln!("product-tree-only assertions skipped: {} is not the audited product tree", root.display());
+    }
+    fs::remove_dir_all(temp).unwrap();
+}
+
+/// The private-work-area contract: fresh 16-byte system entropy on every attempt, a hard
+/// failure when entropy fails or the small upper bound is exhausted, and exclusive creation
+/// with cleanup. The entropy function is injectable, so no real system entropy failure is
+/// needed. No product source, machine-specific path or `cargo` recursion is involved.
+#[test]
+fn private_work_area_uses_fresh_entropy_and_bounded_exclusive_attempts() {
+    let temp = std::env::temp_dir().join(format!("photocraft-lite-work-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir_all(&temp).unwrap();
+    let mut entropy_calls = 0;
+    let area = support::private_work_area(&temp, |bytes: &mut [u8]| {
+        entropy_calls += 1;
+        assert_eq!(bytes.len(), 16);
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i + entropy_calls) as u8;
+        }
+        bytes[0] = 200;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(entropy_calls, 1);
+    assert_eq!(area.1.len(), 1);
+    let name = area.0.path().file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.starts_with(&area.1[0]));
+    assert_eq!(name.len(), area.1[0].len());
+    assert_eq!(support::hex(&[0, 1, 15, 16, 255]), "00010f10ff");
+
+    // Entropy failure is a hard failure: no fallback, no directory created.
+    let err = support::private_work_area(&temp, |_| Err("entropy unavailable".into())).unwrap_err();
+    assert!(err.0.contains("entropy unavailable"));
+    assert!(!err.1);
+    assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
+
+    // Pre-create every possible prefix so each attempt is a collision. Each attempt must
+    // take fresh entropy, and the total attempt count is exactly the explicit upper bound.
+    let coll = temp.join("collisions");
+    fs::create_dir_all(&coll).unwrap();
+    let mut seen = Vec::new();
+    let mut calls = 0;
+    let err = support::private_work_area(&coll, |bytes: &mut [u8]| {
+        calls += 1;
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i + calls) as u8;
+        }
+        seen.push(support::hex(bytes));
+        fs::create_dir_all(coll.join(format!(".photocraft-lite-work-{}-", seen.last().unwrap()))).unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(calls, support::WORK_ATTEMPTS);
+    assert_eq!(seen.len(), calls);
+    let unique: std::collections::BTreeSet<_> = seen.iter().collect();
+    assert_eq!(unique.len(), calls, "collisions must take fresh entropy each time");
+    assert!(err.0.contains("exhausted"));
+    assert!(!err.1, "exhaustion must not be swallowed by the system-temp fallback");
+    assert_eq!(fs::read_dir(&coll).unwrap().count(), calls);
+
+    // Concurrent exclusive creation of distinct prefixes leaves no residue after cleanup.
+    let con = temp.join("concurrent");
+    fs::create_dir_all(&con).unwrap();
+    let handles: Vec<_> = (0..8)
+        .map(|n| {
+            let parent = con.clone();
+            std::thread::spawn(move || {
+                let a = support::private_work_area(&parent, move |bytes: &mut [u8]| {
+                    bytes.fill(n);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(a.1.len(), 1);
+                assert!(a.0.path().exists());
+                a.0.path().file_name().unwrap().to_string_lossy().to_string()
+            })
+        })
+        .collect();
+    let names: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), names.len());
+    assert_eq!(fs::read_dir(&con).unwrap().count(), 0, "TempDir cleanup left a residue");
+    // A distinct entropy source gives a distinct prefix, so no hidden single-prefix retry.
+    let one = support::private_work_area(&temp, |bytes: &mut [u8]| {
+        bytes.fill(1);
+        Ok(())
+    })
+    .unwrap();
+    let two = support::private_work_area(&temp, |bytes: &mut [u8]| {
+        bytes.fill(2);
+        Ok(())
+    })
+    .unwrap();
+    assert_ne!(one.1, two.1);
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn build_path_protection_scanner_and_config_are_self_contained() {
+    paths::self_test();
+    let temp = std::env::temp_dir().join(format!("photocraft-lite-paths-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir_all(&temp).unwrap();
+    paths::preflight_self_test(&temp);
+    fs::remove_dir_all(temp).unwrap();
+    assert!(kit::KIT_FILES.contains(&"src/paths.rs"));
+}

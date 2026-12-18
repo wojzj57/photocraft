@@ -1,0 +1,1359 @@
+#!/usr/bin/env python3
+"""Strictly limited GitHub REST adapter for the Fork's future release jobs.
+
+Fork integration-side CI tooling, not a packaging tool and not a general
+GitHub client. It constructs ONLY the literal calls in READ_ENDPOINTS /
+WRITE_ENDPOINTS, maps real REST shapes into the snapshot / ReadView consumed
+by the same frozen `fork_release.py` logic, and never executes candidate,
+artifact, report or fixture code.
+
+Read path: injected `sender` callable, `api.github.com` GETs, bounded Link
+pagination, bounded HTTPS redirects with credentials stripped on a host
+change, chunked artifact downloads to temporary files, and explicit read
+errors (never treated as "not found"). `urllib_sender` is the real sender the
+FUTURE trusted job may inject; no CLI or test in this directory constructs it.
+
+Write path: DEFAULT OFF. `WriteTransport` exists only with an externally
+reviewed `WriteAuthorization` AND a separate write-scoped credential/sender.
+No test switch bypasses it, and the offline rehearsal never calls
+`urllib_sender`. Only two modifying endpoints: POST /releases (draft only)
+and POST /releases/{id}/assets (missing assets only). No publish, patch,
+delete, tag, dispatch, merge, clobber, upload of an inventory/parity carrier
+or any other modifying request exists here. The original publisher stays
+the sole publisher.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re as _re
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from dataclasses import dataclass, field
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+if "fork_release" in sys.modules:
+    fr = sys.modules["fork_release"]
+else:
+    fr = SourceFileLoader("fork_release", str(Path(__file__).with_name("fork_release.py"))).load_module()
+    sys.modules["fork_release"] = fr
+if "receipt" in sys.modules:
+    rc = sys.modules["receipt"]
+else:
+    rc = SourceFileLoader("receipt", str(Path(__file__).with_name("receipt.py"))).load_module()
+    sys.modules["receipt"] = rc
+
+API_ROOT = "https://api.github.com"
+UPLOAD_ROOT = "https://uploads.github.com"
+API_HOSTS = frozenset({"api.github.com", "uploads.github.com"})
+SIGNED_HOSTS = frozenset({"objects.githubusercontent.com"})
+BLOB_HOST_RE = _re.compile(r"^productionresultssa[0-9]+\.blob\.core\.windows\.net$")
+REDIRECT_HOSTS = API_HOSTS | SIGNED_HOSTS
+API_VERSION = "2022-11-28"
+USER_AGENT = "photocraft-fork-release-adapter/1"
+PER_PAGE = "100"
+MAX_REDIRECTS = 3
+MAX_PAGES = 100
+DOWNLOAD_CHUNK = 1024 * 1024
+# A single upload may read at most one bounded asset from disk. No production
+# path aggregates all 31 assets into memory (~4 GB in the real corpus).
+MAX_UPLOAD_READ = 512 * 1024 * 1024
+REPO = "/repos/" + fr.REPOSITORY
+UPSTREAM = "/repos/" + fr.UPSTREAM_REPOSITORY
+
+# An independent, literal specification of the only calls this adapter may
+# construct. The rehearsal and adapter tests assert against this table, not
+# against the offline simulator's own state.
+READ_ENDPOINTS = frozenset({
+    ("GET", "/repos/{repo}"),
+    ("GET", "/repos/{repo}/actions/runs/{run}"),
+    ("GET", "/repos/{repo}/actions/workflows/{workflow}/runs"),
+    ("GET", "/repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs"),
+    ("GET", "/repos/{repo}/actions/runs/{run}/artifacts"),
+    ("GET", "/repos/{repo}/actions/artifacts/{artifact}"),
+    ("GET", "/repos/{repo}/actions/artifacts/{artifact}/zip"),
+    ("GET", "/repos/{repo}/git/commits/{sha}"),
+    ("GET", "/repos/{repo}/git/ref/tags/{tag}"),
+    ("GET", "/repos/{repo}/git/tags/{sha}"),
+    ("GET", "/repos/{repo}/contents/{path}"),
+    ("GET", "/repos/{repo}/releases"),
+    ("GET", "/repos/{repo}/releases/{release}"),
+    ("GET", "/repos/{repo}/releases/{release}/assets"),
+    ("GET", "/repos/{repo}/releases/assets/{asset}"),
+    ("GET", "/repos/upstream/releases/{release}"),
+    ("GET", "/repos/upstream/git/ref/tags/{tag}"),
+    ("GET", "/repos/upstream/git/tags/{sha}"),
+})
+WRITE_ENDPOINTS = frozenset({
+    ("POST", "/repos/{repo}/releases"),
+    ("POST", "/repos/{repo}/releases/{release}/assets"),
+})
+
+
+def _allowed_path(method: str, path: str) -> bool:
+    """Concrete allowlist, expanded only with this module's fixed constants."""
+    r, u = "/repos/" + fr.REPOSITORY, "/repos/" + fr.UPSTREAM_REPOSITORY
+    dec, sha = r"[0-9]+", r"[0-9a-f]{40}"
+    tag, wf, n = r"v[0-9A-Za-z.-]+", r"\.github/workflows/fork-release\.yml", r"[0-9]+"
+    allowed = {
+        "GET": (r, u + r"/releases/" + dec,
+                r + r"/actions/runs/" + dec,
+                r + r"/actions/workflows/" + dec + r"/runs",
+                r + r"/actions/runs/" + dec + r"/attempts/" + n + r"/jobs",
+                r + r"/actions/runs/" + dec + r"/artifacts",
+                r + r"/actions/artifacts/" + dec,
+                r + r"/actions/artifacts/" + dec + r"/zip",
+                r + r"/git/commits/" + sha,
+                r + r"/git/ref/tags/" + tag,
+                r + r"/git/tags/" + sha,
+                r + r"/contents/" + wf,
+                r + r"/releases",
+                r + r"/releases/" + dec,
+                r + r"/releases/" + dec + r"/assets",
+                r + r"/releases/assets/" + dec,
+                u + r"/git/ref/tags/" + tag,
+                u + r"/git/tags/" + sha),
+        "POST": (r + r"/releases", r + r"/releases/" + dec + r"/assets"),
+    }
+    return any(_re.fullmatch(x, path) for x in allowed.get(method, ()))
+
+
+class ApiRefuse(Exception):
+    """An unsafe endpoint, incomplete read, or unauthorised write: stop."""
+
+
+def redact(text: str, secrets=()) -> str:
+    """Remove credentials and URL queries from anything loggable."""
+    out = str(text)
+    for secret in secrets:
+        if secret:
+            out = out.replace(str(secret), "<redacted>")
+    parts = []
+    for token in out.split():
+        if token.startswith("https://") or token.startswith("http://"):
+            p = urllib.parse.urlsplit(token)
+            parts.append(f"{p.scheme}://{p.netloc}{p.path}<query-redacted>")
+        else:
+            parts.append(token)
+    return _re.sub(r"Bearer\s+\S+", "Bearer <redacted>", " ".join(parts))
+
+
+def redacted_url(url: str) -> str:
+    p = urllib.parse.urlsplit(url)
+    return f"{p.scheme}://{p.netloc}{p.path}<query-redacted>"
+
+
+def _version_tuple(v: str) -> tuple:
+    if not fr.SEMVER_RE.fullmatch(v):
+        raise ApiRefuse("invalid SemVer in trusted config")
+    return tuple(int(x) for x in v.split("+")[0].split("-")[0].split("."))
+
+
+def _utc(value: str):
+    return fr._utc(value)
+
+
+@dataclass(frozen=True)
+class Request:
+    method: str
+    url: str
+    headers: tuple
+    body: bytes | None = None
+    purpose: str = ""
+
+
+@dataclass(frozen=True)
+class Response:
+    """A real response is a status, headers and a bounded byte stream."""
+    status: int
+    headers: dict
+    body: object = b""            # bytes (offline) or file-like stream (real)
+    url: str = ""
+
+    def chunks(self, size=DOWNLOAD_CHUNK):
+        b = self.body
+        if b is None:
+            return
+        if isinstance(b, (bytes, bytearray)):
+            for i in range(0, len(b), size):
+                yield bytes(b[i:i + size])
+            return
+        while True:
+            piece = b.read(size)
+            if not piece:
+                break
+            yield piece
+
+    def close(self):
+        b = self.body
+        if b is not None and hasattr(b, "close"):
+            b.close()
+
+
+@dataclass
+class CallLog:
+    """Independent observer: redacted URLs, non-secret headers, and statuses.
+
+    Authorization is replaced by a marker: an observer can still prove that a
+    credential was (or was not) sent, without ever holding its value.
+    """
+    calls: list = field(default_factory=list)
+
+    def record(self, req, resp=None):
+        headers = dict(req.headers)
+        if "Authorization" in headers:
+            headers["Authorization"] = "<bearer-present>"
+        p = urllib.parse.urlsplit(req.url)
+        host = p.hostname
+        # A signed artifact host is logged only by its reviewed host CLASS;
+        # the exact account name and every signature query byte stay out.
+        hidden = host in SIGNED_HOSTS or (host is not None and BLOB_HOST_RE.fullmatch(host))
+        self.calls.append({"method": req.method, "url": redacted_url(req.url),
+                           "host": "<signed-download-host>" if hidden else host,
+                           "path": urllib.parse.urlsplit(req.url).path,
+                           "purpose": req.purpose, "headers": headers,
+                           "body-len": len(req.body or b""),
+                           "status": resp.status if resp else None})
+
+    def methods(self):
+        return [c["method"] for c in self.calls]
+
+    def modifying(self):
+        return [c for c in self.calls if c["method"] != "GET"]
+
+
+@dataclass
+class Client:
+    """Injected sender + one scoped credential. No credential is ever logged."""
+    sender: object
+    credential: object = None       # callable -> opaque token string
+    log: object = None
+    label: str = "read"
+
+    def _token(self):
+        return self.credential() if self.credential else None
+
+    def _secrets(self):
+        t = self._token()
+        return (t,) if t else ()
+
+    def build(self, method, url, purpose, *, body=None, content_type=None, with_auth=True):
+        """Construct ONLY a reviewed endpoint; redirect hosts are GET-only.
+
+        A signed artifact download URL may carry query parameters we do not
+        want to log; such a URL is only reachable through `download_archive`,
+        which builds it with `signed=True` and strips credentials.
+        """
+        p = urllib.parse.urlsplit(url)
+        signed = p.hostname in SIGNED_HOSTS or (
+            p.hostname is not None and BLOB_HOST_RE.fullmatch(p.hostname))
+        if p.scheme != "https" or p.port or p.username or p.password or p.fragment \
+                or p.hostname not in API_HOSTS | REDIRECT_HOSTS and not signed:
+            raise ApiRefuse("untrusted API URL")
+        if not p.path.startswith("/") or "//" in p.path or any(c.isspace() for c in p.path):
+            raise ApiRefuse("untrusted API path")
+        if signed:
+            # Kept verbatim for the real download; never logged, never
+            # re-authenticated, never used for a modifying request.
+            if method != "GET" or body is not None or with_auth:
+                raise ApiRefuse("signed download host is read-only and unauthenticated")
+        elif p.hostname in API_HOSTS:
+            if not _allowed_path(method, p.path):
+                raise ApiRefuse(f"unlisted endpoint: {method} {p.path}")
+            q = urllib.parse.parse_qs(p.query)
+            if set(q) - {"per_page", "page", "status", "ref", "name"}:
+                raise ApiRefuse("untrusted API query")
+        headers = [("Accept", "application/vnd.github+json"),
+                   ("X-GitHub-Api-Version", API_VERSION),
+                   ("User-Agent", USER_AGENT)]
+        token = self._token()
+        if with_auth and token:
+            headers.append(("Authorization", "Bearer " + token))
+        if body is not None:
+            if content_type not in ("application/json", "application/octet-stream"):
+                raise ApiRefuse("untrusted request content type")
+            headers += [("Content-Type", content_type),
+                        ("Content-Length", str(len(body)))]
+        return Request(method, url, tuple(headers), body, purpose)
+
+    def _send(self, req, *, redirects=0):
+        if self.log:
+            self.log.record(req)   # redacted URL / headers only; never a signed query
+        try:
+            resp = self.sender(req)
+        except OSError as e:
+            raise ApiRefuse("network disconnect: " + redact(str(e), self._secrets())) from None
+        except (RuntimeError, ValueError, TypeError, KeyError) as e:
+            raise ApiRefuse("transport failure: " + redact(str(e), self._secrets())) from None
+        if resp.status in (301, 302, 307, 308):
+            if redirects >= MAX_REDIRECTS:
+                resp.close()
+                raise ApiRefuse("too many redirects")
+            # Create/upload never follow a redirect: an unknown write result
+            # must stop all writes, never be replayed against another host.
+            if req.method != "GET" or req.body is not None:
+                resp.close()
+                raise ApiRefuse("redirect on a modifying request: stop")
+            loc = resp.headers.get("Location", "")
+            resp.close()
+            p = urllib.parse.urlsplit(loc)
+            signed = p.hostname in SIGNED_HOSTS or (
+                p.hostname is not None and BLOB_HOST_RE.fullmatch(p.hostname))
+            if p.scheme != "https" or p.port or p.username or p.password or p.fragment \
+                    or "//" in p.path or any(c.isspace() for c in p.path) \
+                    or p.hostname not in REDIRECT_HOSTS and not signed:
+                raise ApiRefuse("redirect to an untrusted host (URL redacted)")
+            # Only a signed artifact download may leave api.github.com. Its
+            # query is NEVER logged; after the first signed hop NO redirect
+            # may add Authorization back, even on the same storage host.
+            if signed and not req.purpose.startswith("artifact-zip"):
+                raise ApiRefuse("signed redirect is not an artifact download")
+            was_signed = urllib.parse.urlsplit(req.url).hostname in SIGNED_HOSTS or (
+                urllib.parse.urlsplit(req.url).hostname is not None and
+                BLOB_HOST_RE.fullmatch(urllib.parse.urlsplit(req.url).hostname))
+            cross_host = p.hostname != urllib.parse.urlsplit(req.url).hostname
+            new = self.build("GET", loc, req.purpose + "-redirect",
+                             with_auth=not cross_host and not was_signed and not signed)
+            return self._send(new, redirects=redirects + 1)
+        return resp
+
+    def json_call(self, method, path_or_url, purpose, *, params=None, body=None,
+                  expect=200, host=API_ROOT):
+        url = (host + path_or_url if path_or_url.startswith("/") else path_or_url)
+        if params:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(sorted(params.items()))
+        req = self.build(method, url, purpose, body=body,
+                         content_type="application/json" if body is not None else None)
+        resp = self._send(req)
+        try:
+            if resp.status != expect:
+                raise ApiRefuse(f"{purpose}: HTTP {resp.status}")
+            try:
+                raw = b"".join(resp.chunks())
+                if not raw:
+                    return {}
+                return fr._json(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, TypeError) as e:
+                raise ApiRefuse(f"{purpose}: malformed response body: "
+                                + redact(str(e), self._secrets())) from None
+        finally:
+            resp.close()
+
+    def get(self, path, purpose, *, params=None):
+        return self.json_call("GET", path, purpose, params=params)
+
+    def pages(self, path, purpose, *, params=None):
+        """Follow Link rel="next" only on the same fixed API path and host."""
+        items, page, url = [], 1, None
+        while True:
+            if page > MAX_PAGES:
+                raise ApiRefuse(f"read-page-{page}: pagination budget exceeded")
+            if url is None:
+                url = API_ROOT + path + "?" + urllib.parse.urlencode(
+                    sorted({"per_page": PER_PAGE, **(params or {})}.items()))
+            req = self.build("GET", url, purpose + f"-page-{page}")
+            resp = self._send(req)
+            try:
+                if resp.status != 200:
+                    raise ApiRefuse(f"read-page-{page}: HTTP {resp.status}")
+                try:
+                    chunk = fr._json(b"".join(resp.chunks()).decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, TypeError) as e:
+                    raise ApiRefuse(f"read-page-{page}: malformed response body: "
+                                    + redact(str(e), self._secrets())) from None
+                key = next((k for k in ("jobs", "artifacts", "workflow_runs")
+                            if isinstance(chunk, dict) and k in chunk), None)
+                rows = chunk[key] if key else chunk
+                if not isinstance(rows, list):
+                    raise ApiRefuse(f"read-page-{page}: unexpected response shape")
+                items.extend(rows)
+                nxt = _next_link(resp.headers.get("Link", ""), path, page)
+            finally:
+                resp.close()
+            if nxt is None:
+                return items
+            url, page = nxt, page + 1
+
+
+def _next_link(header: str, path: str, page: int):
+    if not header:
+        return None
+    found = []
+    for part in header.split(","):
+        m = _LINK_RE.search(part)
+        if m and "next" in m.group(2).lower().split():
+            found.append(m.group(1))
+    if not found:
+        return None
+    if len(found) != 1:
+        raise ApiRefuse(f"read-page-{page}: ambiguous pagination link")
+    url = found[0]
+    p = urllib.parse.urlsplit(url)
+    if p.scheme != "https" or p.hostname != "api.github.com" or p.path != path \
+            or p.username or p.password or p.fragment:
+        raise ApiRefuse(f"read-page-{page}: untrusted pagination link")
+    q = urllib.parse.parse_qs(p.query)
+    if q.get("per_page") != [PER_PAGE] or q.get("page") != [str(page + 1)] \
+            or set(q) - {"per_page", "page", "status", "ref"}:
+        raise ApiRefuse(f"read-page-{page}: untrusted pagination query")
+    return url
+
+
+_LINK_RE = _re.compile(r"<([^>]*)>\s*;\s*rel=\"?([^\";]+)\"?")
+
+
+def urllib_sender(request: Request, *, timeout: float = 20.0) -> Response:
+    """The real sender the FUTURE trusted job may inject. Never used here.
+
+    Automatic urllib redirects are disabled so `_send`'s explicit credential
+    stripping and host allowlist govern every redirect. The body is a bounded
+    file-like stream, never a whole multi-GB archive in memory.
+    """
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    opener = urllib.request.build_opener(NoRedirect())
+    req = urllib.request.Request(request.url, data=request.body,
+                                 headers=dict(request.headers), method=request.method)
+    try:
+        r = opener.open(req, timeout=timeout)
+        return Response(r.status, dict(r.headers), r, r.url)
+    except urllib.error.HTTPError as e:
+        return Response(e.code, dict(e.headers), e, request.url)
+
+
+# ---------------------------------------------------------------------------
+# Read-only mapping: real responses -> the frozen logic's plain snapshot
+# ---------------------------------------------------------------------------
+
+def _deref_tag(client, tag, *, root, purpose="tag-ref"):
+    """Resolve refs/tags/<tag> -> annotated tag -> commit, bounded and typed."""
+    ref = client.get(f"{root}/git/ref/tags/{tag}", purpose)
+    seen = set()
+    obj = ref.get("object") or {}
+    kind, sha = obj.get("type"), str(obj.get("sha", ""))
+    for _ in range(4):
+        if kind == "commit":
+            fr._check_sha(sha)
+            return sha
+        if kind != "tag" or sha in seen or not fr.SHA1_RE.fullmatch(sha):
+            raise ApiRefuse("tag does not dereference to one commit")
+        seen.add(sha)
+        t = client.get(f"{root}/git/tags/{sha}", purpose + "-annotated")
+        obj = t.get("object") or {}
+        kind, sha = obj.get("type"), str(obj.get("sha", ""))
+    raise ApiRefuse("tag dereference loop")
+
+
+def _trailers(message: str) -> dict:
+    """Four exact trailer lines from the read-only commit object; no duplicates."""
+    want = ("Upstream-Release-ID", "Upstream-Tag", "Upstream-Commit", "Fork-Main-Commit")
+    found = {}
+    for line in str(message).splitlines():
+        for key in want:
+            prefix = key + ": "
+            if line.startswith(prefix):
+                if key in found or line != prefix + line[len(prefix):].strip():
+                    raise ApiRefuse(f"duplicate or malformed trailer: {key}")
+                found[key] = line[len(prefix):]
+    if set(found) != set(want):
+        raise ApiRefuse("candidate commit is missing a required trailer")
+    return found
+
+
+def _upstream(client, s) -> dict:
+    u = client.get(f"{UPSTREAM}/releases/{s.upstream_release_id}", "upstream-release")
+    sha = _deref_tag(client, s.tag, root=UPSTREAM, purpose="upstream-tag-ref")
+    return {"id": str(u.get("id")), "draft": u.get("draft"), "tag_name": u.get("tag_name"),
+            "published_at": u.get("published_at"), "prerelease": u.get("prerelease"),
+            "repository": fr.UPSTREAM_REPOSITORY, "tag_commit": sha,
+            "name": u.get("name", ""), "body": u.get("body", "")}
+
+
+def _run(client, s, upstream) -> dict:
+    """Exact run read-back plus explicitly labelled Fork integration facts.
+
+    B1: the real run API has 35 keys and does NOT provide repository_id,
+    head_repository_id, ref_type, tree SHA, workflow SHA, dispatch inputs or
+    trailers. Those come only from the external handoff record (`Source`) and
+    the fixed read-only endpoints listed in TRUSTED_RUN_FIELDS, each with a
+    verified source; a missing or malformed read is an explicit ApiRefuse,
+    never an invented field.
+    """
+    r = client.get(f"{REPO}/actions/runs/{s.run_id}", "run")
+    c = client.get(f"{REPO}/git/commits/{s.source_sha}", "candidate-commit")
+    tree = (c.get("tree") or {}).get("sha")
+    if tree != s.tree_sha:
+        raise ApiRefuse("candidate commit tree differs from the trusted Y")
+    wf = client.get(f"{REPO}/contents/{s.workflow_path}", "workflow-file",
+                    params={"ref": s.source_sha})
+    if wf.get("path") != s.workflow_path or wf.get("sha") != s.workflow_sha:
+        raise ApiRefuse("workflow file SHA differs from the trusted workflow SHA")
+    # repository_id/head_repository_id/head_sha/head_branch come from the
+    # artifact API's real `workflow_run` object (read-only checked with gh).
+    # No inventory self-dependency: the first inventory collection has no
+    # inventory ID yet. Identity comes from the run's real repository objects
+    # and the separately read, already verified Lite artifact's workflow_run.
+    for key, want in (("repository", (s.repository_id, s.repository)),
+                      ("head_repository", (s.repository_id, s.repository))):
+        obj = r.get(key) or {}
+        if str(obj.get("id")) != str(want[0]) or obj.get("full_name") != want[1]:
+            raise ApiRefuse(f"run read-back mismatch on {key}")
+    lite = client.get(f"{REPO}/actions/artifacts/{s.lite_artifact_id}",
+                      "lite-identity-artifact")
+    wr = lite.get("workflow_run") or {}
+    for key, want in (("id", s.run_id), ("repository_id", s.repository_id),
+                      ("head_repository_id", s.repository_id),
+                      ("head_sha", s.source_sha), ("head_branch", s.tag)):
+        if str(wr.get(key)) != str(want):
+            raise ApiRefuse(f"Lite artifact workflow_run read-back mismatch on {key}")
+    out = {
+        "id": str(r.get("id")), "workflow_id": str(r.get("workflow_id")),
+        "path": r.get("path"), "event": r.get("event"),
+        "head_branch": r.get("head_branch"), "head_sha": r.get("head_sha"),
+        "repository_id": str(wr.get("repository_id")),
+        "head_repository_id": str(wr.get("head_repository_id")),
+        "run_attempt": str(r.get("run_attempt")),
+        "triggering_actor": (r.get("triggering_actor") or {}).get("login"),
+        "actor": (r.get("actor") or {}).get("login"),
+        "actor_id": str((r.get("triggering_actor") or {}).get("id", "")),
+        "actor_type": (r.get("triggering_actor") or {}).get("type"),
+        "conclusion": r.get("conclusion"),
+        "status": r.get("status"),
+    }
+    out.update({
+        "upstream_release_id": s.upstream_release_id,  # external handoff record
+        "tree_sha": tree,                              # GET git/commits/{F}
+        "workflow_sha": wf.get("sha"),                 # GET contents/{path}?ref=F
+        "ref_type": s.ref_type,                        # external dispatch record
+        "prerelease": upstream["prerelease"],          # GET upstream release U
+        "trailers": _trailers(c.get("message", "")),   # GET git/commits/{F}
+    })
+    return out
+
+
+TRUSTED_RUN_FIELDS = frozenset({
+    "upstream_release_id", "ref_type", "trailers", "tree_sha", "workflow_sha", "prerelease",
+})
+
+
+def build_snapshot(client, s, *, lite_outputs: dict, write_attempts: int = 1,
+                   provenance: dict | None = None,
+                   task: fr.TaskContext = fr.COMPLETED_RUN_TASK,
+                   trusted_record: dict | None = None) -> dict:
+    """GET-only. `write_attempts` (J) is the REAL run_attempt, not write count.
+
+    `lite_outputs`, `provenance`, `task` and `trusted_record` are Fork
+    integration facts supplied by the fixed call point, never by a candidate
+    artifact or a dispatch input.
+    """
+    if not isinstance(write_attempts, int) or write_attempts < 1 or write_attempts > 20:
+        raise ApiRefuse("write-attempt count J is not a bounded positive integer")
+    upstream = _upstream(client, s)
+    run = _run(client, s, upstream)
+    jobs = []
+    for a in range(1, write_attempts + 1):
+        rows = client.pages(f"{REPO}/actions/runs/{s.run_id}/attempts/{a}/jobs",
+                            "attempt-jobs")
+        for j in rows:
+            # WIRING-26 §2: REST has check_run_url, not job.check_run_id.
+            # Keep the numeric tail so the real `github.job` context can be
+            # compared against a unique check-run role offline.
+            url = j.get("check_run_url") or ""
+            crid = url.rstrip("/").rsplit("/", 1)[-1] if url else ""
+            jobs.append({"id": str(j.get("id")), "run_id": str(j.get("run_id")),
+                         "run_attempt": str(j.get("run_attempt")), "name": j.get("name"),
+                         "conclusion": j.get("conclusion"), "status": j.get("status"),
+                         "check_run_id": str(j.get("check_run_id") or crid),
+                         "check_run_url": j.get("check_run_url"),
+                         "head_sha": j.get("head_sha")})
+    arts = client.pages(f"{REPO}/actions/runs/{s.run_id}/artifacts", "artifacts")
+    artifacts = []
+    for a in arts:
+        wr = a.get("workflow_run") or {}
+        artifacts.append({
+            "id": str(a.get("id")), "name": a.get("name"),
+            "size_in_bytes": a.get("size_in_bytes"), "digest": a.get("digest"),
+            "expired": a.get("expired"), "expires_at": a.get("expires_at"),
+            "workflow_run": {"id": str(wr.get("id")),
+                             "repository_id": str(wr.get("repository_id")),
+                             "head_repository_id": str(wr.get("head_repository_id")),
+                             "head_sha": wr.get("head_sha"),
+                             "head_branch": wr.get("head_branch")},
+        })
+    snap = {"upstream": upstream, "run": run, "jobs": jobs, "artifacts": artifacts,
+            "lite_outputs": dict(lite_outputs), "write_attempt": write_attempts,
+            "trusted_record": trusted_record}
+    if provenance is not None:
+        snap["provenance"] = provenance
+    identity = fr.validate_source(s, snap, task)   # the same frozen production logic
+    if tuple(identity.get("verdicts", ())) != tuple(task.job_set.verdicts):
+        raise ApiRefuse("derived production verdicts are not explicit successes")
+    return snap
+
+
+# ---------------------------------------------------------------------------
+# B2/B3: stream, hash and read back one verified archive at a time
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AssetHandle:
+    """A verified asset's path, size and SHA256, never its whole bytes.
+
+    `read(limit)` is the ONLY way to obtain bytes, has a hard cap, and is
+    used exclusively by the authorized one-asset upload step. There is no
+    "read all handles" convenience method anywhere in this module.
+    """
+    name: str
+    path: Path
+    bytes: int
+    sha256: str
+    max_read: int = MAX_UPLOAD_READ
+
+    def read(self, *, limit: int | None = None) -> bytes:
+        cap = self.max_read if limit is None else min(limit, self.max_read)
+        if not isinstance(cap, int) or cap <= 0:
+            raise ApiRefuse("invalid bounded read limit")
+        if self.bytes > cap:
+            raise ApiRefuse(f"asset exceeds the bounded read limit: {self.name}")
+        with self.path.open("rb") as f:
+            data = f.read(cap + 1)
+        if len(data) != self.bytes or hashlib.sha256(data).hexdigest() != self.sha256:
+            raise ApiRefuse(f"bounded read differs from the verified handle: {self.name}")
+        return data
+
+
+def canonical_fingerprints(handles: dict) -> tuple:
+    """ONE canonical 31-fingerprint set shared by every path (no ZIP dupes)."""
+    names = fr.expected_asset_names  # bound below by the version in the handles
+    versions = {m.group(1) for n in handles
+                if (m := _re.fullmatch(r"photocraft-lite-(.+)\.zip", n))}
+    if len(versions) != 1:
+        raise ApiRefuse("cannot bind the handles to exactly one version")
+    want = names(versions.pop())
+    if tuple(sorted(handles)) != want:
+        raise ApiRefuse("handles are not the reviewed 31-file matrix")
+    rows = []
+    for n in sorted(handles):
+        h = handles[n]
+        path, size, sha = (h.path, h.bytes, h.sha256) if isinstance(h, AssetHandle) else h
+        fr._check_asset_name(n)
+        fr._check_sha256(sha)
+        if not isinstance(size, int) or size <= 0:
+            raise ApiRefuse(f"handle has no positive size: {n}")
+        rows.append({"name": n, "bytes": size, "sha256": sha})
+    return tuple(rows)
+
+
+def sums_bytes_from_handles(handles: dict) -> bytes:
+    """The 31st asset from ALREADY VERIFIED per-asset digests, zero asset reads."""
+    rows = {r["name"]: r["sha256"] for r in canonical_fingerprints(handles)
+            if r["name"] != fr.SHA256SUMS_NAME}
+    return fr.sums_from_fingerprints(rows)
+
+
+def download_archive(client, snapshot, s, name: str, *, workdir: Path) -> tuple[Path, str]:
+    """One bounded ZIP download by real artifact ID; verify REST digest + size.
+
+    The whole 4 GB historical corpus is NEVER in memory: the sender's stream
+    is written to a temporary file while its SHA256 is computed in chunks.
+    Only the 302 -> objects.githubusercontent.com redirect is trusted, and
+    credentials are stripped on that host change by `Client._send`.
+    """
+    found = [a for a in snapshot["artifacts"] if a["name"] == name]
+    if len(found) != 1:
+        raise ApiRefuse("archive name is not unique in REST metadata")
+    a = found[0]
+    if a["expired"] is not False or not a["expires_at"]:
+        raise ApiRefuse("artifact expired")
+    want = str(a["digest"]).removeprefix("sha256:")
+    if not fr.SHA256_RE.fullmatch(want):
+        raise ApiRefuse("artifact digest is not a bare sha256")
+    req = client.build("GET", API_ROOT + f"{REPO}/actions/artifacts/{a['id']}/zip",
+                       "artifact-zip")
+    resp = client._send(req)
+    path = workdir / (str(a["id"]) + ".zip")
+    h, total = hashlib.sha256(), 0
+    try:
+        if resp.status != 200:
+            raise ApiRefuse(f"artifact-zip: HTTP {resp.status}")
+        with path.open("wb") as f:
+            for piece in resp.chunks():
+                total += len(piece)
+                if total > a["size_in_bytes"]:
+                    raise ApiRefuse("downloaded archive exceeds REST size_in_bytes")
+                h.update(piece)
+                f.write(piece)
+        if total != a["size_in_bytes"] or h.hexdigest() != want:
+            raise ApiRefuse("downloaded archive length or outer SHA mismatch")
+    finally:
+        resp.close()
+    return path, want
+
+
+def outer_members(path: Path, *, max_uncompressed: int = 8 * 1024**3) -> dict:
+    """Chunked flat-only central-directory read of one outer Actions ZIP.
+
+    Returns {name: (size, sha256)} for members verified by CRC/length, with
+    each member streamed to a bounded temporary buffer rather than a dict of
+    all 4 GB of bytes. No extraction, no execution of any content.
+    """
+    out = {}
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            infos = zf.infolist()
+            if not infos:
+                raise ApiRefuse("archive has no members")
+            total, seen = 0, set()
+            for i in infos:
+                name = i.filename
+                if not isinstance(name, str) or not name or name != name.strip() \
+                        or "\\" in name or "/" in name or name.startswith(".") \
+                        or ".." in name or "\x00" in name:
+                    raise ApiRefuse(f"unsafe member path: {name!r}")
+                fr._check_asset_name(name)
+                if name in seen or name.lower() in {x.lower() for x in seen}:
+                    raise ApiRefuse(f"duplicate or case-colliding member: {name}")
+                seen.add(name)
+                mode = (i.external_attr >> 16) & 0o170000
+                if i.flag_bits & 0x1 or mode not in (0, 0o100000) or i.is_dir():
+                    raise ApiRefuse(f"special or encrypted ZIP member: {name}")
+                if i.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    raise ApiRefuse(f"unexpected compression for {name}")
+                if i.file_size <= 0 or i.file_size > max_uncompressed:
+                    raise ApiRefuse(f"member size out of bounds: {name}")
+                total += i.file_size
+                if total > max_uncompressed:
+                    raise ApiRefuse("archive exceeds the uncompressed budget")
+                h, size = hashlib.sha256(), 0
+                with zf.open(i, "r") as src:
+                    while True:
+                        piece = src.read(DOWNLOAD_CHUNK)
+                        if not piece:
+                            break
+                        size += len(piece)
+                        h.update(piece)
+                if size != i.file_size:
+                    raise ApiRefuse(f"member length mismatch: {name}")
+                out[name] = (size, h.hexdigest())
+    except ApiRefuse:
+        raise
+    except (zipfile.BadZipFile, OSError, EOFError, ValueError, RuntimeError) as e:
+        raise ApiRefuse(f"invalid Actions archive: {e}") from e
+    return out
+
+
+def stream_asset(zf, info, dest: Path) -> tuple[int, str]:
+    """Stream exactly one verified member to disk; return (size, sha256)."""
+    h, size = hashlib.sha256(), 0
+    with zf.open(info, "r") as src, dest.open("wb") as f:
+        while True:
+            piece = src.read(DOWNLOAD_CHUNK)
+            if not piece:
+                break
+            size += len(piece)
+            h.update(piece)
+            f.write(piece)
+    if size != info.file_size:
+        raise ApiRefuse(f"member length mismatch: {info.filename}")
+    return size, h.hexdigest()
+
+
+def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
+    """The ONE production inventory path: 31 disk handles, never 4 GB in RAM.
+
+    Each carrier is downloaded once by immutable ID, verified by REST digest
+    and streamed member-by-member to a temporary file while its SHA256 is
+    computed. The global sums are produced from those 30 verified digests;
+    no asset bytes are read again. `fr.build_inventory` is a fixture-only
+    in-memory checker used by the offline rehearsal's first pass, never by a
+    real 4 GB writer job.
+    """
+    groups = fr.expected_groups(s.version)
+    lite_name = fr.lite_artifact_name(s.version, s.source_sha, s.run_id, s.run_attempt)
+    inv_name = fr.inventory_artifact_name(s.run_id)
+    par_name = fr.parity_artifact_name(s.run_id)
+    wanted = set(groups) | {lite_name, inv_name, par_name}
+    metas = {}
+    for name in sorted(wanted):
+        metas[name] = [a for a in snapshot["artifacts"] if a["name"] == name]
+        if len(metas[name]) != 1:
+            raise ApiRefuse("archive name is not unique in REST metadata")
+    handles = {}
+    for name in sorted(wanted):
+        path, digest = download_archive(client, snapshot, s, name, workdir=workdir)
+        members = outer_members(path)
+        a = metas[name][0]
+        wr = a["workflow_run"]
+        if digest != str(a["digest"]).removeprefix("sha256:") \
+                or str(wr.get("id")) != s.run_id or wr.get("head_sha") != s.source_sha \
+                or wr.get("head_branch") != s.tag \
+                or str(wr.get("repository_id")) != s.repository_id \
+                or str(wr.get("head_repository_id")) != s.repository_id:
+            raise ApiRefuse(f"artifact {name}: REST or workflow_run mismatch")
+        expect = set(groups[name]) if name in groups else (
+            {f"photocraft-lite-{s.version}.zip", f"photocraft-lite-{s.version}.zip.sha256",
+             "ci-provenance.json", "verification.json"} if name == lite_name else
+            {"parity.json"} if name == par_name else {"plan.json", "SHA256SUMS.txt"})
+        if set(members) != expect:
+            raise ApiRefuse(f"artifact {name}: exact flat member set mismatch")
+        with zipfile.ZipFile(path, "r") as zf:
+            for info in zf.infolist():
+                key = info.filename
+                if name in groups or key in (
+                        f"photocraft-lite-{s.version}.zip",
+                        f"photocraft-lite-{s.version}.zip.sha256"):
+                    dest = workdir / (str(a["id"]) + "-" + key)
+                    size, sha = stream_asset(zf, info, dest)
+                    if size != members[key][0] or sha != members[key][1]:
+                        raise ApiRefuse(f"streamed member differs from its hash: {key}")
+                    if key in handles:
+                        raise ApiRefuse(f"asset streamed twice: {key}")
+                    handles[key] = AssetHandle(key, dest, size, sha)
+        path.unlink()   # the outer ZIP is no longer needed; only verified files stay
+    if tuple(sorted(handles)) != tuple(sorted(set(
+            fr.expected_asset_names(s.version)) - {fr.SHA256SUMS_NAME})):
+        raise ApiRefuse("streamed handles are not the reviewed 30-file matrix")
+    sums = fr.sums_from_fingerprints(
+        {n: h.sha256 for n, h in handles.items()})
+    sums_path = workdir / "SHA256SUMS.txt"
+    sums_path.write_bytes(sums)
+    handles[fr.SHA256SUMS_NAME] = AssetHandle(
+        fr.SHA256SUMS_NAME, sums_path, len(sums), hashlib.sha256(sums).hexdigest())
+    canonical_fingerprints(handles)   # the shared 31-row view, no asset reads
+    return handles
+
+
+def verify_inventory_receipt(client, s, snapshot, *, workdir: Path,
+                             expected_bytes: bytes | None = None,
+                             trusted_parity: dict | None = None,
+                             handles: dict | None = None,
+                             metadata_only: bool = False) -> dict:
+    """Bind the trusted inventory ID + outer SHA to the real carrier bytes.
+
+    B3: the immutable carrier's `plan.json` and `SHA256SUMS.txt` are real
+    downloaded bytes, not a name-only anchor. Its global sums must equal the
+    31st asset; its plan fingerprints must equal the frozen 31-handle set.
+    A complete `carrier-verified` result additionally requires the frozen
+    plan's independent parity evidence and all 31 real DISK handles, from
+    which the six reviewed digests are recomputed again. `metadata_only` is
+    a preliminary metadata read only; it NEVER reports a complete result.
+    """
+    if metadata_only:
+        if trusted_parity is not None or handles is not None:
+            raise ApiRefuse("metadata-only read cannot claim complete evidence")
+    elif not isinstance(trusted_parity, dict) or not isinstance(handles, dict) \
+            or not handles:
+        raise ApiRefuse("inventory receipt needs the trusted parity and 31 real handles")
+    a = client.get(f"{REPO}/actions/artifacts/{s.inventory_id}", "inventory-receipt")
+    if str(a.get("id")) != s.inventory_id \
+            or a.get("name") != fr.inventory_artifact_name(s.run_id) \
+            or a.get("digest") != "sha256:" + s.inventory_outer_sha256:
+        raise ApiRefuse("inventory receipt does not match one real artifact")
+    path, _ = download_archive(client, snapshot, s, a["name"], workdir=workdir)
+    members = outer_members(path)
+    if set(members) != {"plan.json", "SHA256SUMS.txt"}:
+        raise ApiRefuse("inventory carrier has unexpected members")
+    with zipfile.ZipFile(path, "r") as zf:
+        sums_path = workdir / "carrier-SHA256SUMS.txt"
+        stream_asset(zf, next(i for i in zf.infolist() if i.filename == "SHA256SUMS.txt"), sums_path)
+        plan_path = workdir / "carrier-plan.json"
+        stream_asset(zf, next(i for i in zf.infolist() if i.filename == "plan.json"), plan_path)
+    sums_bytes = sums_path.read_bytes()
+    if expected_bytes is not None and sums_bytes != expected_bytes:
+        raise ApiRefuse("inventory carrier sums differ from the frozen 31st asset")
+    plan = fr._json(plan_path.read_text(encoding="utf-8"))
+    rows = plan.get("assets")
+    # B3: bind EVERY carrier row to the reviewed 31-name matrix and to well
+    # formed positive sizes and bare SHA256 digests, not just the row count.
+    if not isinstance(rows, list) or len(rows) != 31 \
+            or tuple(sorted(r.get("name", "") for r in rows)) != \
+            fr.expected_asset_names(s.version) or any(
+                not isinstance(r, dict) or not isinstance(r.get("bytes"), int)
+                or r["bytes"] <= 0 or not fr.SHA256_RE.fullmatch(str(r.get("sha256", "")))
+                for r in rows):
+        raise ApiRefuse("inventory carrier plan is not the reviewed 31-asset matrix")
+    if hashlib.sha256(plan_path.read_bytes()).hexdigest() != s.plan_sha256:
+        raise ApiRefuse("inventory carrier plan bytes differ from the trusted plan SHA")
+    if metadata_only:
+        path.unlink()
+        return {"id": s.inventory_id, "name": a["name"], "digest": a["digest"],
+                "carrier-verified": False, "metadata-only": True,
+                "plan-assets": len(rows), "plan-bytes-sha256": s.plan_sha256,
+                "sums-sha256": hashlib.sha256(sums_bytes).hexdigest()}
+    # The trusted parity is the independently produced frozen plan, never the
+    # carrier's own `plan["parity"]` (which is DATA under verification here).
+    parity = plan.get("parity")
+    if not isinstance(parity, dict) or trusted_parity is parity:
+        raise ApiRefuse("inventory carrier plan is not independent parity evidence")
+    for k in fr.pe.DIGEST_FIELDS:
+        fr._check_sha256(trusted_parity.get(k))
+    # Every handle must be one real, still-intact on-disk file of the reviewed
+    # 31-name matrix; a name-only dict or a stale path cannot vouch for bytes.
+    if canonical_fingerprints(handles) != tuple(
+            sorted(rows, key=lambda r: r["name"])):
+        raise ApiRefuse("streamed handles are not the reviewed 31-file matrix")
+    for n, h in handles.items():
+        if not isinstance(h, AssetHandle) or h.name != n or not h.path.is_file() \
+                or h.path.stat().st_size != h.bytes:
+            raise ApiRefuse(f"streamed handle is not a real file: {n}")
+        digest, size = hashlib.sha256(), 0
+        with h.path.open("rb") as src:
+            while (piece := src.read(DOWNLOAD_CHUNK)):
+                size += len(piece)
+                digest.update(piece)
+        if size != h.bytes or digest.hexdigest() != h.sha256:
+            raise ApiRefuse(f"streamed handle changed on disk: {n}")
+    # Same six reviewed digests, now recomputed from the 31 DISK handles and
+    # compared against the frozen plan's parity evidence, not a self-report.
+    real = _streamed_parity_digests(
+        s, snapshot, workdir, handles,
+        f"photocraft-web-{s.version}.zip",
+        f"photocraft-lite-{s.version}.zip")
+    if any(parity.get(k) != v or trusted_parity.get(k) != v
+           for k, v in real.items()):
+        raise ApiRefuse("streamed parity evidence differs from the frozen plan")
+    path.unlink()
+    return {"id": s.inventory_id, "name": a["name"], "digest": a["digest"],
+            "carrier-verified": True, "plan-assets": len(rows),
+            "parity-evidence-verified": True, "streamed-handles": len(handles),
+            "plan-bytes-sha256": s.plan_sha256,
+            "sums-sha256": hashlib.sha256(sums_bytes).hexdigest()}
+
+
+def _streamed_parity_digests(s, snapshot, workdir: Path, handles: dict,
+                             web_name: str, lite_name: str) -> dict:
+    """Recompute the six reviewed SHA fields from the streamed DISK handles."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "parity_evidence", Path(__file__).with_name("parity_evidence.py"))
+    pe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pe)
+    web, lite = handles[web_name], handles[lite_name]
+    web_outer = next(a["digest"].removeprefix("sha256:")
+                     for a in snapshot["artifacts"] if a["name"] == "release-web")
+    lite_outer = next(a["digest"].removeprefix("sha256:")
+                      for a in snapshot["artifacts"]
+                      if a["name"] == fr.lite_artifact_name(
+                          s.version, s.source_sha, s.run_id, s.run_attempt))
+    web_wasm_sha, _ = pe.web_wasm_from_zip(web.path, s.version, workdir=workdir)
+    lite_wasm_sha = pe.lite_wasm_from_zip(lite.path, s.version)
+    return dict(zip(pe.DIGEST_FIELDS,
+                    (web_outer, lite_outer, web.sha256, lite.sha256,
+                     web_wasm_sha, lite_wasm_sha)))
+
+
+# ---------------------------------------------------------------------------
+# Complete read view; any error is explicit and stops all writes
+# ---------------------------------------------------------------------------
+
+def _release(r) -> dict:
+    # Keep the full real author object (login/id/type), never just a login.
+    # `repository` is a real REST field where present; never hardcode "this
+    # repo" so a wrong-fork check is actually reachable through the adapter.
+    return {"id": str(r.get("id")), "tag_name": r.get("tag_name"),
+            "draft": r.get("draft"), "prerelease": r.get("prerelease"),
+            "author": r.get("author"),
+            "body": r.get("body") or "", "target_commitish": r.get("target_commitish"),
+            "repository": r.get("repository"), "published_at": r.get("published_at")}
+
+
+def _asset(a, release_id: str | None = None) -> dict:
+    # B5/M1: bind every real asset row to the exact Release ID that owns it.
+    out = {"id": str(a.get("id")), "name": a.get("name"), "state": a.get("state"),
+           "size": a.get("size"), "digest": a.get("digest"),
+           "content_type": a.get("content_type")}
+    if release_id is not None:
+        out["release-id"] = release_id
+    return out
+
+
+def read_view(client, s, *, trusted_record: dict | None = None) -> fr.ReadView:
+    """A COMPLETE view. Read/page errors are never turned into absence."""
+    errors = []
+
+    def guarded(label, fn, default):
+        try:
+            return fn()
+        except (ApiRefuse, fr.Refuse, OSError, ValueError, KeyError, TypeError) as e:
+            errors.append(f"{label}: {redact(str(e), client._secrets())}")
+            return default
+
+    releases = guarded("releases", lambda: [_release(r) for r in
+                       client.pages(f"{REPO}/releases", "releases")], [])
+    match = [r for r in releases if r["tag_name"] == s.tag]
+    known = (trusted_record or {}).get("draft-id")
+    did = str(known) if known else (match[0]["id"] if len(match) == 1 else None)
+    by_id = guarded("release-by-id", lambda: _release(
+        client.get(f"{REPO}/releases/{did}", "release-by-id")) if did else None, None)
+    assets = guarded("assets", lambda: [_asset(a, did) for a in
+                     client.pages(f"{REPO}/releases/{did}/assets", "assets")] if did else [], [])
+    upstream_ok = guarded("upstream-recheck", lambda: _upstream(client, s) and True, False)
+    tags_ok = guarded("tag-recheck", lambda:
+                      _deref_tag(client, s.tag, root=REPO, purpose="fork-tag-ref") == s.source_sha,
+                      False)
+    authorization_ok = guarded("authorization-recheck", lambda: _authorization_ok(client, s), False)
+    concurrency_ok = guarded("concurrency-recheck", lambda: _concurrency_ok(client, s), False)
+    return fr.ReadView(releases=releases, assets=assets, release_by_id=by_id,
+                       trusted_record=trusted_record, upstream_ok=upstream_ok,
+                       tags_ok=tags_ok, authorization_ok=authorization_ok,
+                       concurrency_ok=concurrency_ok, read_errors=tuple(errors))
+
+
+def _authorization_ok(client, s) -> bool:
+    """Check the exact repository by ID/full name; NO /user assumption.
+
+    GET /user does not support an installation (GITHUB_TOKEN) token. The
+    original human operator is bound from run.actor / triggering_actor ID,
+    login and type; the draft author is the github-actions[bot] identity,
+    checked against the Release read-back in fork_release._author_ok.
+    """
+    repo = client.get(REPO, "repository")
+    return (str(repo.get("id")) == s.repository_id
+            and repo.get("full_name") == s.repository)
+
+
+def _concurrency_ok(client, s) -> bool:
+    runs = client.pages(f"{REPO}/actions/workflows/{s.workflow_id}/runs",
+                        "concurrency", params={"status": "in_progress"})
+    for r in runs:
+        if str(r.get("id")) != s.run_id and r.get("head_branch") == s.tag:
+            return False
+    return True
+
+
+@dataclass(frozen=True)
+class AttemptStore:
+    """Abstract durable create-attempt contract for the external handoff record.
+
+    This is deliberately NOT a new service, credential, permission or GitHub
+    API field: the implementation must be supplied by the separately reviewed
+    trusted writer job from its existing externally reviewed handoff record.
+    A temporary disk file / in-process dict is NOT cross-attempt persistence;
+    only `persistent=True` implementations may gate a create intent. Local
+    test doubles are isolated from the production store and never enable it.
+    """
+    persistent: bool = False
+
+    def confirm(self, record: dict) -> dict:
+        raise NotImplementedError("no durable create-attempt store was supplied")
+
+    def complete(self, record: dict, result: dict) -> None:
+        raise NotImplementedError("no durable create-attempt store was supplied")
+
+
+def _attempt_record(s, marker: str) -> dict:
+    """The exact, externally reviewed fields bound to this frozen plan."""
+    return {"kind": "create-attempt", "R": s.run_id, "B": s.run_attempt,
+            "U": s.upstream_release_id, "tag": s.tag, "F": s.source_sha,
+            "workflow-path": s.workflow_path, "workflow-sha": s.workflow_sha,
+            "workflow-id": s.workflow_id, "repository": s.repository,
+            "repository-id": s.repository_id,
+            "inventory-id": s.inventory_id,
+            "inventory-outer-sha256": s.inventory_outer_sha256,
+            "plan-sha256": s.plan_sha256, "sums-sha256": s.sums_sha256,
+            "marker": marker}
+
+
+def _attempt_record_ok(s, rec: dict) -> bool:
+    """A confirmed record may only ADD `create-attempted: True` to the plan."""
+    return (isinstance(rec, dict)
+            and {k: v for k, v in rec.items() if k != "create-attempted"}
+            == _attempt_record(s, fr.marker(s)))
+
+
+
+class ReadTransport:
+    """`apply_draft_plan` recheck transport: GET-only, no write entry."""
+
+    def __init__(self, client, s, *, trusted_record=None):
+        self.client, self.s = client, s
+        self.trusted_record = trusted_record
+        self.views = []
+        self.writes = []   # dry-run guard reads this; a GET-only adapter never appends
+
+    def read(self, kind, key=None):
+        if kind != "state":
+            return fr.ReadResult(False, error=f"unsupported read kind: {kind}")
+        view = read_view(self.client, self.s, trusted_record=self.trusted_record)
+        self.views.append(view)
+        if view.read_errors or not (view.upstream_ok and view.tags_ok and
+                                   view.authorization_ok and view.concurrency_ok):
+            return fr.ReadResult(False, error="; ".join(view.read_errors) or "recheck failed")
+        return fr.ReadResult(True, value=view)
+
+    def write(self, kind, payload=None):
+        raise ApiRefuse("read-only adapter has no write entry")
+
+
+# ---------------------------------------------------------------------------
+# Authorization boundary for the future trusted write job (default OFF)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class WriteAuthorization:
+    """External, reviewed Fork configuration. This module cannot enable it.
+
+    `enabled_since` is the approved UTC lower bound; `excluded_history` holds
+    the historical tags/IDs; `writer_commit` and the file digests pin the
+    reviewed writer bytes; `trusted_record` is the publisher's handoff record.
+    The enable-after-new-version restriction, the expected operator and the
+    writer's fixed commit all live here, on the Fork integration side, never
+    in Lite packaging. There is no `enabled`, `test` or `dry_run` field.
+    """
+    repository: str
+    repository_id: str
+    actor: str
+    tag: str
+    version: str
+    enabled_since: str
+    excluded_history: tuple
+    writer_commit: str
+    writer_logic_sha256: str
+    writer_adapter_sha256: str
+    trusted_record: dict
+    writer_evidence_sha256: str = ""
+
+
+def _file_sha(name: str) -> str:
+    return hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest()
+
+
+def check_authorization(s, auth: WriteAuthorization, *, client) -> None:
+    """Fail closed. No `enabled`, `test` or `dry-run` switch can bypass this.
+
+    B1/A5: `client` is REQUIRED and the upstream `published_at` from the real
+    API is the only enable-time source. There is no `client=None` fallback to
+    a self-reported `Source.published_at`.
+    """
+    if not isinstance(auth, WriteAuthorization):
+        raise ApiRefuse("write authorization was not supplied externally")
+    if client is None or not isinstance(client, Client):
+        raise ApiRefuse("no real read client for the authorization read-back")
+    if (s.repository, s.repository_id, s.actor, s.tag, s.version) != (
+            auth.repository, auth.repository_id, auth.actor, auth.tag, auth.version):
+        raise ApiRefuse("trusted config does not match this candidate")
+    if s.enabled_since != auth.enabled_since or set(s.excluded_history) != set(auth.excluded_history):
+        raise ApiRefuse("trusted enable bound or historical exclusion differs")
+    published = _upstream(client, s)["published_at"]
+    if _utc(published) <= _utc(auth.enabled_since):
+        raise ApiRefuse("candidate is not strictly after the approved enable time")
+    if _version_tuple(s.version) <= (0, 24, 6):
+        raise ApiRefuse("only a new version after the approved enable time is in scope")
+    if not fr.SHA1_RE.fullmatch(auth.writer_commit) or not isinstance(auth.trusted_record, dict):
+        raise ApiRefuse("trusted writer commit or handoff record is invalid")
+    if _file_sha("fork_release.py") != auth.writer_logic_sha256 \
+            or _file_sha("github_api.py") != auth.writer_adapter_sha256 \
+            or _file_sha("parity_evidence.py") != auth.writer_evidence_sha256:
+        raise ApiRefuse("writer file bytes differ from the reviewed digests")
+    if auth.trusted_record.get("published") is True:
+        raise ApiRefuse("publisher record says this release is already published")
+    # The writer's fixed commit must not be F or a descendant of F: walk a
+    # bounded parent chain from the writer commit and refuse if F appears.
+    # Only read-only git/commits GETs, no invented GitHub fields.
+    sha, seen = auth.writer_commit, set()
+    for _ in range(8):
+        if sha in seen or not fr.SHA1_RE.fullmatch(sha):
+            raise ApiRefuse("trusted writer commit has a malformed ancestor chain")
+        seen.add(sha)
+        c = client.get(f"{REPO}/git/commits/{sha}", "writer-commit")
+        if str(c.get("sha")) != sha:
+            raise ApiRefuse("trusted writer commit read-back mismatch")
+        if sha == s.source_sha:
+            raise ApiRefuse("trusted writer commit is in the candidate's history")
+        parents = [str(p.get("sha")) for p in (c.get("parents") or [])]
+        if not parents:
+            break
+        sha = parents[0]
+
+
+def _safe_error(e, client) -> str:
+    return "write result unknown: " + redact(str(e), client._secrets())
+
+
+def _body(s, upstream, flag: str) -> str:
+    if not isinstance(flag, str) or flag.count(fr.MARKER_PREFIX) != 1:
+        raise ApiRefuse("create intent has no unique draft marker")
+    body = (f"{upstream.get('name') or s.tag}\n\n"
+            f"Upstream: {fr.UPSTREAM_REPOSITORY} {s.tag} ({s.upstream_commit})\n"
+            f"Fork candidate: {s.source_sha}\n"
+            f"Production run: {s.run_id}/{s.run_attempt}\n"
+            f"Reviewed writer: fixed commit and file digests\n"
+            f"{flag}\n")
+    if body.count(fr.MARKER_PREFIX) != 1:
+        raise ApiRefuse("draft body marker is not unique")
+    return body
+
+
+class WriteTransport(ReadTransport):
+    """The strictly limited HTTP write entry. Requires explicit authorization."""
+
+    def __init__(self, read_client, write_client, s, auth, expected, receipt,
+                 *, trusted_record=None):
+        check_authorization(s, auth, client=read_client)
+        super().__init__(read_client, s, trusted_record=trusted_record or auth.trusted_record)
+        self.read_client = read_client
+        receipt.bind(s, expected)   # A1: no self-consistent alternate byte set
+        if tuple(sorted(expected)) != fr.expected_asset_names(s.version):
+            raise ApiRefuse("expected bytes are not the reviewed 31-file matrix")
+        if write_client is read_client or not isinstance(write_client, Client) \
+                or write_client.credential is read_client.credential:
+            raise ApiRefuse("write transport needs a separate write-scoped client")
+        if receipt is None or not isinstance(receipt, rc.Receipt):
+            raise ApiRefuse("write transport requires the externally reviewed Receipt")
+        self.write_client, self.auth, self.expected = write_client, auth, expected
+        rec = auth.trusted_record
+        self.draft_id = str(rec["draft-id"]) if rec.get("draft-id") else None
+        self.persist = None
+        self.upstream = _upstream(read_client, s)
+        self.attempt_store = AttemptStore()   # DEFAULT: no durable store, keep OFF
+
+    def read(self, kind, key=None):
+        res = super().read(kind, key)
+        if res.ok:
+            m = [r for r in res.value.releases if r["tag_name"] == self.s.tag]
+            if len(m) == 1:
+                self.draft_id = m[0]["id"]
+        return res
+
+    def write(self, kind, payload=None):
+        check_authorization(self.s, self.auth, client=self.read_client)
+        if not isinstance(payload, dict) or not isinstance(kind, str):
+            return fr.ReadResult(False, error="write result unknown: malformed intent")
+        what = payload.get("kind")
+        if what == "create-draft":
+            return self._create(payload)
+        if what == "upload":
+            return self._upload(payload)
+        return fr.ReadResult(False, error=f"write result unknown: unsupported kind {what}")
+
+    def set_attempt_store(self, store: AttemptStore, *, offline_test_double=False):
+        """The trusted writer job supplies its own durable handoff store.
+
+        `offline_test_double=True` is reachable ONLY from the offline
+        rehearsal module's isolated FileAttemptStore; no CLI flag, dispatch
+        input or candidate artifact can enable it.
+        """
+        if not isinstance(store, AttemptStore) or not store.persistent:
+            raise ApiRefuse("a temporary or in-process store cannot gate a create")
+        if store.__class__.__name__ == "FileAttemptStore" and not offline_test_double:
+            raise ApiRefuse("an offline test double is not durable handoff storage")
+        self.attempt_store = store
+
+    def _create(self, intent):
+        if self.draft_id is not None:
+            return fr.ReadResult(False, error="write result unknown: draft already known")
+        for k, want in (("tag", self.s.tag), ("target_commitish", self.s.source_sha)):
+            if intent.get(k) != want:
+                return fr.ReadResult(False, error=f"write result unknown: {k} mismatch")
+        if intent.get("draft") is not True or intent.get("prerelease") is not self.s.prerelease:
+            return fr.ReadResult(False, error="write result unknown: not a draft")
+        try:
+            # Contract: BEFORE sending POST, a RELIABLE external store must
+            # confirm an attempt record bound to this exact plan/attempt. A
+            # lost response can then be recovered read-only; without one the
+            # create intent is never sent (keep the writer OFF).
+            rec = _attempt_record(self.s, intent["body-flag"])
+            if not self.attempt_store.persistent:
+                raise ApiRefuse("no reliable create-attempt persistence: writer stays OFF")
+            confirmed = self.attempt_store.confirm(rec)
+            if not _attempt_record_ok(self.s, confirmed) or \
+                    not isinstance(confirmed, dict) or \
+                    confirmed.get("create-attempted") is not True:
+                raise ApiRefuse("create attempt was not durably confirmed for this plan")
+            body = _body(self.s, self.upstream, intent["body-flag"])
+            payload = json.dumps({"tag_name": self.s.tag,
+                                  "target_commitish": self.s.source_sha,
+                                  "draft": True, "prerelease": self.s.prerelease,
+                                  "name": self.upstream.get("name") or self.s.tag,
+                                  "body": body}, sort_keys=True).encode("utf-8")
+            r = self.write_client.json_call("POST", REPO + "/releases", "create-draft",
+                                            body=payload, expect=201)
+            did = str(r.get("id", ""))
+            fr._check_decimal(did)
+            if r.get("draft") is not True or r.get("tag_name") != self.s.tag \
+                    or not fr._author_ok(r.get("author")) \
+                    or fr.MARKER_PREFIX not in (r.get("body") or ""):
+                raise ApiRefuse("create response does not match the draft intent")
+            back = self.read_client.get(f"{REPO}/releases/{did}", "create-readback")
+            if str(back.get("id")) != did or back.get("draft") is not True \
+                    or not fr._author_ok(back.get("author")) \
+                    or intent["body-flag"] not in (back.get("body") or ""):
+                raise ApiRefuse("create read-back differs from the response")
+            self.draft_id = did
+            # A4/B2: persist the confirmed ID to the external handoff record
+            # immediately, BEFORE any upload, so a lost response can recover
+            # by ID instead of adopting an unknown draft.
+            self.persist = {"kind": "handoff-record", "draft-id": did,
+                            "R": self.s.run_id, "B": self.s.run_attempt,
+                            "inventory-id": self.s.inventory_id,
+                            "plan-sha256": self.s.plan_sha256,
+                            "sums-sha256": self.s.sums_sha256}
+            self.trusted_record.update(self.persist)
+            self.attempt_store.complete(confirmed, {"draft-id": did, "status": "confirmed"})
+            return fr.ReadResult(True, value={"draft-id": did, "persist": self.persist})
+        except (ApiRefuse, fr.Refuse, OSError, ValueError, KeyError, TypeError) as e:
+            # The attempt record is deliberately NOT cleared: recovery after a
+            # lost response must be able to discover the ID read-only.
+            return fr.ReadResult(False, error=_safe_error(e, self.write_client))
+
+    def _upload(self, intent):
+        did = self.draft_id
+        if did is None or not fr.DECIMAL_RE.fullmatch(str(did)):
+            return fr.ReadResult(False, error="write result unknown: no confirmed draft ID")
+        name = intent.get("name")
+        try:
+            fr._check_asset_name(name)
+            h = self.expected[name]
+            want = fr._handle_fingerprint(name, h)
+            data = (h.read(limit=want["bytes"]) if isinstance(h, AssetHandle)
+                    else h)
+            if want != {"name": intent.get("name"), "bytes": intent.get("bytes"),
+                        "sha256": intent.get("sha256")}:
+                raise ApiRefuse("upload intent does not match the verified bytes")
+            quoted = urllib.parse.quote(name, safe="")
+            url = (UPLOAD_ROOT + f"{REPO}/releases/{did}/assets?name={quoted}")
+            req = self.write_client.build("POST", url, "upload-asset", body=data,
+                                          content_type="application/octet-stream")
+            resp = self.write_client._send(req)
+            try:
+                if resp.status != 201:
+                    raise ApiRefuse(f"upload: HTTP {resp.status}")
+                try:
+                    a = fr._json(b"".join(resp.chunks()).decode("utf-8"))
+                except (UnicodeDecodeError, ValueError, TypeError) as e:
+                    raise ApiRefuse("upload: malformed response body: "
+                                    + redact(str(e), self.write_client._secrets())) from None
+            finally:
+                resp.close()
+            aid = str(a.get("id", ""))
+            fr._check_decimal(aid)
+            if a.get("name") != name or a.get("state") != "uploaded" \
+                    or a.get("size") != want["bytes"] \
+                    or (a.get("digest") is not None
+                        and a.get("digest") != "sha256:" + want["sha256"]):
+                raise ApiRefuse("upload response does not match the asset intent")
+            # WIRING-26 §4: a single asset is GET /releases/assets/{A}; the
+            # /releases/{D}/assets/{A} shape is a real 404. Ownership of A by
+            # D must first be proven from D's own fully paged asset list.
+            owned = [x for x in self.read_client.pages(
+                f"{REPO}/releases/{did}/assets", "upload-ownership")
+                if str(x.get("id")) == aid]
+            if len(owned) != 1 or owned[0].get("name") != name \
+                    or owned[0].get("size") != want["bytes"] \
+                    or owned[0].get("digest") != "sha256:" + want["sha256"]:
+                raise ApiRefuse("uploaded asset is not owned by the target draft")
+            back = self.read_client.get(f"{REPO}/releases/assets/{aid}", "upload-readback")
+            if str(back.get("id")) != aid or back.get("name") != name \
+                    or back.get("state") != "uploaded" or back.get("size") != want["bytes"] \
+                    or back.get("digest") != "sha256:" + want["sha256"]:
+                raise ApiRefuse("upload read-back differs from the response")
+            return fr.ReadResult(True, value={"asset-id": aid})
+        except (ApiRefuse, fr.Refuse, OSError, ValueError, KeyError, TypeError) as e:
+            return fr.ReadResult(False, error=_safe_error(e, self.write_client))
