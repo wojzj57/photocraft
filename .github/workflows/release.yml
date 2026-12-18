@@ -48,7 +48,8 @@ jobs:
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/release.yml@main
     with:
-      dry-run: ${{ github.event_name == 'schedule' }}
+      # The fork never runs the shared macOS/release path: only dry-run is allowed.
+      dry-run: ${{ github.repository == 'wojzj57/photocraft' || github.event_name == 'schedule' }}
       # Build and sign the Flatpak OCI layout, but push it only from the flatpak-oci job below.
       stage-flatpak-oci: true
       app-name: photocraft
