@@ -1,115 +1,179 @@
 use super::*;
+use photocraft_color::{ColorMode, PixelFormat, SampleType};
 use photocraft_doc::LayerMask;
 use photocraft_doc::vector::{Knot, Path, Subpath, VectorMask};
+use photocraft_rgb8::masks::cache::FORMAT;
+use photocraft_rgb8::rectangles::{Rectangles, group_mask_in};
+use photocraft_vector::feather::path_area;
+use std::sync::Arc;
 
-fn pending(c: &Mutex<Cache>, k: u64) -> Arc<OnceLock<Surface>> {
-    match lookup(c, k) {
-        CachedMask::Pending(slot, _) => slot,
-        CachedMask::Hit(_) => panic!("expected a cold mask"),
+fn masked_group(path: Path) -> photocraft_doc::Document {
+    let mut doc = photocraft_doc::Document::new("edges", photocraft_geom::Size::new(143, 139), ColorMode::Rgb, SampleType::U8);
+    let mut paint = Layer::raster("opaque", doc.pixel_format());
+    paint.surface_mut().unwrap().fill_rect(doc.bounds(), &[1.0; 4]);
+    let mut group = Layer::group("cutout", vec![paint]);
+    group.vector_mask = Some(VectorMask::new(path));
+    doc.layers.push(group);
+    doc
+}
+
+#[test]
+fn group_mask_rounds_each_axis_before_multiplying_at_corners() {
+    // Just below half a pixel on both axes. Both counts reach a half-cell
+    // at five fractional bits, whereas rounding directly would round down.
+    let phase = 0.5 - 1.0 / 2048.0;
+    let (l, t, r, b) = (3.0 + phase, 5.0 + phase, 133.25, 132.75);
+    let doc = masked_group(Path::new(vec![Subpath::polygon(&[(r, b), (r, t), (l, t), (l, b)])]));
+    let full = crate::flatten(&doc);
+    for (x, cols) in [(3, 8), (4, 17), (133, 4), (134, 0)] {
+        for (y, rows) in [(5, 7), (6, 15), (132, 11), (133, 0)] {
+            assert_eq!(full.get(x, y)[3], (cols * rows) as f32 / 255.0, "at {x},{y}");
+        }
+    }
+    let group = &doc.layers[0];
+    let canvas = doc.bounds();
+    let alpha: Vec<_> = full.px.iter().map(|p| (p[3] * 255.0).round() as u8).collect();
+    let bytes = |surface: Surface| surface.read_region(canvas).iter().map(|v| (v * 255.0).round() as u8).collect::<Vec<_>>();
+    let legacy = bytes(combined_mask(group, canvas).unwrap());
+    assert_ne!(legacy, alpha);
+    let surface = group_mask_in(&doc, group, false, path_area).unwrap();
+    let warm = group_mask_in(&doc, group, false, path_area).unwrap();
+    assert!(surface.tiles().zip(warm.tiles()).all(|((_, a), (_, b))| Arc::ptr_eq(a, b)));
+    assert_eq!(bytes(surface), alpha);
+    let rects = Rectangles::new(&group.vector_mask.as_ref().unwrap().path).unwrap();
+    assert_eq!(bytes(rects.surface(canvas, 64 * 64 * 12)), alpha);
+    assert_eq!(bytes(combined_mask(group, canvas).unwrap()), legacy);
+    assert_eq!(crate::render_tiled(&doc, canvas, 13), full);
+    let mut bands = Vec::new();
+    crate::render_bands(&doc, canvas, 7, |band| {
+        bands.extend(band.into_px());
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(bands, full.px);
+    for crop in [Rect::new(3, 5, 4, 119), Rect::new(130, 132, 142, 133), Rect::new(6, 7, 133, 129), Rect::EMPTY] {
+        let part = crate::render_layer_in(&doc, group, crop);
+        for y in crop.y0..crop.y1 {
+            for x in crop.x0..crop.x1 {
+                assert_eq!(part.get(x, y), full.get(x, y));
+            }
+        }
     }
 }
 
-/// A built mask (and no pixel-mask input), as `finish_mask`'s build returns it.
-fn test_surface() -> (Surface, Option<Surface>) {
-    let mut surface = Surface::new(FORMAT);
-    surface.fill_rect(Rect::new(0, 0, 2, 2), &[0.5]);
-    (surface, None)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn cold_callers_share_one_build_without_retaining_a_second_cache() {
-    use std::sync::Barrier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let c = Mutex::new(Cache::default());
-    // Acquire all callers' slots before allowing any builder to finish.
-    let slots: Vec<_> = (0..8).map(|_| pending(&c, 7)).collect();
-    assert!(slots.iter().all(|slot| Arc::ptr_eq(slot, &slots[0])));
-    let barrier = Barrier::new(slots.len());
-    let builds = AtomicUsize::new(0);
-    let outputs = std::thread::scope(|scope| {
-        let handles: Vec<_> = slots
-            .iter()
-            .map(|slot| {
-                let (c, barrier, builds) = (&c, &barrier, &builds);
-                scope.spawn(move || {
-                    barrier.wait();
-                    finish_mask(c, 7, slot, 0, || {
-                        builds.fetch_add(1, Ordering::SeqCst);
-                        test_surface()
-                    })
-                })
-            })
-            .collect();
-        handles.into_iter().map(|handle| handle.join().unwrap()).collect::<Vec<_>>()
-    });
-    assert_eq!(builds.load(Ordering::SeqCst), 1);
-    assert!(outputs.iter().all(|surface| Arc::ptr_eq(surface.tiles().next().unwrap().1, outputs[0].tiles().next().unwrap().1)));
-
-    // Evicting the retained result cannot make existing callers build again.
-    c.lock().unwrap().map.clear();
-    let again = finish_mask(&c, 7, &slots[0], 0, || panic!("rebuilt an active slot"));
-    assert!(Arc::ptr_eq(again.tiles().next().unwrap().1, outputs[0].tiles().next().unwrap().1));
-    drop(slots);
-    let next = pending(&c, 8);
-    assert_eq!(c.lock().unwrap().in_flight.len(), 1);
-    drop(next);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn distinct_keys_build_while_another_key_is_paused() {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    let c = Mutex::new(Cache::default());
-    let (started_tx, started_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let (second_tx, second_rx) = mpsc::channel();
-    std::thread::scope(|scope| {
-        let c = &c;
-        let first = scope.spawn(move || {
-            cached_mask(c, 1, || {
-                started_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-                test_surface()
-            })
-        });
-        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let second = scope.spawn(move || {
-            let surface = cached_mask(c, 2, test_surface);
-            second_tx.send(surface.sample_channel(0, 0, 0)).unwrap();
-        });
-        assert!((second_rx.recv_timeout(Duration::from_secs(5)).unwrap() - 0.5).abs() <= 1.0 / f32::from(u16::MAX));
-        release_tx.send(()).unwrap();
-        first.join().unwrap();
-        second.join().unwrap();
-    });
+fn group_mask_uses_document_coordinates_and_rejects_the_whole_ambiguous_path() {
+    use photocraft_doc::{FillRule, PathOp};
+    use photocraft_geom::Affine;
+    let rect = |x, r| Subpath::polygon(&[(x, -2.5), (r, -2.5), (r, 4.75), (x, 4.75)]);
+    let path = Path::new(vec![rect(-4.5, 2.25), rect(3.5, 7.75)]);
+    let area = Rect::new(-5, -3, 10, 6);
+    let values = Rectangles::new(&path).unwrap().render(area);
+    assert_eq!(values[0], (8 * 7) as f32 / 255.0);
+    assert_eq!(values[8], values[0]);
+    let shifted = path.transform(&Affine::translate(32.0, 13.0));
+    assert_eq!(Rectangles::new(&shifted).unwrap().render(area.translate(32, 13)), values);
+    // Across the rounding threshold these two edited edges differ by a
+    // fraction of one f32 ulp at this location.
+    let threshold = 8192.0 + (3.5 - 1.0 / 64.0) / 17.0;
+    for (delta, count) in [(-1e-8, 3), (1e-8, 4)] {
+        let path = Path::new(vec![rect(8190.0, threshold + delta)]);
+        let coverage = Rectangles::new(&path).unwrap().render(Rect::new(8192, 0, 8193, 1));
+        assert_eq!(coverage, [(count * 15) as f32 / 255.0]);
+    }
+    let mut doc = masked_group(path);
+    let sample = Rect::new(2, 1, 3, 2);
+    let mut curved = rect(3.5, 7.75);
+    curved.knots[1].in_ctrl.x -= 0.001;
+    let mut slanted = rect(3.5, 7.75);
+    slanted.knots[1] = Knot::corner(7.75, -2.500_001);
+    let mut open = rect(3.5, 7.75);
+    open.closed = false;
+    let mut cases = vec![curved, slanted, open, rect(1.5, 5.0), rect(2.75, 6.0), rect(5.1, 5.9), rect(5.5, 5.5)];
+    cases.extend([PathOp::Join, PathOp::Subtract, PathOp::Intersect, PathOp::Exclude].map(|op| rect(3.5, 7.75).with_op(op)));
+    for other in cases {
+        doc.layers[0].vector_mask.as_mut().unwrap().path.subpaths[1] = other;
+        let group = &doc.layers[0];
+        let old = photocraft_vector::vector_mask_values(group.vector_mask.as_ref().unwrap(), sample);
+        assert_eq!(crate::render(&doc, sample).px[0][3], old[0]);
+        assert!(group_mask_in(&doc, group, false, path_area).is_none());
+    }
+    for path in [
+        Path { fill_rule: FillRule::EvenOdd, ..Path::new(vec![rect(-4.5, 2.25)]) },
+        Path { inverted: true, ..Path::new(vec![rect(-4.5, 2.25)]) },
+        Path::new(vec![rect(-4.5, f64::INFINITY)]),
+        Path::new(vec![rect(f64::NAN, 2.25)]),
+        Path::new(vec![rect(-1e30, 2.25)]),
+        Path::new((0..100).map(|i| rect(f64::from(i * 4), f64::from(i * 4 + 2))).collect()),
+    ] {
+        assert!(Rectangles::new(&path).is_none());
+    }
 }
 
 #[test]
-fn obsolete_in_flight_build_does_not_repopulate_the_cache() {
-    let c = Mutex::new(Cache::default());
-    let old = pending(&c, 1);
-    c.lock().unwrap().in_flight.clear();
-    let current = pending(&c, 1);
-    assert!(!Arc::ptr_eq(&old, &current));
-    let old_surface = finish_mask(&c, 1, &old, 0, test_surface);
-    assert!(c.lock().unwrap().map.is_empty());
-    let current_surface = finish_mask(&c, 1, &current, 0, test_surface);
-    assert!(!Arc::ptr_eq(old_surface.tiles().next().unwrap().1, current_surface.tiles().next().unwrap().1));
-    assert_eq!(c.lock().unwrap().map.len(), 1);
-}
-
-#[test]
-fn a_purge_during_a_shared_build_keeps_the_cache_empty() {
-    let c = Mutex::new(Cache::default());
-    let CachedMask::Pending(slot, generation) = lookup(&c, 1) else { panic!("expected a cold mask") };
-    c.lock().unwrap().clear();
-    finish_mask(&c, 1, &slot, generation, test_surface);
-    assert!(c.lock().unwrap().map.is_empty());
-    assert_eq!(c.lock().unwrap().bytes, 0);
+fn group_coverage_does_not_leak_to_other_layers_or_document_formats() {
+    let path = Path::new(vec![Subpath::polygon(&[(-1.0, 2.25), (160.0, 2.25), (160.0, 94.0), (-1.0, 94.0)])]);
+    let mut doc = masked_group(path);
+    let sample = Rect::new(8, 2, 9, 3);
+    let group = &doc.layers[0];
+    let old = photocraft_vector::vector_mask_values(group.vector_mask.as_ref().unwrap(), sample)[0];
+    let patterns = crate::pattern::PreparedPatterns::new(&[], 0);
+    let cx = crate::Ctx::for_doc(&doc, &patterns);
+    let mut plain = group.children().unwrap()[0].clone();
+    plain.vector_mask = group.vector_mask.clone();
+    assert_eq!(crate::mask_vals(&plain, sample, &cx).unwrap(), [old]);
+    let new = crate::render_tiled_with(&doc, sample, 1, &cx).px[0][3];
+    assert_ne!(new, old);
+    assert_eq!(crate::render_layer(group, sample).px[0][3], old);
+    assert_eq!(crate::mask_vals(&plain, sample, &cx).unwrap(), [old]);
+    let changes: &[fn(&mut Layer)] = &[
+        |l| l.mask = Some(LayerMask::reveal_all()),
+        |l| l.clipped = true,
+        |l| l.blend = photocraft_color::BlendMode::Normal,
+        |l| l.opacity = 0.8,
+        |l| l.fill_opacity = 0.8,
+        |l| l.excluded_channels = 1,
+        |l| l.advanced.vector_mask_hides_effects = true,
+        |l| l.effects.items.push(photocraft_doc::Effect::default_drop_shadow()),
+        |l| l.vector_mask.as_mut().unwrap().density = 0.9,
+        |l| l.vector_mask.as_mut().unwrap().feather = f32::MIN_POSITIVE,
+        |l| l.vector_mask.as_mut().unwrap().enabled = false,
+    ];
+    for change in changes {
+        let mut other = group.clone();
+        change(&mut other);
+        assert!(group_mask_in(&doc, &other, false, path_area).is_none());
+    }
+    plain.clipped = true;
+    plain.visible = false;
+    doc.layers.push(plain);
+    assert_eq!(crate::render(&doc, sample).px[0][3], old);
+    assert_eq!(crate::render_layer_in(&doc, &doc.layers[0], sample).px[0][3], old);
+    doc.layers[1].clipped = false;
+    assert_eq!(crate::render_layer_in(&doc, &doc.layers[0], sample).px[0][3], new);
+    doc.layers.pop();
+    for (mode, depth) in [
+        (ColorMode::Rgb, SampleType::U16),
+        (ColorMode::Rgb, SampleType::F32),
+        (ColorMode::Grayscale, SampleType::U8),
+        (ColorMode::Lab, SampleType::U8),
+        (ColorMode::Cmyk, SampleType::U8),
+    ] {
+        (doc.mode, doc.depth) = (mode, depth);
+        assert_eq!(crate::render_layer_in(&doc, &doc.layers[0], sample).px[0][3], old);
+        assert!(group_mask_in(&doc, &doc.layers[0], false, path_area).is_none());
+    }
+    // An empty knockout sends CMYK through the two RGB stand-ins without
+    // changing alpha. Neither pass has native RGB8 mask coverage.
+    let fmt = doc.pixel_format();
+    let mut ink = Layer::raster("ink", fmt);
+    ink.surface_mut().unwrap().fill_rect(sample, &[0.0, 0.0, 0.0, 1.0, 1.0]);
+    doc.layers[0].children_mut().unwrap()[0] = ink;
+    let mut knockout = Layer::raster("knockout", fmt);
+    knockout.advanced.knockout = photocraft_doc::Knockout::Shallow;
+    doc.layers.push(knockout);
+    assert!(!crate::cmyk::supports(&doc));
+    assert_eq!(crate::cmyk::render_cmyk(&doc, sample).unwrap().px[0][4], old);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -190,116 +254,6 @@ fn vector_mask_build_inside_a_small_rayon_pool_completes() {
     handle.join().unwrap();
 }
 
-fn one_tile(sample: SampleType) -> Surface {
-    let mut surface = Surface::with_default(PixelFormat { mode: ColorMode::Grayscale, sample, alpha: false }, &[1.0]);
-    surface.fill_rect(Rect::new(0, 0, 1, 1), &[0.0]);
-    surface
-}
-
-#[test]
-fn charges_input_and_output_at_every_depth_including_off_canvas_tiles() {
-    let result = one_tile(SampleType::F32);
-    for sample in SampleType::ALL {
-        let mut input = one_tile(sample);
-        input.fill_rect(Rect::new(1024, 1024, 1025, 1025), &[0.0]);
-        let tile_pixels = (photocraft_geom::TILE_SIZE * photocraft_geom::TILE_SIZE) as usize;
-        let expected = tile_pixels * (SampleType::F32.bytes() + 2 * sample.bytes()) + SampleType::F32.bytes() + sample.bytes();
-        let bytes = entry_bytes(&result, Some(&input));
-        assert_eq!(bytes, expected, "{sample:?}");
-        let mut cache = Cache::default();
-        cache.insert(1, result.clone(), None, bytes, bytes * 2, cache.generation);
-        cache.insert(2, result.clone(), None, bytes, bytes * 2, cache.generation);
-        assert_eq!(cache.bytes, bytes * 2, "shared tiles are conservatively charged per entry");
-    }
-}
-
-#[test]
-fn byte_budget_evicts_the_least_recently_used_entry() {
-    let surface = one_tile(SampleType::F32);
-    let bytes = entry_bytes(&surface, None);
-    let mut cache = Cache::default();
-    cache.insert(1, surface.clone(), None, bytes, bytes * 2, cache.generation);
-    cache.insert(2, surface.clone(), None, bytes, bytes * 2, cache.generation);
-    assert!(cache.get(1).is_some());
-    cache.insert(3, surface, None, bytes, bytes * 2, cache.generation);
-    assert!(cache.get(2).is_none());
-    assert!(cache.get(1).is_some());
-    assert!(cache.get(3).is_some());
-    assert_eq!(cache.bytes, bytes * 2);
-}
-
-#[test]
-fn entry_limit_also_bounds_masks_with_no_tiles() {
-    let surface = Surface::new(FORMAT);
-    let bytes = entry_bytes(&surface, None);
-    let mut cache = Cache::default();
-    for key in 0..CAPACITY as u64 {
-        cache.insert(key, surface.clone(), None, bytes, CACHE_BUDGET, cache.generation);
-    }
-    assert!(cache.get(0).is_some());
-    cache.insert(CAPACITY as u64, surface, None, bytes, CACHE_BUDGET, cache.generation);
-    assert_eq!(cache.map.len(), CAPACITY);
-    assert!(cache.get(1).is_none());
-    assert!(cache.get(0).is_some());
-    assert_eq!(cache.bytes, bytes * CAPACITY);
-}
-
-#[test]
-fn oversized_results_are_usable_without_retention_or_other_eviction() {
-    let surface = one_tile(SampleType::F32);
-    let bytes = entry_bytes(&surface, None);
-    let mut cache = Cache::default();
-    let small = Surface::new(FORMAT);
-    let small_bytes = entry_bytes(&small, None);
-    cache.insert(1, small, None, small_bytes, bytes - 1, cache.generation);
-    let tile = surface.tiles().next().unwrap().1.clone();
-    let owners = Arc::strong_count(&tile);
-    cache.insert(2, surface.clone(), None, bytes, bytes - 1, cache.generation);
-    assert!(cache.get(2).is_none());
-    assert!(cache.get(1).is_some());
-    assert_eq!(cache.bytes, small_bytes);
-    assert_eq!(Arc::strong_count(&tile), owners);
-    assert_eq!(surface.pixel(0, 0), vec![0.0]);
-}
-
-#[test]
-fn replacement_and_purge_release_accounted_bytes_and_tile_references() {
-    let first = one_tile(SampleType::U8);
-    let second = one_tile(SampleType::F32);
-    let first_bytes = entry_bytes(&first, None);
-    let second_bytes = entry_bytes(&second, None);
-    let first_tile = first.tiles().next().unwrap().1.clone();
-    let second_tile = second.tiles().next().unwrap().1.clone();
-    let mut cache = Cache::default();
-    cache.insert(1, first.clone(), None, first_bytes, CACHE_BUDGET, cache.generation);
-    assert_eq!(Arc::strong_count(&first_tile), 3);
-    cache.insert(1, second.clone(), None, second_bytes, CACHE_BUDGET, cache.generation);
-    assert_eq!(cache.bytes, second_bytes);
-    assert_eq!(cache.map.len(), 1);
-    assert_eq!(Arc::strong_count(&first_tile), 2);
-    assert_eq!(Arc::strong_count(&second_tile), 3);
-    assert_eq!(cache.clear(), second_bytes);
-    assert_eq!(cache.bytes, 0);
-    assert!(cache.map.is_empty());
-    assert_eq!(Arc::strong_count(&second_tile), 2);
-    assert_eq!(cache.clear(), 0);
-}
-
-#[test]
-fn a_build_started_before_purge_cannot_refill_the_cache() {
-    let surface = one_tile(SampleType::F32);
-    let bytes = entry_bytes(&surface, None);
-    let mut cache = Cache::default();
-    assert!(cache.get(1).is_none());
-    let generation_before_purge = cache.generation;
-    cache.clear();
-    cache.insert(1, surface.clone(), None, bytes, CACHE_BUDGET, generation_before_purge);
-    assert!(cache.map.is_empty());
-    assert_eq!(cache.bytes, 0);
-    cache.insert(1, surface, None, bytes, CACHE_BUDGET, cache.generation);
-    assert!(cache.get(1).is_some());
-}
-
 #[test]
 fn pixel_edits_refresh_cached_masks_at_every_depth() {
     let canvas = Rect::new(0, 0, 64, 64);
@@ -357,26 +311,6 @@ fn a_dab_into_a_cached_feathered_mask_matches_a_fresh_build() {
     layer.mask.as_mut().unwrap().feather = 10.0;
     layer.mask.as_mut().unwrap().enabled = false;
     assert_eq!(pixel_feather_reach(&layer), 0);
-}
-
-#[test]
-fn cache_budget_holds_five_50mp_u8_input_u16_result_masks() {
-    // Account for whole 256×256 tiles, as entry_bytes does, rather than just logical pixels.
-    let (w, h) = (6336usize, 7920usize);
-    let tile = photocraft_geom::TILE_SIZE as usize;
-    let tile_count = w.div_ceil(tile) * h.div_ceil(tile);
-    let tile_pixels = tile * tile;
-    let one_entry = tile_count * tile_pixels * (SampleType::U8.bytes() + FORMAT.sample.bytes());
-    assert!(one_entry.saturating_mul(5) <= CACHE_BUDGET, "five reported-size masks must fit");
-
-    let mut cache = Cache::default();
-    let surface = Surface::new(FORMAT);
-    for key in 0..5 {
-        cache.insert(key, surface.clone(), None, one_entry, CACHE_BUDGET, cache.generation);
-    }
-    for key in 0..5 {
-        assert!(cache.get(key).is_some(), "mask {key} was evicted before the next plan");
-    }
 }
 
 #[test]

@@ -449,7 +449,12 @@ fn composite_layer_plain_with<A: BufferAlloc>(
         let before = if needs_mix || has_clipped { Some(alloc.clone(backdrop)?) } else { None };
         composite_stack_at_with(&g.children, backdrop, cx, scope.pass_through(), alloc)?;
         if needs_mix && let Some(before) = &before {
-            let mv = mask_vals(layer, rect, cx);
+            let clipped_above = !clipped.is_empty() || cx.isolated_clipping_base == Some(layer.id);
+            let mv = if photocraft_rgb8::rectangles::candidate(layer, cx.fx_rgb8, clipped_above).is_some() {
+                photocraft_rgb8::masks::sample(layer, rect, None, |vm| cx.vector_masks.values(vm, rect, true))
+            } else {
+                mask_vals(layer, rect, cx)
+            };
             for (i, (p, a)) in backdrop.px.iter_mut().zip(&before.px).enumerate() {
                 let k = opacity * mask_k(&mv, i);
                 let b = *p;

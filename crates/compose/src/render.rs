@@ -467,6 +467,7 @@ pub fn render_layer(layer: &Layer, rect: Rect) -> Buffer {
             mode: photocraft_color::ColorMode::Rgb,
             depth: photocraft_color::SampleType::F32,
             fx_rgb8: false,
+            isolated_clipping_base: None,
             vector_masks: RenderVectorMasks::default(),
             cmyk_shapes: Default::default(),
             fx_maps: Default::default(),
@@ -496,7 +497,9 @@ pub fn render_layer_in(doc: &Document, layer: &Layer, rect: Rect) -> Buffer {
     }
     let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_doc(doc);
     // A lone layer: a deep knockout reveals transparency, not the document's Background.
-    let cx = Ctx { doc: None, ..Ctx::for_doc(doc, &patterns) };
+    let isolated_clipping_base =
+        (layer.is_group() && layer.vector_mask.is_some() && photocraft_rgb8::rectangles::clipped_above(doc, layer) != Some(false)).then_some(layer.id);
+    let cx = Ctx { doc: None, isolated_clipping_base, ..Ctx::for_doc(doc, &patterns) };
     let lab = doc.mode == photocraft_color::ColorMode::Lab;
     let hdr = doc.depth == photocraft_color::SampleType::F32;
     let eight_bit = eight_bit_rgb(doc);

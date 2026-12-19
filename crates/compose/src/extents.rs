@@ -382,7 +382,7 @@ pub fn shape_bounds(sh: &photocraft_doc::ShapeLayer) -> Option<Rect> {
 /// times the rasterized vector mask.
 pub(crate) fn mask_vals(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Vec<f32>> {
     let feathered = masks::has_feather(layer).then(|| masks::combined_mask(layer, cx.canvas)).flatten();
-    photocraft_rgb8::masks::sample(layer, rect, feathered, |vm| cx.vector_masks.values(vm, rect))
+    photocraft_rgb8::masks::sample(layer, rect, feathered, |vm| cx.vector_masks.values(vm, rect, false))
 }
 
 /// Hand a [`mask_vals`] result back to the scratch pool once its tile is done.

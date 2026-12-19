@@ -44,6 +44,8 @@ pub(crate) fn layer_identity(layer: &Layer, h: &mut std::collections::hash_map::
     layer.fill_opacity.to_bits().hash(h);
     match &layer.content {
         LayerContent::Group(g) => {
+            // Channel restrictions also determine the group's mask coverage.
+            layer.excluded_channels.hash(h);
             for c in &g.children {
                 // A styled group's maps come from its children's composite, so how each child
                 // composites (unlike the group's own visibility and opacity) shapes them.

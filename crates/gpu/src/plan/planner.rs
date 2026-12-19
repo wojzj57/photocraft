@@ -535,7 +535,7 @@ impl<'a> Planner<'a> {
 
     fn mask_use(&self, layer: &'a Layer) -> Option<MaskUse<'a>> {
         let which = if self.unhid.is_some_and(|u| std::ptr::eq(u, layer)) { Masks::Visible } else { Masks::All };
-        self.mask_use_of(layer, which)
+        self.mask_use_of(layer, which, None)
     }
 
     /// `compose::fill_frame` of what the CPU lays a fill out from: `effects_source(layer)`, without
@@ -559,7 +559,7 @@ impl<'a> Planner<'a> {
     }
 
     /// The masks `which` of `layer` as one mask, as `compose::mask_vals` combines them.
-    fn mask_use_of(&self, layer: &'a Layer, which: Masks) -> Option<MaskUse<'a>> {
+    fn mask_use_of(&self, layer: &'a Layer, which: Masks, group_clipped_above: Option<bool>) -> Option<MaskUse<'a>> {
         let a = &layer.advanced;
         let (layer_mask, vector_mask) = match which {
             Masks::All => (true, true),
@@ -585,7 +585,10 @@ impl<'a> Planner<'a> {
             only = o;
             &only
         };
-        if let Some(c) = photocraft_compose::masks::combined_mask(source, self.cx.canvas) {
+        let group = group_clipped_above
+            .filter(|_| which == Masks::All)
+            .and_then(|clipped| photocraft_rgb8::rectangles::group_mask_in(self.cx.doc, layer, clipped, photocraft_vector::feather::path_area));
+        if let Some(c) = group.or_else(|| photocraft_compose::masks::combined_mask(source, self.cx.canvas)) {
             let default = c.default_pixel().first().copied().unwrap_or(1.0);
             return Some(MaskUse { layer: layer.id, role, surface: SurfaceRef::Derived(std::sync::Arc::new(c)), density: 1.0, default });
         }
@@ -847,7 +850,7 @@ impl<'a> Planner<'a> {
                 p.a = Some(self.retain(before));
                 p.b = Some(after);
                 p.opacity = opacity;
-                p.mask = self.mask_use(layer);
+                p.mask = self.mask_use_of(layer, Masks::All, Some(!clipped.is_empty()));
                 after = self.emit(p);
             }
             // A Frame's stroke over the frame's content, at the group's opacity (compose).
@@ -1287,7 +1290,7 @@ impl<'a> Planner<'a> {
         let after = self.effects(layer, clipped, backdrop, atop);
         self.unhid = outer;
         let after = after?;
-        let Some(hide) = self.mask_use_of(layer, Masks::Hiding) else {
+        let Some(hide) = self.mask_use_of(layer, Masks::Hiding, None) else {
             self.release(before);
             return Ok(after);
         };

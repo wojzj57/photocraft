@@ -1,4 +1,5 @@
-//! Private implementation shared by the CPU compositor and GPU host.
-//! Neither consumer re-exports these helpers.
+//! Private rendering helpers for CPU, GPU, editing and preview.
+//! Consumers keep their existing public interfaces.
 
 pub mod masks;
+pub mod rectangles;

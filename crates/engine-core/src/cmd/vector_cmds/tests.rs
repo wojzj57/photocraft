@@ -1024,6 +1024,74 @@ fn rasterizing_a_vector_mask_keeps_what_the_masks_show() {
     }
 }
 
+#[test]
+fn rasterizing_a_group_keeps_the_edited_mask_and_undo_pixels() {
+    let mut s = session(31, 23, 8);
+    let group = Layer::group("window", vec![Layer::new("ink", LayerContent::Fill(Fill::Solid(Color::BLACK)))]);
+    let id = group.id;
+    s.edit("group", |doc, _| {
+        doc.layers.push(group);
+        Ok(())
+    })
+    .unwrap();
+    let path = |left| json!({"subpaths": [{"knots": [[left, 4.25], [27, 4.25], [27, 20], [left, 20]]}]});
+    s.execute("layer.vectorMask.add", json!({"layer": id.0, "path": path(1.25)})).unwrap();
+    s.execute("layer.vectorMask.edit", json!({"layer": id.0, "path": path(3.5), "linked": false})).unwrap();
+    let before = doc(&s).clone();
+    let pixels = |d: &Document| photocraft_compose::flatten(d).to_rgba8().pixels;
+    let expected = pixels(&before);
+    s.execute("layer.rasterize.vectorMask", json!({"layer": id.0})).unwrap();
+    let mask = doc(&s).layer(id).unwrap().mask.as_ref().unwrap();
+    assert_eq!((mask.surface.sample_channel(3, 4, 0) * 255.0).round() as u8, 8 * 11);
+    assert_eq!(mask.surface.sample_channel(-1, 4, 0), 1.0);
+    assert_eq!(pixels(doc(&s)), expected);
+    s.undo();
+    assert_eq!(doc(&s), &before);
+    s.redo();
+    assert_eq!(pixels(doc(&s)), expected);
+}
+
+#[test]
+fn rasterizing_a_nested_group_uses_its_own_clipping_run() {
+    let mut s = crate::session();
+    s.add_document(Document::new("nested", photocraft_geom::Size::new(31, 23), photocraft_doc::ColorMode::Rgb, photocraft_doc::SampleType::U8), None);
+    let mut group = Layer::group("window", vec![Layer::new("ink", LayerContent::Fill(Fill::Solid(Color::BLACK)))]);
+    let id = group.id;
+    let path = Path::new(vec![Subpath::polygon(&[(3.5, 4.25), (27.0, 4.25), (27.0, 20.0), (3.5, 20.0)])]);
+    group.vector_mask = Some(VectorMask::new(path));
+    let mut hidden = Layer::raster("hidden", doc(&s).pixel_format());
+    hidden.visible = false;
+    hidden.clipped = true;
+    let sibling = hidden.id;
+    s.edit("nested group", |d, _| {
+        d.layers.push(Layer::group("parent", vec![group, hidden]));
+        Ok(())
+    })
+    .unwrap();
+    let sample = Rect::new(3, 4, 4, 5);
+    let mut corners = Vec::new();
+    for clipped in [true, false] {
+        if !clipped {
+            s.edit("unclip", |d, _| {
+                d.layer_mut(sibling).unwrap().clipped = false;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let before = doc(&s).clone();
+        let pixels = |d: &Document| photocraft_compose::render(d, sample).to_rgba8().pixels;
+        let expected = pixels(&before);
+        corners.push(expected[3]);
+        assert_eq!(photocraft_compose::render_layer_in(&before, before.layer(id).unwrap(), sample).to_rgba8().pixels, expected);
+        s.execute("layer.rasterize.vectorMask", json!({"layer": id.0})).unwrap();
+        assert_eq!(pixels(doc(&s)), expected);
+        s.undo();
+        assert_eq!(doc(&s), &before);
+        assert_eq!(pixels(doc(&s)), expected);
+    }
+    assert_ne!(corners[0], corners[1]);
+}
+
 /// Hard rasterization preserves raw mask samples, settings and off-canvas pixels through undo.
 #[test]
 fn hard_vector_mask_rasterization_preserves_the_pixel_mask() {

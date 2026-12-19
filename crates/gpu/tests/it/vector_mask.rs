@@ -46,6 +46,38 @@ fn painted(name: &str, fmt: PixelFormat, rgba: [f32; 4]) -> Layer {
 }
 
 #[test]
+fn group_mask_pages_follow_path_and_depth_changes() {
+    let Some(mut gpu) = crate::parity::gpu() else { return };
+    let mut paged = gpu.comp.sibling();
+    paged.set_texture_limit(256);
+    let mut doc = Document::new("mask pages", Size::new(277, 271), ColorMode::Rgb, SampleType::U8);
+    let mut fill = Layer::raster("ink", doc.pixel_format());
+    fill.surface_mut().unwrap().fill_rect(doc.bounds(), &[1.0, 0.0, 1.0, 1.0]);
+    doc.layers.push(Layer::group("window", vec![fill]));
+    let original = Subpath::polygon(&[(2.25, 7.375), (264.75, 7.375), (264.75, 260.625), (2.25, 260.625)]);
+    let moved = Subpath::polygon(&[(-3.25, 7.375), (255.25, 7.375), (255.25, 260.625), (-3.25, 260.625)]);
+    for (depth, path) in [(SampleType::U8, &original), (SampleType::U16, &original), (SampleType::U8, &moved), (SampleType::U8, &original)] {
+        doc.depth = depth;
+        doc.layers[0].vector_mask = Some(VectorMask::new(Path::new(vec![path.clone()])));
+        let cpu = photocraft_compose::flatten(&doc);
+        if depth == SampleType::U8 && path == &original {
+            assert_eq!(cpu.get(264, 260)[3], (13 * 9) as f32 / 255.0);
+        }
+        for compositor in [&mut gpu.comp, &mut paged] {
+            for area in [doc.bounds(), Rect::new(250, 254, 272, 265)] {
+                let pixels = photocraft_gpu::render_to_vec(compositor, &gpu.device, &gpu.queue, &doc, area).unwrap();
+                let byte = |v: f32| (v * 255.0).round() as u8;
+                for (i, p) in pixels.iter().enumerate() {
+                    let x = area.x0 + (i % area.width() as usize) as i32;
+                    let y = area.y0 + (i / area.width() as usize) as i32;
+                    assert_eq!(p.map(byte), cpu.get(x, y).map(byte), "{depth:?} at {x},{y}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn vector_masks_match_the_cpu() {
     let _lock = crate::GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(mut g) = gpu() else { return };

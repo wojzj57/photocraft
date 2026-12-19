@@ -178,6 +178,89 @@ fn unchanged_outside(before: &Document, after: &Document, damage: Rect) -> bool 
     x.px.iter().zip(&y.px).enumerate().all(|(i, (p, q))| p == q || damage.contains(i as i32 % w, i as i32 / w))
 }
 
+fn rectangular_group() -> Document {
+    use photocraft_doc::{ColorMode, Path, SampleType, Subpath, VectorMask};
+    let mut doc = Document::new("damage", photocraft_geom::Size::new(400, 180), ColorMode::Rgb, SampleType::U8);
+    let mut paint = Layer::raster("opaque", doc.pixel_format());
+    paint.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 143, 139), &[1.0; 4]);
+    let mut group = Layer::group("window", vec![paint]);
+    let phase = 0.5 - 1.0 / 2048.0;
+    let (l, t, r, b) = (3.0 + phase, 5.0 + phase, 133.25, 132.75);
+    group.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(r, b), (r, t), (l, t), (l, b)])])));
+    doc.layers.push(group);
+    doc
+}
+
+#[test]
+fn a_change_of_clipping_base_refreshes_the_rectangular_group_mask() {
+    let doc = rectangular_group();
+    let mut with = doc.clone();
+    let mut clip = Layer::raster("empty", doc.pixel_format());
+    clip.clipped = true;
+    with.layers.push(clip);
+    let mut hidden = with.clone();
+    hidden.layers[1].visible = false;
+    let mut point = with.clone();
+    point.layers[1].surface_mut().unwrap().fill_rect(Rect::new(372, 145, 373, 146), &[1.0; 4]);
+    let mut plain = with.clone();
+    plain.layers[1].clipped = false;
+    for other in [&with, &hidden, &point] {
+        for (a, b) in [(&doc, other), (other, &doc)] {
+            assert_eq!(stale_pixels(a, b, step_damage(a, b)), 0);
+        }
+    }
+    // Neither a visibility flip nor a regular neighbour changes the run.
+    for (a, b) in [(&with, &hidden), (&doc, &plain)] {
+        assert_eq!(step_damage(a, b), Some(Rect::EMPTY));
+        assert_eq!(step_damage(b, a), Some(Rect::EMPTY));
+    }
+    let mut general = doc.clone();
+    general.layers[0].opacity = 0.75;
+    with.layers[0].opacity = 0.75;
+    assert_eq!(step_damage(&general, &with), Some(Rect::EMPTY));
+}
+
+#[test]
+fn a_paint_hint_preserves_nested_group_coverage_even_after_an_unbounded_step() {
+    for unbounded in [false, true] {
+        let mut d = rectangular_group();
+        let fmt = d.pixel_format();
+        let base = d.layers.pop().unwrap();
+        if unbounded {
+            let mut video = Layer::raster("hidden", fmt);
+            video.visible = false;
+            video.video = Some(photocraft_doc::VideoData::new(vec![photocraft_raster::Surface::new(fmt)], 24.0));
+            d.layers.push(video);
+        }
+        let mut parent = Layer::group("outer", vec![base]);
+        parent.effects.items.push(photocraft_doc::Effect::default_drop_shadow());
+        let id = parent.id;
+        d.layers.push(parent);
+        let mut s = crate::session();
+        s.add_document(d, None);
+        let patch = Rect::new(75, 75, 76, 76);
+        for insert in [true, false] {
+            let before = doc(&s);
+            s.edit("change clipping run", |d, _| {
+                let children = d.layer_mut(id).unwrap().children_mut().unwrap();
+                if insert {
+                    let mut clip = Layer::raster("clip", fmt);
+                    clip.clipped = true;
+                    clip.visible = false;
+                    children.push(clip);
+                } else {
+                    children.pop();
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(damage(&s).is_none(), unbounded);
+            s.hint_damage(patch);
+            assert_eq!(stale_pixels(&before, &doc(&s), damage(&s).map(|r| r.intersect(&before.bounds()))), 0);
+        }
+    }
+}
+
 /// The tiles `r` overlaps, as one rect.
 fn tiles_of(r: Rect) -> Rect {
     let down = |v: i32| v.div_euclid(TILE_SIZE) * TILE_SIZE;
@@ -428,6 +511,53 @@ fn group_over_gap(distance: f32, contour: &str, unknown: bool) -> (Document, Lay
     }
     d.layers.push(group);
     (d, id)
+}
+
+// Only the shadow crosses the window's fractional edge. Its sources stay put.
+#[test]
+fn rectangular_clipping_changes_cover_descendant_shadow_maps() {
+    use photocraft_doc::{Path, Subpath, VectorMask};
+    for (probe, unknown) in [(600, false), (600, true), (10, false), (10, true)] {
+        let (mut d, _) = group_over_gap(probe as f32, "Linear", unknown);
+        let shadow = d.layers.pop().unwrap();
+        let child = if unknown { Layer::group("nested", vec![shadow]) } else { shadow };
+        let mut window = Layer::group("window", vec![child]);
+        let left = f64::from(probe) + 0.5;
+        let path = Subpath::polygon(&[(left, -1.0), (700.0, -1.0), (700.0, 2.0), (left, 2.0)]);
+        window.vector_mask = Some(VectorMask::new(Path::new(vec![path])));
+        let mut clip = Layer::raster("clip", d.pixel_format());
+        clip.clipped = true;
+        clip.visible = false;
+        d.layers.push(window);
+        d.layers.push(clip.clone());
+        let mut s = crate::session();
+        s.add_document(d, None);
+        for cmd in ["layer.delete", "edit.undo", "edit.redo"] {
+            let before = doc(&s);
+            let params = if cmd == "layer.delete" { json!({"layer": clip.id.0}) } else { json!({}) };
+            s.execute(cmd, params).unwrap();
+            assert_eq!(damage(&s), step_damage(&before, &doc(&s)));
+            assert_shadow_row_matches(&before, &s, probe, !unknown);
+        }
+        for insert in [true, false] {
+            let before = doc(&s);
+            s.edit("change clipping run", |d, _| {
+                if insert {
+                    d.layers.push(clip.clone());
+                } else {
+                    d.layers.pop();
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(damage(&s).is_none(), unknown);
+            s.hint_damage(Rect::new(0, 0, 1, 1));
+            if probe == 10 {
+                assert!(!damage(&s).unwrap().contains(600, 0), "a local shadow keeps a local redraw");
+            }
+            assert_shadow_row_matches(&before, &s, probe, true);
+        }
+    }
 }
 
 fn assert_shadow_row_matches(before: &Document, s: &Session, probe: i32, bounded: bool) {

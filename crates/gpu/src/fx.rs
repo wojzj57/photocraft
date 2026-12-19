@@ -678,6 +678,8 @@ pub(crate) fn group_key(layer: &Layer, light: &GlobalLight, pin: &mut dyn FnMut(
         (l.visible, l.clipped, l.opacity.to_bits(), l.fill_opacity.to_bits(), format!("{:?}", l.blend)).hash(h);
         match &l.content {
             LayerContent::Group(g) => {
+                // These switches also determine a child group's mask coverage.
+                (l.excluded_channels, l.frame.is_some(), g.artboard.is_some(), g.frame_stroke.is_some()).hash(h);
                 for c in &g.children {
                     walk(c, h, pin);
                 }
