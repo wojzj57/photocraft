@@ -1107,9 +1107,14 @@ fn fs_layerbatch(in: VOut) -> @location(0) vec4<f32> {
     var s = layer_texel(d);
     s.a = s.a * mask_value(d);
     var b = blend_px(p, textureLoad(tex_a, p, 0), s);
-    if (op.kind >= 1) { b = batch_layer(0, d, b, op.p0, op.p1, op.p2); }
-    if (op.kind >= 2) { b = batch_layer(1, d, b, op.p3, op.q0, op.q1); }
-    if (op.kind >= 3) { b = batch_layer(2, d, b, op.q2, op.q3, op.q4); }
+    for (var t = 0; t < op.kind; t = t + 1) {
+        var geo = op.p0;
+        var color = op.p1;
+        var prm = op.p2;
+        if (t == 1) { geo = op.p3; color = op.q0; prm = op.q1; }
+        if (t == 2) { geo = op.q2; color = op.q3; prm = op.q4; }
+        b = batch_layer(t, d, b, geo, color, prm);
+    }
     return b;
 }
 
