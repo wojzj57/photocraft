@@ -12,7 +12,7 @@ use crate::{BufferAlloc, InfallibleBufferAlloc};
 /// Build every effect map for `layer` from its alpha `shape` over `rect`.
 pub fn build_maps(layer: &Layer, shape: Vec<f32>, rect: Rect, light: &GlobalLight, tex: &TextureCtx) -> FxMaps {
     let prepared = PreparedPatterns::new(tex.patterns, PREPARED_PATTERN_BYTES);
-    build_maps_prepared(layer, shape, rect, light, tex, &prepared)
+    build_maps_prepared(layer, shape, rect, light, tex, &prepared, false)
 }
 
 /// How many region-sized arrays [`build_maps_prepared`] builds for `layer` (what
@@ -56,6 +56,7 @@ pub(crate) fn build_maps_prepared(
     light: &GlobalLight,
     tex: &TextureCtx,
     patterns: &PreparedPatterns<'_>,
+    fx_rgb8: bool,
 ) -> FxMaps {
     let (w, h) = (rect.width() as usize, rect.height() as usize);
     let shape = Map { w, h, v: shape };
@@ -158,7 +159,21 @@ pub(crate) fn build_maps_prepared(
     }
     FxMaps {
         rect,
-        arrays: std::sync::Arc::new(FxArrays { shape, per, bevel_paint, din, dout, dout_exact, vdout, vdout_exact, vcov, outline, frames, gradient_shape }),
+        arrays: std::sync::Arc::new(FxArrays {
+            fx_rgb8,
+            shape,
+            per,
+            bevel_paint,
+            din,
+            dout,
+            dout_exact,
+            vdout,
+            vdout_exact,
+            vcov,
+            outline,
+            frames,
+            gradient_shape,
+        }),
     }
 }
 

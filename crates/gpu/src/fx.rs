@@ -189,6 +189,7 @@ impl MapProgram {
 }
 
 struct B {
+    rgb8: bool,
     stages: Vec<Stage>,
     fields: Vec<(FieldKind, i32)>,
 }
@@ -322,13 +323,23 @@ impl StrokeShape {
 #[cfg(test)]
 pub(crate) fn program(e: &Effect, light: &GlobalLight, vector_shape: bool) -> MapProgram {
     let shape = if vector_shape { StrokeShape::VectorOutline } else { StrokeShape::Raster };
-    program_with(e, light, shape, &[], (0.0, 0.0))
+    program_with(e, light, shape, &[], (0.0, 0.0), false)
+}
+
+pub(crate) fn rgb8(mode: photocraft_color::ColorMode, depth: photocraft_color::SampleType) -> bool {
+    mode == photocraft_color::ColorMode::Rgb && depth == photocraft_color::SampleType::U8
+}
+
+/// Preflight, page reach and execution must use the same layer geometry and precision.
+pub(crate) fn program_for(doc: &photocraft_doc::Document, f: &crate::plan::FxLayer<'_>, e: &Effect) -> MapProgram {
+    let anchor = f.layer.effects.reference.unwrap_or((f64::from(f.bounds.x0), f64::from(f.bounds.y0)));
+    program_with(e, &doc.global_light, StrokeShape::of(&f.layer), &doc.patterns, anchor, rgb8(doc.mode, doc.depth))
 }
 
 /// The map program of one enabled effect (`build_maps`); bevel textures tile `patterns` from
 /// `anchor` (`effects::TextureCtx`).
-pub(crate) fn program_with(e: &Effect, light: &GlobalLight, stroke_shape: StrokeShape, patterns: &[Pattern], anchor: (f64, f64)) -> MapProgram {
-    let mut b = B { stages: Vec::new(), fields: Vec::new() };
+fn program_with(e: &Effect, light: &GlobalLight, stroke_shape: StrokeShape, patterns: &[Pattern], anchor: (f64, f64), rgb8: bool) -> MapProgram {
+    let mut b = B { rgb8, stages: Vec::new(), fields: Vec::new() };
     let maps = match e {
         Effect::DropShadow(s) | Effect::InnerShadow(s) => b.shadow(s, light, matches!(e, Effect::InnerShadow(_))),
         Effect::OuterGlow(g) | Effect::InnerGlow(g) => b.glow(g, matches!(e, Effect::InnerGlow(_))),

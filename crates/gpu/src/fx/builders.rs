@@ -257,7 +257,7 @@ impl B {
                 }
             }
         }
-        (maps, &self.fields).hash(&mut h);
+        (maps, &self.fields, self.rgb8).hash(&mut h);
         h.finish() | 1
     }
 }

@@ -44,6 +44,8 @@ pub(crate) struct Ctx<'a> {
     /// The document's colour mode (channel restrictions name its channels).
     pub(crate) mode: photocraft_color::ColorMode,
     pub(crate) depth: photocraft_color::SampleType,
+    /// Effect maps may use byte coverage only for a real 8-bit RGB document.
+    pub(crate) fx_rgb8: bool,
     /// At most 1 MiB of tone tables, initialized once and shared by this render's tiles and bands.
     pub(crate) tone_luts: Vec<(&'a photocraft_doc::Adjustment, std::sync::OnceLock<[Vec<f32>; 4]>)>,
     pub(crate) vector_masks: RenderVectorMasks,
@@ -129,6 +131,7 @@ impl<'a> Ctx<'a> {
             patterns,
             mode: doc.mode,
             depth: doc.depth,
+            fx_rgb8: crate::render::eight_bit_rgb(doc),
             vector_masks: RenderVectorMasks::default(),
             cmyk_shapes: Default::default(),
             fx_maps: Default::default(),

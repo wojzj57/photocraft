@@ -312,6 +312,7 @@ pub(crate) fn render_bands_with_alloc<A: BufferAlloc + Sync, E>(
     let mut cx = Ctx::for_doc(doc, &patterns);
     if let Some(mode) = alloc.render_mode() {
         cx.mode = mode;
+        cx.fx_rgb8 &= mode == photocraft_color::ColorMode::Rgb;
         cx.transfer = adjust::Transfer::for_document(mode, doc.depth);
     }
     let rows = band_rows_for(rect.width(), band_rows);
@@ -465,6 +466,7 @@ pub fn render_layer(layer: &Layer, rect: Rect) -> Buffer {
             patterns: &patterns,
             mode: photocraft_color::ColorMode::Rgb,
             depth: photocraft_color::SampleType::F32,
+            fx_rgb8: false,
             vector_masks: RenderVectorMasks::default(),
             cmyk_shapes: Default::default(),
             fx_maps: Default::default(),

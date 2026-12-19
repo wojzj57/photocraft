@@ -267,6 +267,7 @@ pub struct FxMaps {
 
 /// The arrays of [`FxMaps`], all over its `rect` (row-major).
 pub struct FxArrays {
+    pub(crate) fx_rgb8: bool,
     shape: Map,
     /// Per enabled effect (in `items` order): the maps it paints through.
     per: Vec<Vec<Map>>,
@@ -340,7 +341,8 @@ impl FxMaps {
             _ => false,
         };
         let (a, b) = (&*self.arrays, &*other.arrays);
-        map(&a.shape, &b.shape)
+        a.fx_rgb8 == b.fx_rgb8
+            && map(&a.shape, &b.shape)
             && a.per.len() == b.per.len()
             && a.per.iter().zip(&b.per).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| map(p, q)))
             && a.bevel_paint == b.bevel_paint

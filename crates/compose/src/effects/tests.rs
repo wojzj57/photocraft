@@ -123,6 +123,38 @@ fn running_sum_tent_matches_the_kernel() {
 }
 
 #[test]
+fn whole_window_tent_centres_odd_and_even_impulses_including_at_edges() {
+    for n in [3usize, 4] {
+        let side = 2 * n + 1;
+        for (x, y) in [(n, n), (0, side - 1)] {
+            let mut m = Map::new(side, side, 0.0);
+            m.v[y * side + x] = 1.0;
+            blur::tent_axes(&mut m, n as f32, true, |v| v as f32, |v| v as f32);
+            for (i, &v) in m.v.iter().enumerate() {
+                let hits = n.saturating_sub(x.abs_diff(i % side)) * n.saturating_sub(y.abs_diff(i / side));
+                assert!((v - hits as f32 / n.pow(4) as f32).abs() <= f32::EPSILON);
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_window_tent_rounds_each_axis_at_its_own_precision() {
+    // A one-column input halves each sample horizontally. Tripling that result
+    // and storing it as f32 gives [0.5, 0.5, the float just below 0.5].
+    let third = 1.0f32 / 3.0;
+    let mut m = Map { w: 1, h: 3, v: vec![third, third, third.next_down()] };
+    let byte = |v: f64| (v * 255.0).round() as f32;
+    blur::tent_axes(&mut m, 2.0, true, |v| (3.0 * v) as f32, byte);
+
+    // The middle 1:2:1 average is below the half step. Narrowing it before
+    // the byte store, or keeping the horizontal result in f64, rounds up.
+    let centre = (1.5 + f64::from(0.5f32.next_down())) / 4.0;
+    assert!(byte(centre) < byte(f64::from(centre as f32)));
+    assert_eq!(m.get(0, 1), byte(centre));
+}
+
+#[test]
 fn tent_kernel_is_two_boxes() {
     let (r, k) = tent_kernel(5.0);
     assert_eq!(r, 4);

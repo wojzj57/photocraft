@@ -340,7 +340,7 @@ impl<'a> Planner<'a> {
         if self.cx.depth == photocraft_color::SampleType::F32 {
             pass.flags |= F_HDR;
         }
-        if self.cx.depth == photocraft_color::SampleType::U8 && self.cx.mode == photocraft_color::ColorMode::Rgb {
+        if crate::fx::rgb8(self.cx.mode, self.cx.depth) {
             pass.flags |= F_EIGHT_BIT;
         }
         let (a, b, c, d) = (pass.a, pass.b, pass.c, pass.d);
