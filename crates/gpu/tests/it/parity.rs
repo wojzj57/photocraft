@@ -1052,6 +1052,55 @@ fn rgb8_direct_clip_overlap_uses_the_same_tile_as_the_group() {
     }
 }
 
+/// The clipped case's reveal-all control: adding a pixel mask excludes rectangle handling
+/// without changing either of the non-byte samples.
+fn check_general_mask_control(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    comp: &mut Compositor,
+    doc: &Document,
+    id: photocraft_doc::LayerId,
+    vector: &[[f32; 4]],
+    bounds: Rect,
+) {
+    let mut general = doc.clone();
+    general.layer_mut(id).unwrap().mask = Some(LayerMask::reveal_all());
+    let reference = render_to_vec(comp, device, queue, &general, bounds).unwrap();
+    for j in [3, 258] {
+        assert_eq!(vector[j], reference[j]);
+        let point = Rect::from_xywh(j as i32, 0, 1, 1);
+        assert_eq!(render_to_vec(comp, device, queue, doc, point).unwrap()[0], vector[j]);
+    }
+    assert_eq!(render_to_vec(comp, device, queue, doc, bounds).unwrap(), vector);
+}
+
+/// The byte coverage of the group's vector mask: the intact group's U16 surface for the GRAY8
+/// conversion, or the general path coverage when it is a clipping base. Carries the same
+/// assertions on the values and on the reveal-all mask built from them.
+fn byte_coverage_values(doc: &Document, id: photocraft_doc::LayerId, bounds: Rect, clipped: bool, x: i32, i: usize) -> (Vec<f32>, LayerMask) {
+    let original = doc.layer(id).unwrap();
+    let surface = photocraft_rgb8::rectangles::group_mask_in(doc, original, clipped, photocraft_vector::feather::path_area);
+    assert_eq!(surface.is_some(), !clipped);
+    let values = if let Some(surface) = surface {
+        assert_eq!(surface.format().sample, SampleType::U16);
+        surface.read_region(bounds)
+    } else {
+        let general = photocraft_compose::masks::combined_mask(original, bounds).unwrap();
+        assert_eq!(general.sample_channel(256, 0, 0), general.sample_channel(258, 0, 0));
+        photocraft_vector::vector_mask_values(original.vector_mask.as_ref().unwrap(), bounds)
+    };
+    let mut mask = LayerMask::reveal_all();
+    mask.surface.write_region(bounds, &values);
+    assert_eq!(values[i], 150.0 / 255.0);
+    assert_eq!(mask.surface.sample_channel(x, 0, 0), values[i]);
+    if clipped {
+        assert_eq!(values[3], 0.01);
+        assert_eq!(values[258].to_bits() + 1, values[i].to_bits());
+        assert_eq!(mask.surface.sample_channel(3, 0, 0), 3.0 / 255.0);
+    }
+    (values, mask)
+}
+
 #[test]
 fn rgb8_rectangle_mask_preserves_byte_coverage_at_half_float_boundaries() {
     use photocraft_doc::{Path, Subpath, VectorMask};
@@ -1093,28 +1142,7 @@ fn rgb8_rectangle_mask_preserves_byte_coverage_at_half_float_boundaries() {
             if width > 2 {
                 doc.layer_mut(sibling).unwrap().clipped = clipped;
             }
-            // Use the intact group's U16 surface for the GRAY8 conversion,
-            // or the general path coverage when it is a clipping base.
-            let original = doc.layer(id).unwrap();
-            let surface = photocraft_rgb8::rectangles::group_mask_in(&doc, original, clipped, photocraft_vector::feather::path_area);
-            assert_eq!(surface.is_some(), !clipped);
-            let values = if let Some(surface) = surface {
-                assert_eq!(surface.format().sample, SampleType::U16);
-                surface.read_region(bounds)
-            } else {
-                let general = photocraft_compose::masks::combined_mask(original, bounds).unwrap();
-                assert_eq!(general.sample_channel(256, 0, 0), general.sample_channel(258, 0, 0));
-                photocraft_vector::vector_mask_values(original.vector_mask.as_ref().unwrap(), bounds)
-            };
-            let mut mask = LayerMask::reveal_all();
-            mask.surface.write_region(bounds, &values);
-            assert_eq!(values[i], 150.0 / 255.0);
-            assert_eq!(mask.surface.sample_channel(x, 0, 0), values[i]);
-            if clipped {
-                assert_eq!(values[3], 0.01);
-                assert_eq!(values[258].to_bits() + 1, values[i].to_bits());
-                assert_eq!(mask.surface.sample_channel(3, 0, 0), 3.0 / 255.0);
-            }
+            let (values, mask) = byte_coverage_values(&doc, id, bounds, clipped, x, i);
             let mut baked = doc.clone();
             let layer = baked.layer_mut(id).unwrap();
             layer.vector_mask = None;
@@ -1150,17 +1178,7 @@ fn rgb8_rectangle_mask_preserves_byte_coverage_at_half_float_boundaries() {
                     eprintln!("near-byte mask={} rgb255={} vs CPU={}", values[258], vector[258][0] * 255.0, cpu[0].px[258][0] * 255.0);
                     assert!((vector[3][0] - cpu[0].px[3][0]).abs() < 0.00005);
                     assert_ne!(vector[3], raster[3]);
-                    // Adding a reveal-all pixel mask excludes rectangle handling
-                    // without changing either of the non-byte samples.
-                    let mut general = doc.clone();
-                    general.layer_mut(id).unwrap().mask = Some(LayerMask::reveal_all());
-                    let reference = render_to_vec(comp, &g.device, &g.queue, &general, bounds).unwrap();
-                    for j in [3, 258] {
-                        assert_eq!(vector[j], reference[j]);
-                        let point = Rect::from_xywh(j as i32, 0, 1, 1);
-                        assert_eq!(render_to_vec(comp, &g.device, &g.queue, &doc, point).unwrap()[0], vector[j]);
-                    }
-                    assert_eq!(render_to_vec(comp, &g.device, &g.queue, &doc, bounds).unwrap(), vector);
+                    check_general_mask_control(&g.device, &g.queue, comp, &doc, id, &vector, bounds);
                 }
                 checks.push((comp.acc_format(), actual));
             }

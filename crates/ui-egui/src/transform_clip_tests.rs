@@ -148,7 +148,7 @@ fn stationary_clipped_transform_preserves_group_edges() {
         let app = open_transform(doc, moving);
         let preview = composite(&app);
         assert_eq!(preview.1.scale, 1.0);
-        for (i, rgba) in canvas.pixels.chunks_exact(4).enumerate() {
+        for (i, rgba) in canvas.pixels.as_chunks::<4>().0.iter().enumerate() {
             let alpha = at(&preview, (i % 32) as f64 + 0.5, (i / 32) as f64 + 0.5)[3];
             assert_eq!((alpha * 255.0).round() as u8, rgba[0], "pixel {i}");
         }
@@ -244,7 +244,7 @@ fn changing_clipping_in_an_open_transform_refreshes_rectangular_masks() {
     use MaskAt::*;
     let check = |app: &PhotocraftApp, canvas: &[u8]| {
         let composite = styled_composite(app, 1.0);
-        for (i, rgba) in canvas.chunks_exact(4).enumerate() {
+        for (i, rgba) in canvas.as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = ((i % 32) as i32, (i / 32) as i32);
             let alpha = match &composite {
                 Some(c) => (at(c, f64::from(x) + 0.5, f64::from(y) + 0.5)[3] * 255.0).round() as u8,

@@ -1594,7 +1594,7 @@ fn follow_adjustment_on_a_lifted_selection_in_its_original_frame() {
         let direct = photocraft_compose::flatten(doc).to_rgba8();
         commit(&mut app);
         let shifted = photocraft_compose::flatten(&app.session.active().unwrap().doc).to_rgba8();
-        for (i, (old, new)) in direct.pixels.chunks_exact(4).zip(shifted.pixels.chunks_exact(4)).enumerate() {
+        for (i, (old, new)) in direct.pixels.as_chunks::<4>().0.iter().zip(shifted.pixels.as_chunks::<4>().0).enumerate() {
             assert_eq!(old != new, i / 29 == 9 && i % 29 < 12);
         }
         app.run("edit.undo", json!({})).unwrap();
@@ -2759,6 +2759,110 @@ impl Submitted {
         panic!("no submitted image")
     }
 }
+/// Compare every preview image of one warp case with its committed render, preserving the same
+/// three difference counts, the sampled spots and the failure record.
+fn warp_image_deltas(
+    images: Vec<(&'static str, Vec<[u8; 4]>)>,
+    direct: &[[u8; 4]],
+    kind: &'static str,
+    moved: bool,
+    committed: bool,
+    failures: &mut Vec<(&'static str, bool, &'static str, [usize; 3])>,
+) {
+    for (phase, pixels) in images {
+        let mut delta = [0usize; 3];
+        for (p, c) in pixels.iter().zip(direct) {
+            delta[0] += usize::from(*p != *c);
+            delta[1] += usize::from(p[3] != c[3]);
+            delta[2] += usize::from(p[3] > 0 && c[3] > 0 && p[..3] != c[..3]);
+        }
+        let spots = |v: &[[u8; 4]]| [0, 8, 10, 11, 12, 25].map(|x| v[9 * 29 + x]);
+        eprintln!("G_result {kind} {moved} {phase} committed={committed} delta={delta:?} live={:?} canvas={:?}", spots(&pixels), spots(direct));
+        if delta != [0; 3] {
+            failures.push((kind, moved, phase, delta));
+        }
+    }
+}
+
+/// The fixed context of one warp case's phase loop.
+struct WarpPhase<'a> {
+    ctx: &'a egui::Context,
+    frame: &'a mut Submitted,
+    kind: &'static str,
+    moved: bool,
+    tx: u64,
+    rev: u64,
+    red: photocraft_doc::LayerId,
+    filter: Interpolation,
+    quad: [[f64; 2]; 4],
+    rect: (i32, i32, i32, i32),
+}
+
+/// Every phase of one warp case: box, warp, back, again, plus the interior-handle pull and its
+/// restore. Keeps the same command order, assertions, mesh checks and preview reads.
+fn warp_phase_images(app: &mut PhotocraftApp, c: WarpPhase<'_>) -> Vec<(&'static str, Vec<[u8; 4]>)> {
+    let (ctx, frame, kind, moved, tx, rev, red, filter, quad) = (c.ctx, c.frame, c.kind, c.moved, c.tx, c.rev, c.red, c.filter, c.quad);
+    let (x, y, w, h) = c.rect;
+    let mut images = Vec::new();
+    for phase in ["box", "warp", "back", "again"] {
+        match phase {
+            "warp" | "again" => {
+                crate::menus::invoke(app, ctx, "edit.transform.warp", json!({})).unwrap();
+            }
+            "back" => {
+                app.run("edit.undo", json!({})).unwrap();
+            }
+            _ => {}
+        }
+        end_if_left(app);
+        follow_edits(app);
+        let t = open(app);
+        assert_eq!(t.id, tx);
+        assert_eq!(app.session.active().unwrap().selected_layers(), &[red]);
+        assert_eq!(app.session.active().unwrap().revision, rev);
+        assert_eq!(t.session.interpolation(), filter);
+        let warp = t.session.warp();
+        assert_eq!(warp.is_some(), matches!(phase, "warp" | "again"));
+        if let Some(warp) = warp {
+            for (corner, [u, v]) in quad.iter().zip([[0., 0.], [29., 0.], [29., 37.], [0., 37.]]) {
+                let (x, y) = warp.warp.map(u, v);
+                assert!((x - corner[0]).abs() < 1e-8 && (y - corner[1]).abs() < 1e-8);
+            }
+        } else {
+            assert_eq!(quad_of(t), quad);
+        }
+        eprintln!(
+            "G {kind} {moved} {phase} tx={tx} rev={rev} filter={filter:?} masks={:?} quad={:?} mapped={:?}",
+            (x, y, w, h),
+            quad_of(t),
+            warp.map(|w| [w.warp.map(0., 0.), w.warp.map(29., 37.)])
+        );
+        images.push((phase, frame.read(app, phase)));
+        if moved && kind == "column" && phase == "again" {
+            // Moving only an interior handle must restore mesh
+            // sampling, even with the same four outer corners.
+            let before = warp_mesh(app);
+            let mut pulled = before.clone();
+            pulled.points[5] += Vec2::new(3., 2.);
+            pull_mesh(app, 2, pulled);
+            let changed = warp_mesh(app);
+            for i in [0, 3, 12, 15] {
+                assert_eq!(before.points[i], changed.points[i]);
+            }
+            assert_ne!(changed.points[5], before.points[5]);
+            let _ = frame.read(app, "pulled");
+            assert!(app.transform_preview.as_ref().unwrap().clip.as_ref().unwrap().mesh_texture().is_some());
+            app.run("edit.undo", json!({})).unwrap();
+            end_if_left(app);
+            follow_edits(app);
+            assert_eq!(warp_mesh(app).points, before.points);
+            images.push(("restored", frame.read(app, "restored")));
+            assert!(app.transform_preview.as_ref().unwrap().clip.as_ref().unwrap().mesh_texture().is_none());
+        }
+    }
+    images
+}
+
 #[test]
 fn untouched_warp_respects_document_sampling_after_a_box_edit() {
     let mut failures = Vec::new();
@@ -2812,63 +2916,7 @@ fn untouched_warp_respects_document_sampling_after_a_box_edit() {
             settle(&mut app);
             let quad = quad_of(open(&app));
             let mut frame = Submitted::default();
-            let mut images = Vec::new();
-            for phase in ["box", "warp", "back", "again"] {
-                match phase {
-                    "warp" | "again" => {
-                        crate::menus::invoke(&mut app, &ctx, "edit.transform.warp", json!({})).unwrap();
-                    }
-                    "back" => {
-                        app.run("edit.undo", json!({})).unwrap();
-                    }
-                    _ => {}
-                }
-                end_if_left(&mut app);
-                follow_edits(&mut app);
-                let t = open(&app);
-                assert_eq!(t.id, tx);
-                assert_eq!(app.session.active().unwrap().selected_layers(), &[red]);
-                assert_eq!(app.session.active().unwrap().revision, rev);
-                assert_eq!(t.session.interpolation(), filter);
-                let warp = t.session.warp();
-                assert_eq!(warp.is_some(), matches!(phase, "warp" | "again"));
-                if let Some(warp) = warp {
-                    for (corner, [u, v]) in quad.iter().zip([[0., 0.], [29., 0.], [29., 37.], [0., 37.]]) {
-                        let (x, y) = warp.warp.map(u, v);
-                        assert!((x - corner[0]).abs() < 1e-8 && (y - corner[1]).abs() < 1e-8);
-                    }
-                } else {
-                    assert_eq!(quad_of(t), quad);
-                }
-                eprintln!(
-                    "G {kind} {moved} {phase} tx={tx} rev={rev} filter={filter:?} masks={:?} quad={:?} mapped={:?}",
-                    (x, y, w, h),
-                    quad_of(t),
-                    warp.map(|w| [w.warp.map(0., 0.), w.warp.map(29., 37.)])
-                );
-                images.push((phase, frame.read(&mut app, phase)));
-                if moved && kind == "column" && phase == "again" {
-                    // Moving only an interior handle must restore mesh
-                    // sampling, even with the same four outer corners.
-                    let before = warp_mesh(&app);
-                    let mut pulled = before.clone();
-                    pulled.points[5] += Vec2::new(3., 2.);
-                    pull_mesh(&mut app, 2, pulled);
-                    let changed = warp_mesh(&app);
-                    for i in [0, 3, 12, 15] {
-                        assert_eq!(before.points[i], changed.points[i]);
-                    }
-                    assert_ne!(changed.points[5], before.points[5]);
-                    let _ = frame.read(&mut app, "pulled");
-                    assert!(app.transform_preview.as_ref().unwrap().clip.as_ref().unwrap().mesh_texture().is_some());
-                    app.run("edit.undo", json!({})).unwrap();
-                    end_if_left(&mut app);
-                    follow_edits(&mut app);
-                    assert_eq!(warp_mesh(&app).points, before.points);
-                    images.push(("restored", frame.read(&mut app, "restored")));
-                    assert!(app.transform_preview.as_ref().unwrap().clip.as_ref().unwrap().mesh_texture().is_none());
-                }
-            }
+            let images = warp_phase_images(&mut app, WarpPhase { ctx: &ctx, frame: &mut frame, kind, moved, tx, rev, red, filter, quad, rect: (x, y, w, h) });
             commit(&mut app);
             assert!(app.ui.transform.is_none());
             let st = app.session.active().unwrap();
@@ -2876,19 +2924,7 @@ fn untouched_warp_respects_document_sampling_after_a_box_edit() {
             let direct = rendered.pixels.as_chunks::<4>().0;
             let committed = st.revision != rev;
             assert!(committed || !moved);
-            for (phase, pixels) in images {
-                let mut delta = [0usize; 3];
-                for (p, c) in pixels.iter().zip(direct) {
-                    delta[0] += usize::from(*p != *c);
-                    delta[1] += usize::from(p[3] != c[3]);
-                    delta[2] += usize::from(p[3] > 0 && c[3] > 0 && p[..3] != c[..3]);
-                }
-                let spots = |v: &[[u8; 4]]| [0, 8, 10, 11, 12, 25].map(|x| v[9 * 29 + x]);
-                eprintln!("G_result {kind} {moved} {phase} committed={committed} delta={delta:?} live={:?} canvas={:?}", spots(&pixels), spots(direct));
-                if delta != [0; 3] {
-                    failures.push((kind, moved, phase, delta));
-                }
-            }
+            warp_image_deltas(images, direct, kind, moved, committed, &mut failures);
             if committed {
                 app.run("edit.undo", json!({})).unwrap();
             }
@@ -4664,7 +4700,7 @@ fn isolated_transform_keeps_clipped_group_mask_coverage() {
     doc.layers.extend([base, parent]);
     let (image, _) = preview_image(&doc, id, None, area, 4096, false);
     let canvas = photocraft_compose::render(&doc, area).to_rgba8();
-    for (pixel, rgba) in image.pixels.iter().zip(canvas.pixels.chunks_exact(4)) {
+    for (pixel, rgba) in image.pixels.iter().zip(canvas.pixels.as_chunks::<4>().0) {
         assert_eq!(pixel.a(), rgba[0]);
     }
 }
@@ -6231,8 +6267,7 @@ fn a_deferred_child_density_keeps_its_mask_on_the_original_grid() {
                     let expected = if phase == "initial" { &original } else { current.as_ref().unwrap_or(&original) }.pixels.as_chunks::<4>().0;
                     let mut diff = [0usize; 6];
                     let mut idx = Vec::new();
-                    let mut i = 0;
-                    for (a, b) in shown.iter().zip(expected) {
+                    for (i, (a, b)) in shown.iter().zip(expected).enumerate() {
                         let c = Color32::from_rgba_unmultiplied(b[0], b[1], b[2], b[3]).to_array();
                         diff[0] += usize::from(*a != c);
                         let straight = Color32::from_rgba_premultiplied(a[0], a[1], a[2], a[3]).to_srgba_unmultiplied();
@@ -6240,7 +6275,6 @@ fn a_deferred_child_density_keeps_its_mask_on_the_original_grid() {
                         if *a != c {
                             idx.push(i);
                         }
-                        i += 1;
                         diff[1] += usize::from(a[3] != b[3]);
                         diff[2] += usize::from(a[3] > 0 && a[..3] != b[..3]);
                         diff[3] += usize::from(b[3] > 0 && a[..3] != b[..3]);

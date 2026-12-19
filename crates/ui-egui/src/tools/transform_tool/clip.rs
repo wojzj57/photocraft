@@ -1687,7 +1687,7 @@ mod mask_tests {
     #[test]
     fn wide_prefixes_only_read_requested_rows_and_share_destination_tiles() {
         // Index arithmetic only. No vector surface is allocated.
-        let start = photocraft_geom::TILE_SIZE as i32;
+        let start = photocraft_geom::TILE_SIZE;
         let shown = Rect::new(start - 4, 1, start + 4, 9);
         let mut batches = Vec::new();
         hard_batches(shown, true, |r| batches.push(r));
