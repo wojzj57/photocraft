@@ -6487,3 +6487,189 @@ fn a_placed_double_mask_reuses_its_source_across_a_base_opacity_edit() {
     assert_eq!(quad_of(open(&app)), corners([1., 0., 30., 37.]));
     assert!(frame.read(&mut app, "again") == fresh_at(&app, 1.), "re-entry matches a fresh session");
 }
+
+/// The colour texture actually bound to the mesh, rather than the L0.
+fn mesh_image(app: &PhotocraftApp) -> Arc<egui::ColorImage> {
+    app.transform_preview.as_ref().unwrap().clip.as_ref().unwrap().mesh_texture().unwrap().level_image(0).unwrap().0
+}
+
+/// One normal main-canvas pass. Preparation passes only maintain the uploads
+/// and frees; a sampled pass tessellates the pass's own shapes and reads the
+/// pixels of the one non-transparent 29×37 transform texture they bind.
+fn canvas_tick(ctx: &egui::Context, app: &mut PhotocraftApp, frame: &mut Submitted, sample: bool) -> Option<Vec<[u8; 4]>> {
+    let mut pass = ctx.run_ui(
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.))), ..Default::default() },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| crate::canvas::testing::document_area(app, ui));
+        },
+    );
+    frame.upload(&pass);
+    let freed = pass.textures_delta.free.clone();
+    pass.textures_delta.clear();
+    let out = sample.then(|| {
+        let draws = ctx.tessellate(pass.shapes, pass.pixels_per_point);
+        let mut bound = None;
+        for draw in &draws {
+            let egui::epaint::Primitive::Mesh(mesh) = &draw.primitive else { continue };
+            let Some(image) = frame.0.get(&mesh.texture_id) else { continue };
+            if image.size != [29, 37] || image.pixels.iter().all(|p| p.a() == 0) {
+                continue;
+            }
+            assert!(bound.is_none(), "one bound transform texture");
+            bound = Some((mesh, image, &draw.clip_rect));
+        }
+        let (mesh, image, clip) = bound.expect("a bound transform texture");
+        assert!(!mesh.indices.is_empty());
+        let mut uv = egui::Rect::NOTHING;
+        let mut pos = egui::Rect::NOTHING;
+        for &i in &mesh.indices {
+            let v = mesh.vertices[i as usize];
+            assert_eq!(v.color.to_array(), [255; 4]);
+            uv.extend_with(v.uv);
+            pos.extend_with(v.pos);
+        }
+        assert_eq!(uv, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)));
+        let zoom = app.ui.views[0].zoom;
+        let left_top = pos.min;
+        for &i in &mesh.indices {
+            let v = mesh.vertices[i as usize];
+            let at = left_top + egui::vec2(v.uv.x * 29., v.uv.y * 37.) * zoom;
+            assert!((v.pos - at).length() < 0.01);
+        }
+        assert!(clip.contains_rect(egui::Rect::from_min_size(left_top, egui::vec2(29., 37.) * zoom)));
+        image.pixels.iter().map(|c| c.to_array()).collect::<Vec<_>>()
+    });
+    for id in freed {
+        frame.0.remove(&id);
+    }
+    out
+}
+
+/// Each group opens the same document, hides the group, styles the base and
+/// enters an unedited Warp. Only the control group follows the disable edit.
+fn disabled_mask_session(
+    d: Document,
+    red: LayerId,
+    group: LayerId,
+    sync: bool,
+) -> (Box<PhotocraftApp>, Submitted, egui::Context, Arc<egui::ColorImage>, Arc<egui::ColorImage>) {
+    let mut app = select_red(d, red);
+    app.ui.tool = Tool::Move;
+    app.ui.extras.rulers = false;
+    let ctx = app.ctx().clone();
+    PhotocraftApp::setup_context(&ctx, Default::default());
+    let mut frame = Submitted::default();
+    for _ in 0..4 {
+        canvas_tick(&ctx, &mut app, &mut frame, false);
+    }
+    assert_eq!(app.ui.views.len(), 1);
+    let v = &mut app.ui.views[0];
+    v.zoom = 1.;
+    v.center = [14.5, 18.5];
+    v.clear_pending();
+    canvas_tick(&ctx, &mut app, &mut frame, false);
+    crate::menus::invoke(&mut app, &ctx, "edit.freeTransform", json!({})).unwrap();
+    canvas_tick(&ctx, &mut app, &mut frame, false);
+    edit_above_red(&mut app, red, json!({"layer": group.0, "visible": false}));
+    canvas_tick(&ctx, &mut app, &mut frame, false);
+    edit_red_command(&mut app, red, "layer.layerStyle.stroke", json!({"layer": red.0, "position": "outside", "size": 3, "color": "#00ff00"}));
+    canvas_tick(&ctx, &mut app, &mut frame, false);
+    crate::menus::invoke(&mut app, &ctx, "edit.transform.warp", json!({})).unwrap();
+    canvas_tick(&ctx, &mut app, &mut frame, false);
+    let stable = canvas_tick(&ctx, &mut app, &mut frame, true).unwrap();
+    let live = app.session.active().unwrap().doc.layer(red).unwrap();
+    assert!(live.vector_mask.as_ref().unwrap().enabled && live.vector_mask.as_ref().unwrap().linked);
+    let p = live.mask.as_ref().unwrap();
+    assert!(p.enabled && !p.linked && p.surface.sample_channel(23, 18, 0) == 1.);
+    assert_eq!(stable[18 * 29 + 23][3], 0, "the linked half mask hides (23,18) before disable");
+    let before_l0 = moving_image(&app);
+    let before_mesh = mesh_image(&app);
+    let prior = app.session.active().unwrap().revision;
+    app.run("layer.vectorMask.edit", json!({"layer": red.0, "enabled": false})).unwrap();
+    assert_ne!(app.session.active().unwrap().revision, prior);
+    assert!(!app.session.active().unwrap().doc.layer(red).unwrap().vector_mask.as_ref().unwrap().enabled);
+    if sync {
+        end_if_left(&mut app);
+        follow_edits(&mut app);
+    }
+    (app, frame, ctx, before_l0, before_mesh)
+}
+
+/// Compare the bound transform texture with the document and a freshly
+/// followed control group at the same box position.
+/// Count the differences of the bound texture against the document and
+/// against the followed control separately; keep the alpha and visible-RGB
+/// relations of the original judgement.
+fn compare_bound(shown: &[[u8; 4]], expected: &[[u8; 4]], app: &PhotocraftApp, control: &PhotocraftApp) -> [usize; 4] {
+    let direct = photocraft_compose::flatten(&app.session.active().unwrap().doc).to_rgba8();
+    let doc = direct.pixels.as_chunks::<4>().0;
+    let mut diff = [0usize; 4];
+    for (a, b) in shown.iter().zip(doc) {
+        let dst = Color32::from_rgba_unmultiplied(b[0], b[1], b[2], b[3]).to_array();
+        diff[0] += usize::from(*a != dst);
+        diff[2] += usize::from(a[3] != b[3]);
+        diff[3] += usize::from(a[3] > 0 && b[3] > 0 && a[..3] != b[..3]);
+    }
+    assert_eq!(shown.len(), expected.len());
+    diff[1] = shown.iter().zip(expected).filter(|(a, b)| a != b).count();
+    let control_doc = photocraft_compose::flatten(&control.session.active().unwrap().doc).to_rgba8();
+    let control_direct = control_doc.pixels.as_chunks::<4>().0;
+    diff[1] += expected.iter().zip(control_direct).filter(|(a, b)| **a != Color32::from_rgba_unmultiplied(b[0], b[1], b[2], b[3]).to_array()).count();
+    eprintln!("AE-B at23={:?} doc23={:?} control23={:?} diff={diff:?}", shown[18 * 29 + 23], doc[18 * 29 + 23], expected[18 * 29 + 23]);
+    diff
+}
+
+#[test]
+fn a_disabled_vector_mask_rebuilds_the_first_warp_frame() {
+    use photocraft_doc::{Path, Subpath, VectorMask};
+    let (source, red, group) = fractional_window(false);
+    let mut doc = (*source.session.active().unwrap().doc).clone();
+    let path = Path::new(vec![Subpath::polygon(&[(0., 0.), (14.5, 0.), (14.5, 37.), (0., 37.)])]);
+    doc.layer_mut(red).unwrap().vector_mask = Some(VectorMask::new(path));
+    let mut setup = select_red(doc, red);
+    setup.run("layer.layerMask.revealAll", json!({"layer": red.0})).unwrap();
+    setup.run("layer.layerMask.linked", json!({"layer": red.0, "linked": false})).unwrap();
+    let d = (*setup.session.active().unwrap().doc).clone();
+    let (mut app, mut frame, ctx, before_l0, before_mesh) = disabled_mask_session(d.clone(), red, group, false);
+    let (mut control, mut control_frame, control_ctx, _, _) = disabled_mask_session(d, red, group, true);
+    let tx = open(&app).id;
+    assert!(app.transform_preview.as_ref().unwrap().follow.as_ref().unwrap().revision != app.session.active().unwrap().revision);
+    assert_eq!(control.transform_preview.as_ref().unwrap().follow.as_ref().unwrap().revision, control.session.active().unwrap().revision);
+    let mut failures = Vec::new();
+    let mut first_l0 = None;
+    let mut first_mesh = None;
+    for (i, zoom) in [1., 1., 1., 0.5, 1.].into_iter().enumerate() {
+        assert_eq!(app.ui.views[0].zoom, zoom);
+        assert_eq!(control.ui.views[0].zoom, zoom);
+        let a = &mut app;
+        a.ui.views[0].center = [14.5, 18.5];
+        a.ui.views[0].clear_pending();
+        let shown = canvas_tick(&ctx, a, &mut frame, true).unwrap();
+        let c = &mut control;
+        c.ui.views[0].center = [14.5, 18.5];
+        c.ui.views[0].clear_pending();
+        let expected = canvas_tick(&control_ctx, c, &mut control_frame, true).unwrap();
+        assert_eq!(open(a).id, tx);
+        if i == 0 {
+            first_l0 = Some(moving_image(a));
+            first_mesh = Some(mesh_image(a));
+        } else if i < 3 {
+            assert!(Arc::ptr_eq(first_l0.as_ref().unwrap(), &moving_image(a)));
+            assert!(Arc::ptr_eq(first_mesh.as_ref().unwrap(), &mesh_image(a)));
+        }
+        let diff = compare_bound(&shown, &expected, a, c);
+        if diff != [0; 4] {
+            failures.push((i, diff));
+        }
+        if i == 2 {
+            app.ui.views[0].zoom = 0.5;
+            control.ui.views[0].zoom = 0.5;
+        } else if i == 3 {
+            app.ui.views[0].zoom = 1.;
+            control.ui.views[0].zoom = 1.;
+        }
+    }
+    assert!(!Arc::ptr_eq(&before_l0, first_l0.as_ref().unwrap()));
+    assert!(!Arc::ptr_eq(&before_mesh, first_mesh.as_ref().unwrap()));
+    assert!(failures.is_empty(), "{failures:?}");
+}

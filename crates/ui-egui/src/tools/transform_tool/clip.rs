@@ -1035,11 +1035,12 @@ fn place_feather(app: &mut PhotocraftApp, zoom: f32) {
 pub(super) fn prepare_translation(app: &mut PhotocraftApp, zoom: f32) {
     use craft::imaging::ui::transform_preview::{StyledBudget, StyledPreview};
     // A session that has not followed its document cannot use a placed
-    // destination stack; let the ordinary follow rebuild source and
-    // stack together instead of showing the bare source with an old stack.
+    // destination stack or read the moving texture into an active Warp;
+    // let the ordinary follow rebuild the source before either pass uses it.
     if app.transform_preview.as_ref().is_some_and(|pv| {
-        pv.clip.as_ref().is_some_and(|c| c.placed_feather)
-            && app.session.active().is_some_and(|st| st.doc.id == pv.doc.id && pv.follow.as_ref().is_some_and(|f| f.revision != st.revision))
+        pv.clip.as_ref().is_some_and(|c| {
+            c.placed_feather || app.ui.transform.as_ref().is_some_and(|t| t.session.warp().is_some())
+        }) && app.session.active().is_some_and(|st| st.doc.id == pv.doc.id && pv.follow.as_ref().is_some_and(|f| f.revision != st.revision))
     }) {
         super::follow_edits(app);
     }
