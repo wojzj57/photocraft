@@ -6,6 +6,8 @@ use photocraft_geom::Rect;
 use photocraft_raster::Surface;
 
 pub mod cache;
+mod feather;
+pub use feather::GroupFeather;
 
 /// Masks applied after both the source and its effects have been drawn.
 pub fn hides_effects(layer: &Layer) -> bool {

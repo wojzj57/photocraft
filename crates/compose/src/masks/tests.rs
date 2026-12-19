@@ -18,6 +18,159 @@ fn masked_group(path: Path) -> photocraft_doc::Document {
 }
 
 #[test]
+fn group_vector_feather_commutes_with_a_canvas_crop() {
+    use photocraft_geom::Affine;
+    // Original polygons: one is inside the canvas, the other spans it
+    // horizontally so an inverted mask cuts out a full-width strip.
+    let corner = Subpath::polygon(&[(0.25, 0.375), (41.5, 0.375), (22.0, 26.0), (0.25, 19.0)]);
+    let strip = Subpath::polygon(&[(-34.0, 0.625), (189.0, 0.625), (189.0, 21.0), (-34.0, 21.0)]);
+    let crop = Rect::new(0, 0, 57, 39);
+    let (dx, dy) = (17, 23);
+    for (shape, inverted) in [(strip, true), (corner, false)] {
+        let mut path = Path::new(vec![shape]);
+        path.inverted = inverted;
+        for feather in [0.0, 1.0] {
+            let alpha = |path, area| {
+                let mut doc = masked_group(path);
+                doc.layers[0].vector_mask.as_mut().unwrap().feather = feather;
+                crate::render(&doc, area).px.iter().map(|p| (p[3] * 255.0).round() as u8).collect::<Vec<_>>()
+            };
+            let tight = alpha(path.clone(), crop);
+            let shifted = alpha(path.transform(&Affine::translate(dx.into(), dy.into())), crop.translate(dx, dy));
+            let diffs = tight.iter().zip(&shifted).map(|(a, b)| a.abs_diff(*b)).filter(|&d| d != 0);
+            let worst = diffs.clone().max().unwrap_or(0);
+            assert_eq!(diffs.count(), 0, "feather {feather}, inverted {inverted}, worst {worst}");
+        }
+    }
+}
+
+#[test]
+fn group_vector_feather_preserves_the_spanning_axis_and_distant_samples() {
+    use photocraft_vector::feather::reach;
+    let canvas = Rect::new(0, 0, 91, 91);
+    let radius = reach(feather_sigma(1.0)) as i32;
+    let strip = [(-14.0, 0.375), (109.0, 0.375), (109.0, 72.125), (-14.0, 72.125)];
+    for transposed in [false, true] {
+        let points = strip.map(|(x, y)| if transposed { (y, x) } else { (x, y) });
+        let mut group = Layer::group("cutout", vec![]);
+        let mut path = Path::new(vec![Subpath::polygon(&points)]);
+        path.inverted = true;
+        group.vector_mask = Some(VectorMask { feather: 1.0, ..VectorMask::new(path) });
+        let ordinary = combined_mask(&group, canvas).unwrap();
+        let edge = photocraft_rgb8::masks::GroupFeather::new(&group, canvas, true, feather_sigma, reach, path_area).unwrap();
+        let result = edge.surface(photocraft_vector::CompiledVectorMask::new, photocraft_vector::CompiledVectorMask::render_sequential, gaussian);
+        let reference = build_mask(&group, canvas.inflate(radius + 1));
+        assert_eq!(result.read_region(canvas), reference.read_region(canvas));
+        let interior = if transposed { Rect { x0: radius, ..canvas } } else { Rect { y0: radius, ..canvas } };
+        assert_eq!(result.read_region(interior), ordinary.read_region(interior));
+        assert_ne!(result.sample_channel(0, 0, 0), ordinary.sample_channel(0, 0, 0));
+        assert!(canvas.contains_rect(&result.content_bounds()));
+        assert_eq!(combined_mask(&group, canvas).unwrap().read_region(canvas), ordinary.read_region(canvas));
+    }
+}
+
+#[test]
+fn group_vector_feather_replaces_only_the_reachable_band() {
+    use photocraft_vector::feather::reach;
+    let radius = reach(feather_sigma(1.0)) as i32;
+    // The lower fractional edge is near a rounding boundary. Even the
+    // running sum's residue from the distant upper edge can flip a byte.
+    for (w, h, spanning) in [(16, 16, true), (1, 16, true), (23, 19, false), (5, 4, false)] {
+        for transpose in [false, true] {
+            let (l, r, b) = if spanning { (-8.0, f64::from(w) + 8.0, 8.510689735412598) } else { (0.375, f64::from(w) - 0.5, f64::from(h) - 0.25) };
+            let points = [(l, 0.125), (r, 0.125), (r, b), (l, b)].map(|(x, y)| if transpose { (y, x) } else { (x, y) });
+            let mut path = Path::new(vec![Subpath::polygon(&points)]);
+            path.inverted = spanning;
+            let mut doc = masked_group(path);
+            doc.size = if transpose { photocraft_geom::Size::new(h, w) } else { photocraft_geom::Size::new(w, h) };
+            doc.layers[0].vector_mask.as_mut().unwrap().feather = 1.0;
+            let canvas = doc.bounds();
+            let group = &doc.layers[0];
+            let ordinary = combined_mask(group, canvas).unwrap();
+            let expanded = build_mask(group, canvas.inflate(radius + 1));
+            let patterns = crate::pattern::PreparedPatterns::new(&[], 0);
+            let cx = crate::Ctx::for_doc(&doc, &patterns);
+            let mask = crate::mask_vals(group, canvas, &cx).unwrap();
+            let pixels = crate::render(&doc, canvas).to_rgba8();
+            let mut changed = (0, 0);
+            for (i, &v) in mask.iter().enumerate() {
+                let x = i as i32 % canvas.x1;
+                let y = i as i32 / canvas.x1;
+                let edge = if spanning { (if transpose { x } else { y }) < radius } else { !canvas.inflate(-radius).contains(x, y) };
+                let expected = if edge { &expanded } else { &ordinary }.sample_channel(x, y, 0);
+                changed.0 += usize::from(v != expected);
+                changed.1 += usize::from(pixels.pixels[i * 4 + 3] != (expected * 255.0).round() as u8);
+            }
+            assert_eq!(changed, (0, 0), "{w}x{h} transpose {transpose}: U16 and alpha byte mismatches");
+        }
+    }
+}
+
+#[test]
+fn group_vector_feather_keeps_ambiguous_edges_on_the_general_path() {
+    let mut doc = masked_group(Path::new(vec![Subpath::polygon(&[(0.25, 0.5), (49.0, 0.5), (44.0, 32.0), (0.25, 31.0)])]));
+    doc.layers[0].vector_mask.as_mut().unwrap().feather = 1.0;
+    let sample = Rect::new(0, 0, 9, 8);
+    let mut cases = vec![
+        Subpath::polygon(&[(-10.0, 0.5), (170.0, 0.5), (169.0, 33.0), (-10.0, 33.0)]),
+        Subpath::polygon(&[(-0.5, 0.5), (170.0, 0.5), (170.0, 33.0), (-0.5, 33.0)]),
+        Subpath::polygon(&[(0.0, 0.5), (49.0, 0.5), (49.0, 33.0), (0.0, 33.0)]),
+        Subpath::polygon(&[(2.0, -5.0), (39.0, -5.0), (39.0, -0.5), (2.0, -0.5)]),
+    ];
+    let mut curved = doc.layers[0].vector_mask.as_ref().unwrap().path.subpaths[0].clone();
+    curved.knots[1].out_ctrl.y = -0.5;
+    cases.push(curved);
+    let check = |other: &photocraft_doc::Document| {
+        let layer = &other.layers[0];
+        let expected = combined_mask(layer, other.bounds()).unwrap().read_region(sample);
+        let patterns = crate::pattern::PreparedPatterns::new(&[], 0);
+        let cx = crate::Ctx::for_doc(other, &patterns);
+        assert_eq!(crate::mask_vals(layer, sample, &cx).unwrap(), expected);
+    };
+    for sub in cases {
+        let mut other = doc.clone();
+        other.layers[0].vector_mask.as_mut().unwrap().path = Path::new(vec![sub]);
+        check(&other);
+    }
+    let mut high = doc.clone();
+    high.depth = SampleType::U16;
+    check(&high);
+    let changes: &[fn(&mut Layer)] = &[
+        |l| l.mask = Some(LayerMask::reveal_all()),
+        |l| l.vector_mask.as_mut().unwrap().density = 0.75,
+        |l| l.vector_mask.as_mut().unwrap().feather = 0.5,
+        |l| l.vector_mask.as_mut().unwrap().feather = 2.0,
+        |l| l.vector_mask.as_mut().unwrap().path = Path::default(),
+        |l| l.vector_mask.as_mut().unwrap().path.subpaths[0].closed = false,
+        |l| l.vector_mask.as_mut().unwrap().path.subpaths.push(Subpath::polygon(&[(3.0, 3.0), (6.0, 3.0), (4.0, 5.0)])),
+    ];
+    for change in changes {
+        let mut other = doc.clone();
+        change(&mut other.layers[0]);
+        check(&other);
+    }
+}
+
+#[test]
+fn group_vector_feather_declines_large_working_sets_before_rasterizing() {
+    // No pixels allocated. Very long lines can exhaust the working set
+    // even when three dense planes fit comfortably.
+    let eligible = |w: i32, h: i32, feather| {
+        let canvas = Rect::new(0, 0, w, h);
+        let (r, b) = (f64::from(w) - 0.25, f64::from(h) - 0.25);
+        let path = Path::new(vec![Subpath::polygon(&[(0.25, 0.25), (r, 0.25), (r, b), (0.25, b)])]);
+        let mut group = Layer::group("window", vec![]);
+        group.vector_mask = Some(VectorMask { feather, ..VectorMask::new(path) });
+        photocraft_rgb8::masks::GroupFeather::new(&group, canvas, true, feather_sigma, photocraft_vector::feather::reach, path_area).is_some()
+    };
+    assert!(eligible(1, 1, 1.0));
+    assert!(!eligible(1, 1, 1000.0));
+    for (w, h) in [(10_000, 10_000), (5_000_000, 2), (2, 5_000_000), (i32::MAX, i32::MAX)] {
+        assert!(!eligible(w, h, 1.0));
+    }
+}
+
+#[test]
 fn group_mask_rounds_each_axis_before_multiplying_at_corners() {
     // Just below half a pixel on both axes. Both counts reach a half-cell
     // at five fractional bits, whereas rounding directly would round down.

@@ -46,6 +46,27 @@ fn painted(name: &str, fmt: PixelFormat, rgba: [f32; 4]) -> Layer {
 }
 
 #[test]
+fn group_vector_feather_matches_a_larger_canvas_on_the_gpu() {
+    let Some(mut gpu) = crate::parity::gpu() else { return };
+    let mut doc = Document::new("edge", Size::new(44, 34), ColorMode::Rgb, SampleType::U8);
+    let fill = painted("ink", doc.pixel_format(), [1.0; 4]);
+    let mut group = Layer::group("window", vec![fill]);
+    let path = Path::new(vec![Subpath::polygon(&[(18.0, 22.0), (43.75, 22.0), (43.75, 33.625), (18.0, 33.625)])]);
+    group.vector_mask = Some(VectorMask { feather: 1.0, ..VectorMask::new(path) });
+    doc.layers.push(group);
+    let area = Rect::new(28, 26, 44, 34);
+    // A larger canvas exposes the empty space beyond the path on both axes.
+    let mut large = doc.clone();
+    large.size = Size::new(62, 51);
+    let reference = photocraft_compose::render(&large, area);
+    let pixels = photocraft_gpu::render_to_vec(&mut gpu.comp, &gpu.device, &gpu.queue, &doc, area).unwrap();
+    assert_eq!(pixels.len(), reference.px.len());
+    let worst = pixels.iter().zip(&reference.px).map(|(a, b)| (a[3] - b[3]).abs()).fold(0.0f32, f32::max);
+    eprintln!("feathered group vs larger canvas: max alpha difference {worst}");
+    assert!(worst <= 1.0 / 255.0 + 1e-6, "cropping changed group alpha by {worst}");
+}
+
+#[test]
 fn group_mask_pages_follow_path_and_depth_changes() {
     let Some(mut gpu) = crate::parity::gpu() else { return };
     let mut paged = gpu.comp.sibling();

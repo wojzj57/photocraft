@@ -161,10 +161,10 @@ pub fn purge_cache() -> usize {
     cache().lock().unwrap_or_else(|e| e.into_inner()).clear()
 }
 
-fn key(layer: &Layer, canvas: Rect, rectangles: bool) -> u64 {
+fn key(layer: &Layer, canvas: Rect, native_group: bool) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     layer.id.0.hash(&mut h);
-    rectangles.hash(&mut h);
+    native_group.hash(&mut h);
     (canvas.x0, canvas.y0, canvas.x1, canvas.y1).hash(&mut h);
     format!("{:?}", layer.vector_mask).hash(&mut h);
     if let Some(m) = &layer.mask {
@@ -177,10 +177,10 @@ fn key(layer: &Layer, canvas: Rect, rectangles: bool) -> u64 {
     h.finish()
 }
 
-/// The caller supplies the rasterizer. Keep the general and byte-coverage
-/// surfaces separate even when the mask itself is unchanged.
-pub fn get_or_build(layer: &Layer, canvas: Rect, rectangles: bool, build: impl FnOnce() -> Surface) -> Surface {
-    cached_mask(cache(), key(layer, canvas, rectangles), || (build(), layer.mask.as_ref().map(|m| m.surface.clone())))
+/// Keep general and document-specific surfaces separate even for identical
+/// inputs. Hard and feathered groups have distinct vector feather values.
+pub fn get_or_build(layer: &Layer, canvas: Rect, native_group: bool, build: impl FnOnce() -> Surface) -> Surface {
+    cached_mask(cache(), key(layer, canvas, native_group), || (build(), layer.mask.as_ref().map(|m| m.surface.clone())))
 }
 
 #[cfg(test)]

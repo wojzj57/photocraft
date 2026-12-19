@@ -600,7 +600,9 @@ impl<'a> Planner<'a> {
         let group = group_clipped_above
             .filter(|_| which == Masks::All)
             .and_then(|clipped| photocraft_rgb8::rectangles::group_mask_in(self.cx.doc, layer, clipped, photocraft_vector::feather::path_area));
-        if let Some(c) = group.or_else(|| photocraft_compose::masks::combined_mask(source, self.cx.canvas)) {
+        if let Some(c) =
+            group.or_else(|| crate::rgb8::feathered_group(self.cx.doc, source)).or_else(|| photocraft_compose::masks::combined_mask(source, self.cx.canvas))
+        {
             let default = c.default_pixel().first().copied().unwrap_or(1.0);
             return Some(MaskUse { layer: layer.id, role, surface: SurfaceRef::Derived(std::sync::Arc::new(c)), density: 1.0, default });
         }

@@ -65,10 +65,17 @@ fn mask_bytes(values: &[f32], rect: Rect) -> Step {
 
 type GroupMasks = HashMap<*const Layer, Step>;
 
+pub(crate) fn feathered_group(doc: &Document, layer: &Layer) -> Option<photocraft_raster::Surface> {
+    use photocraft_vector::{CompiledVectorMask, feather};
+    let native = crate::fx::rgb8(doc.mode, doc.depth);
+    photocraft_rgb8::masks::GroupFeather::new(layer, doc.bounds(), native, feather::feather_sigma, feather::reach, feather::path_area)
+        .map(|mask| mask.surface(CompiledVectorMask::new, CompiledVectorMask::render_sequential, feather::gaussian))
+}
+
 fn analyze(doc: &Document, layers: &[Layer], rect: Rect, groups: Option<(&Steps, &RefCell<GroupMasks>)>) -> Rc<[Step]> {
     let canvas = doc.bounds();
     let mask = |l: &Layer, r| {
-        let feathered = masks::has_feather(l).then(|| masks::combined_mask(l, canvas)).flatten();
+        let feathered = masks::has_feather(l).then(|| feathered_group(doc, l).or_else(|| masks::combined_mask(l, canvas))).flatten();
         photocraft_rgb8::masks::sample(l, r, feathered, |vm| photocraft_vector::vector_mask_values(vm, r))
     };
     let inputs = Inputs {

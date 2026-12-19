@@ -13,12 +13,15 @@ pub fn candidate(layer: &Layer, native_rgb8: bool, clipped_above: bool) -> Optio
 }
 
 fn hard_group(layer: &Layer, native_rgb8: bool) -> Option<&VectorMask> {
+    plain_group(layer, native_rgb8).filter(|vm| vm.feather == 0.0)
+}
+
+pub(crate) fn plain_group(layer: &Layer, native_rgb8: bool) -> Option<&VectorMask> {
     let vm = layer.vector_mask.as_ref()?;
     let LayerContent::Group(group) = &layer.content else { return None };
     (native_rgb8
         && vm.enabled
         && vm.density == 1.0
-        && vm.feather == 0.0
         && layer.blend == photocraft_color::BlendMode::PassThrough
         && layer.opacity == 1.0
         && layer.fill_opacity == 1.0
@@ -133,6 +136,14 @@ impl Span {
     }
 }
 
+pub(crate) fn axis_aligned(sub: &Subpath) -> bool {
+    let [a, b, c, d] = sub.knots.as_slice() else { return false };
+    let (a, b, c, d) = (a.anchor, b.anchor, c.anchor, d.anchor);
+    let horizontal = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x;
+    let vertical = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
+    horizontal || vertical
+}
+
 struct Rectangle {
     pixels: Rect,
     x: Span,
@@ -141,8 +152,8 @@ struct Rectangle {
 
 impl Rectangle {
     fn new(sub: &Subpath) -> Option<Self> {
-        let [a, b, c, d] = sub.knots.as_slice() else { return None };
-        if !sub.closed || sub.op != PathOp::Combine {
+        let [a, _, c, _] = sub.knots.as_slice() else { return None };
+        if !sub.closed || sub.op != PathOp::Combine || !axis_aligned(sub) {
             return None;
         }
         // Use the interactive shape coordinate limit. A linked knot can still
@@ -154,12 +165,7 @@ impl Rectangle {
                 return None;
             }
         }
-        let (a, b, c, d) = (a.anchor, b.anchor, c.anchor, d.anchor);
-        let horizontal = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x;
-        let vertical = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
-        if !horizontal && !vertical {
-            return None;
-        }
+        let (a, c) = (a.anchor, c.anchor);
         let (l, t, r, b) = (a.x.min(c.x), a.y.min(c.y), a.x.max(c.x), a.y.max(c.y));
         let pixels = Rect::new(l.floor() as i32, t.floor() as i32, r.ceil() as i32, b.ceil() as i32);
         // Require distinct edge pixels on each axis, before quantizing or clipping.

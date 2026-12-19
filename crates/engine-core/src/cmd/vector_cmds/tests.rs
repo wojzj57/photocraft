@@ -1025,6 +1025,26 @@ fn rasterizing_a_vector_mask_keeps_what_the_masks_show() {
 }
 
 #[test]
+fn rasterizing_a_feathered_group_preserves_the_canvas_edge() {
+    let mut s = session(41, 33, 8);
+    let mut group = Layer::group("window", vec![Layer::new("ink", LayerContent::Fill(Fill::Solid(Color::BLACK)))]);
+    let id = group.id;
+    let mut path = Path::new(vec![Subpath::polygon(&[(-9.0, 0.25), (51.0, 0.25), (51.0, 15.0), (-9.0, 15.0)])]);
+    path.inverted = true;
+    group.vector_mask = Some(VectorMask { feather: 1.0, ..VectorMask::new(path) });
+    s.edit("group", |doc, _| {
+        doc.layers.push(group);
+        Ok(())
+    })
+    .unwrap();
+    let pixels = |d: &Document| photocraft_compose::render_layer_in(d, d.layer(id).unwrap(), d.bounds()).to_rgba8().pixels;
+    let expected = pixels(doc(&s));
+    assert!(expected[3] > 0 && expected[3] < 255);
+    s.execute("layer.rasterize.vectorMask", json!({"layer": id.0})).unwrap();
+    assert_eq!(pixels(doc(&s)), expected);
+}
+
+#[test]
 fn rasterizing_a_group_keeps_the_edited_mask_and_undo_pixels() {
     let mut s = session(31, 23, 8);
     let group = Layer::group("window", vec![Layer::new("ink", LayerContent::Fill(Fill::Solid(Color::BLACK)))]);
