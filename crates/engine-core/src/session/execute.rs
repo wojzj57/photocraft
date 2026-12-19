@@ -411,10 +411,8 @@ impl Session {
         // document, seconds on the CPU path, #1773), a new or deleted layer's bounds (a
         // duplicate or a paste), and everything when that can't be bounded. A command may still
         // report its own, tighter damage after this.
-        let damage = crate::damage::step_damage(&before, &st.doc);
+        let (damage, exterior) = crate::damage::edit_damage(&before, &st.doc);
         let keep_clean = st.keeps_clean(&before);
-        #[cfg(any(test, debug_assertions))]
-        let hint_before = before.clone();
         let key = self.coalesce_request.clone();
         let fold = self.typed_layer;
         let st = self.active_mut().ok_or(EngineError::NoDocument)?;
@@ -451,11 +449,7 @@ impl Session {
         st.last_damage = damage;
         st.record_damage();
         self.samplers_removed += samplers_removed;
-        // An `Arc` clone (history keeps the same document); dropped when the command ends.
-        #[cfg(any(test, debug_assertions))]
-        {
-            self.hint_before = Some(hint_before);
-        }
+        self.hint_before = (cfg!(any(test, debug_assertions)) || damage.is_none() || !exterior.is_empty()).then_some((before, exterior));
         if damage.is_none_or(|d| !d.is_empty()) {
             for edited in &crate::registry::hooks().pixels_edited {
                 edited(self);
@@ -469,23 +463,32 @@ impl Session {
     /// precision. The redraw area becomes the intersection of the two, so a hint can only narrow
     /// it (or bound a change `step_damage` can't). The hint is first grown as `step_damage` grows
     /// a change (by a mask's feather and by effects, `grow_hint`), so the intersection keeps a
-    /// dab's soft ring and shadow. In debug and test builds, a hint that misses a tile the edit
+    /// dab's soft ring and shadow. A change to a clipping base's exterior or a shadow
+    /// reaching beyond the dab's padding survives even a hint covering only the dab.
+    /// In debug and test builds, a hint that misses a tile the edit
     /// changed is counted in [`Session::damage_misses`] and logged; it never panics.
     pub fn hint_damage(&mut self, rect: photocraft_geom::Rect) {
-        #[cfg(any(test, debug_assertions))]
-        if let Some(before) = self.hint_before.take()
+        let mut exterior = photocraft_geom::Rect::EMPTY;
+        if let Some((before, required)) = self.hint_before.take()
             && let Some(st) = self.active()
             && st.doc.id == before.id
         {
-            let misses = crate::damage::hint_misses(&before, &st.doc, rect);
-            if misses > 0 {
-                let step = st.history.undo_label().unwrap_or("?");
-                eprintln!("warning: `{step}` hinted damage {rect:?} that misses {misses} changed tile(s); the canvas may not redraw them");
-                self.damage_misses += misses;
+            exterior = required;
+            if st.last_damage.is_none() {
+                exterior = exterior.union(&crate::damage::unbounded_exterior_damage(&before, &st.doc));
+            }
+            #[cfg(any(test, debug_assertions))]
+            {
+                let misses = crate::damage::hint_misses(&before, &st.doc, rect);
+                if misses > 0 {
+                    let step = st.history.undo_label().unwrap_or("?");
+                    eprintln!("warning: `{step}` hinted damage {rect:?} that misses {misses} changed tile(s); the canvas may not redraw them");
+                    self.damage_misses += misses;
+                }
             }
         }
         let Some(st) = self.active_mut() else { return };
-        let rect = crate::damage::grow_hint(&st.doc, rect);
+        let rect = crate::damage::grow_hint(&st.doc, rect).union(&exterior);
         st.last_damage = Some(st.last_damage.map_or(rect, |d| d.intersect(&rect)));
         st.record_damage();
     }

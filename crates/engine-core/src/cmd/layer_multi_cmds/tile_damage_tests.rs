@@ -18,6 +18,159 @@ fn damage(s: &Session) -> Option<Rect> {
     s.active().unwrap().last_damage
 }
 
+// Original sloping raster from the compositor's clear-backdrop shadow test.
+fn shadow_base() -> Document {
+    use photocraft_color::{Color, ColorMode, SampleType};
+    use photocraft_doc::Effect;
+    let mut d = Document::new("edge", photocraft_geom::Size::new(64, 48), ColorMode::Rgb, SampleType::U8);
+    let mut base = Layer::raster("base", d.pixel_format());
+    for y in 12..36 {
+        base.surface_mut().unwrap().fill_rect(Rect::new(17 + (y - 12) / 2, y, 44, y + 1), &[0.2, 0.5, 0.6, 1.0]);
+    }
+    let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+    shadow.color = Color::BLACK;
+    shadow.use_global_light = false;
+    shadow.angle = 0.0;
+    shadow.distance = 4.0;
+    shadow.size = 8.0;
+    shadow.spread = 0.25;
+    shadow.common.opacity = 1.0;
+    base.effects.items.push(Effect::DropShadow(shadow));
+    d.layers.push(base);
+    d
+}
+
+/// Paste just the reported damage over the last frame and compare every pixel.
+fn stale_pixels(before: &Document, after: &Document, rect: Option<Rect>) -> usize {
+    let rect = rect.expect("bounded edit");
+    assert_ne!(rect, after.bounds());
+    let mut patched = photocraft_compose::render(before, before.bounds());
+    let part = photocraft_compose::render(after, rect);
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            patched.px[y as usize * patched.rect.width() as usize + x as usize] = part.get(x, y);
+        }
+    }
+    let cold = photocraft_compose::render(after, after.bounds());
+    patched.px.iter().zip(&cold.px).filter(|(p, q)| p != q).count()
+}
+
+#[test]
+fn clipping_changes_refresh_the_shadow_in_both_directions() {
+    let mut before = shadow_base();
+    let mut child = Layer::raster("clip", before.pixel_format());
+    child.clipped = true;
+    let mut after = before.clone();
+    after.layers.push(child);
+    let check = |a: &Document, b: &Document| stale_pixels(a, b, step_damage(a, b));
+    let empty = [check(&before, &after), check(&after, &before)];
+    before.layers[0].opacity = 0.5;
+    after.layers[0].opacity = 0.5;
+    assert_eq!(step_damage(&before, &after), Some(Rect::EMPTY));
+    after.layers[0].opacity = 1.0;
+    after.layers[1].surface_mut().unwrap().fill_rect(Rect::new(25, 18, 28, 21), &[1.0; 4]);
+    before = after.clone();
+    before.layers[1].visible = false;
+    let visible = [check(&before, &after), check(&after, &before)];
+    assert_eq!([empty, visible], [[0; 2]; 2]);
+
+    // A second visible child keeps the same exterior. Hiding the small patch
+    // must still damage only its own pixels.
+    let mut other = Layer::raster("second", before.pixel_format());
+    other.clipped = true;
+    before.layers.push(other.clone());
+    after.layers.push(other);
+    let patch = photocraft_compose::change_bounds(&after.layers[1], after.bounds());
+    assert_eq!(step_damage(&before, &after), patch);
+    assert_eq!(step_damage(&after, &before), patch);
+}
+
+#[test]
+fn a_mask_hint_cannot_cut_off_a_new_clipping_groups_exterior() {
+    let mut d = shadow_base();
+    let anchor = d.layers[0].id;
+    let mut hidden = Layer::raster("hidden", d.pixel_format());
+    hidden.clipped = true;
+    hidden.visible = false;
+    d.layers.push(hidden);
+    let mut s = crate::session();
+    s.add_document(d, None);
+    let before = doc(&s);
+    // The adjustment brush inserts above the active layer, then hints the painted mask.
+    let patch = Rect::new(25, 18, 28, 21);
+    s.edit("paint mask", |d, _| {
+        let mut adj = Layer::new("adjust", LayerContent::Adjustment(photocraft_doc::Adjustment::Invert));
+        let mut mask = photocraft_doc::LayerMask::hide_all();
+        mask.surface.fill_rect(patch, &[1.0]);
+        adj.mask = Some(mask);
+        crate::layer_place::insert_new(d, Some(anchor), adj, crate::layer_place::Place::Auto);
+        Ok(())
+    })
+    .unwrap();
+    assert!(doc(&s).layers[1].clipped);
+    s.hint_damage(patch);
+    assert_eq!(stale_pixels(&before, &doc(&s), damage(&s)), 0);
+}
+
+#[test]
+fn a_hint_after_an_unbounded_step_keeps_both_clipping_visibility_changes() {
+    use photocraft_doc::VideoData;
+    let mut d = shadow_base();
+    let fmt = d.pixel_format();
+    let mut video = Layer::raster("video", fmt);
+    video.visible = false;
+    video.video = Some(VideoData::new(vec![photocraft_raster::Surface::new(fmt)], 24.0));
+    let base = d.layers.pop().unwrap();
+    let mut clip = Layer::raster("clip", fmt);
+    clip.clipped = true;
+    let id = clip.id;
+    let patch = Rect::new(25, 18, 28, 21);
+    clip.surface_mut().unwrap().fill_rect(patch, &[1.0; 4]);
+    d.layers.push(video);
+    d.layers.push(Layer::group("nested", vec![base, clip]));
+    let mut s = crate::session();
+    s.add_document(d, None);
+    let missed = [false, true].map(|visible| {
+        let before = doc(&s);
+        s.edit("visibility", |d, _| {
+            d.layer_mut(id).unwrap().visible = visible;
+            Ok(())
+        })
+        .unwrap();
+        assert!(damage(&s).is_none());
+        s.hint_damage(patch);
+        stale_pixels(&before, &doc(&s), damage(&s).map(|r| r.intersect(&before.bounds())))
+    });
+    assert_eq!(missed, [0, 0]);
+}
+
+#[test]
+fn a_nested_stroke_tracks_clipping_through_edits_and_history() {
+    use photocraft_doc::{BlendMode, Effect, FxCommon, FxPaint, StrokeFx, StrokePosition};
+    let mut d = shadow_base();
+    let mut base = d.layers.pop().unwrap();
+    base.effects.items = vec![Effect::Stroke(StrokeFx {
+        common: FxCommon::new(BlendMode::Normal, 1.0),
+        paint: FxPaint::Color(photocraft_color::Color::WHITE),
+        position: StrokePosition::Outside,
+        size: 4.0,
+        overprint: false,
+    })];
+    let expected = photocraft_compose::change_bounds(&base, d.bounds());
+    let child = Layer::raster("empty", d.pixel_format());
+    let id = child.id;
+    d.layers.push(Layer::group("nested", vec![base, child]));
+    let mut s = crate::session();
+    s.add_document(d, None);
+    for command in ["layer.createClippingMask", "edit.undo", "edit.redo", "layer.hideLayers", "layer.showLayers", "layer.delete", "edit.undo"] {
+        let before = doc(&s);
+        let params = if command.starts_with("edit.") { json!({}) } else { json!({"layer": id.0}) };
+        s.execute(command, params).unwrap();
+        assert_eq!(damage(&s), expected, "{command}");
+        assert_eq!(stale_pixels(&before, &doc(&s), damage(&s)), 0, "{command}");
+    }
+}
+
 /// The composite of `after` equals `before`'s outside `damage`.
 fn unchanged_outside(before: &Document, after: &Document, damage: Rect) -> bool {
     let (x, y) = (photocraft_compose::render(before, before.bounds()), photocraft_compose::render(after, after.bounds()));
@@ -59,6 +212,307 @@ fn paint(s: &mut Session, id: LayerId, r: Rect, px: [f32; 4]) -> (std::sync::Arc
     })
     .unwrap();
     (before, doc(s))
+}
+
+// A single opaque dot on white. Adding a second dot stretches the map over the gap.
+fn shadow_row(width: u32, distance: f32, contour: &str) -> (Document, LayerId) {
+    use photocraft_color::{Color, ColorMode, SampleType};
+    use photocraft_doc::{BlendMode, Effect, FxCommon};
+    let mut d = Document::new("gap", photocraft_geom::Size::new(width, 1), ColorMode::Rgb, SampleType::U8);
+    let mut paper = Layer::raster("paper", d.pixel_format());
+    paper.surface_mut().unwrap().fill_rect(d.bounds(), &[1.0; 4]);
+    let mut dots = Layer::raster("dots", d.pixel_format());
+    dots.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 1, 1), &[1.0; 4]);
+    let id = dots.id;
+    let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+    shadow.use_global_light = false;
+    shadow.angle = 180.0;
+    shadow.distance = distance;
+    shadow.size = 0.0;
+    shadow.contour = crate::layer_style::builtin_contour(contour).unwrap();
+    // Keep the original continuous shadow and whole-region maps.
+    dots.effects.items.push(Effect::ColorOverlay { common: FxCommon::new(BlendMode::Dissolve, 1.0), color: Color::BLACK });
+    dots.effects.items.push(Effect::DropShadow(shadow));
+    d.layers.push(paper);
+    d.layers.push(dots);
+    (d, id)
+}
+
+fn check_shadow_row(d: Document, id: LayerId, probe: i32, changes: bool) {
+    use photocraft_compose::{Buffer, render};
+    let canvas = d.bounds();
+    let mut s = crate::session();
+    s.add_document(d, None);
+    let dab = Rect::new(canvas.x1 - 1, 0, canvas.x1, 1);
+    let (a, b) = paint(&mut s, id, dab, [1.0; 4]);
+    let old = render(&a, canvas);
+    let new = render(&b, canvas);
+    assert_eq!(new.get(probe, 0)[0] < old.get(probe, 0)[0], changes);
+    if canvas.contains(800, 0) {
+        assert_eq!(old.get(800, 0), new.get(800, 0));
+    }
+    let check = |s: &Session, previous: &Buffer, expected: &Buffer| {
+        let r = damage(s).expect("bounded by the shadow").intersect(&canvas);
+        if !changes {
+            assert!(!r.contains(probe, 0), "a local shadow keeps a local redraw");
+        }
+        let mut patched = previous.clone();
+        let part = render(&doc(s), r);
+        for x in r.x0..r.x1 {
+            patched.px[x as usize] = part.get(x, 0);
+        }
+        let stale = patched.px.iter().zip(&expected.px).position(|(p, q)| p.map(f32::to_bits) != q.map(f32::to_bits));
+        assert_eq!(stale, None, "first stale pixel after redraw of {r:?}");
+    };
+    s.hint_damage(dab);
+    check(&s, &old, &new);
+    assert!(s.undo());
+    check(&s, &new, &old);
+    assert!(s.redo());
+    check(&s, &old, &new);
+    paint(&mut s, id, dab, [0.0; 4]);
+    s.hint_damage(dab);
+    check(&s, &new, &old);
+}
+
+#[test]
+fn distant_shadow_survives_a_narrow_hint_and_history() {
+    let (d, id) = shadow_row(1537, 600.0, "Linear");
+    check_shadow_row(d, id, 600, true);
+}
+
+#[test]
+fn a_shadow_contour_only_repaints_the_gap_when_zero_casts_a_shadow() {
+    for (contour, changes) in [("Cone", false), ("Cone - Inverted", true)] {
+        let (d, id) = shadow_row(520, 0.0, contour);
+        check_shadow_row(d, id, 300, changes);
+    }
+}
+
+#[test]
+fn a_group_shadow_keeps_its_ancestors_reach_even_after_an_unbounded_step() {
+    use photocraft_doc::{Effect, VideoData};
+    for unknown in [false, true] {
+        let (mut d, id) = shadow_row(800, 0.0, "Cone - Inverted");
+        let mut child = d.layers.pop().unwrap();
+        let effects = std::mem::take(&mut child.effects);
+        let mut group = Layer::group("shadow", vec![child]);
+        group.effects = effects;
+        let mut parent = Layer::group("outer", vec![group]);
+        let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+        shadow.use_global_light = false;
+        shadow.angle = 180.0;
+        shadow.distance = 10.0;
+        shadow.size = 0.0;
+        parent.effects.items.push(Effect::DropShadow(shadow));
+        if unknown {
+            let fmt = d.pixel_format();
+            let mut video = Layer::raster("video", fmt);
+            video.visible = false;
+            video.video = Some(VideoData::new(vec![photocraft_raster::Surface::new(fmt)], 24.0));
+            d.layers.push(video);
+        }
+        d.layers.push(parent);
+        let mut s = crate::session();
+        s.add_document(d, None);
+        for x in [519, 400] {
+            let dab = Rect::new(x, 0, x + 1, 1);
+            let (a, b) = paint(&mut s, id, dab, [1.0; 4]);
+            s.hint_damage(dab);
+            let r = damage(&s).unwrap().intersect(&a.bounds());
+            assert_eq!(r.contains(300, 0), x == 519, "only extending the map repaints its gap");
+            assert_eq!(stale_pixels(&a, &b, Some(r)), 0);
+        }
+    }
+}
+
+// Apply the actual damage to the last frame, including a hint for each edit.
+fn check_shadow_transition(mut d: Document, id: LayerId, dab: Rect, visibility: bool, unknown: bool, probe: i32) {
+    use photocraft_compose::{Buffer, render};
+    if unknown {
+        let fmt = d.pixel_format();
+        let mut video = Layer::raster("video", fmt);
+        video.visible = false;
+        video.video = Some(photocraft_doc::VideoData::new(vec![photocraft_raster::Surface::new(fmt)], 24.0));
+        d.layers.insert(0, video);
+    }
+    let canvas = d.bounds();
+    let mut s = crate::session();
+    s.add_document(d, None);
+    let check = |s: &Session, previous: &Buffer, expected: &Buffer, hinted: bool| {
+        let r = if hinted || !unknown { damage(s).expect("bounded redraw") } else { damage(s).unwrap_or(canvas) }.intersect(&canvas);
+        let mut patched = previous.clone();
+        let part = render(&doc(s), r);
+        for x in r.x0..r.x1 {
+            patched.px[x as usize] = part.get(x, 0);
+        }
+        let stale = patched.px.iter().zip(&expected.px).position(|(p, q)| p.map(f32::to_bits) != q.map(f32::to_bits));
+        assert_eq!(stale, None, "redraw {r:?}, visibility {visibility}, unknown {unknown}, hint {hinted}");
+    };
+    for on in [true, false] {
+        let old = render(&doc(&s), canvas);
+        s.edit("change shadow source", |d, _| {
+            let l = d.layer_mut(id).unwrap();
+            if visibility {
+                l.visible = on;
+            } else {
+                l.surface_mut().unwrap().fill_rect(dab, &[if on { 1.0 } else { 0.0 }; 4]);
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.hint_damage(dab);
+        let new = render(&doc(&s), canvas);
+        assert_ne!(old.get(probe, 0), new.get(probe, 0));
+        check(&s, &old, &new, true);
+        if on {
+            assert!(s.undo());
+            check(&s, &new, &old, false);
+            assert!(s.redo());
+            check(&s, &old, &new, false);
+        }
+    }
+}
+
+#[test]
+fn group_shadows_include_the_gap_to_an_off_canvas_child() {
+    for (distance, contour, probe) in [(600.0, "Linear", 600), (0.0, "Cone - Inverted", 300)] {
+        for visibility in [false, true] {
+            let (mut d, _) = shadow_row(1024, distance, contour);
+            let mut near = d.layers.pop().unwrap();
+            let effects = std::mem::take(&mut near.effects);
+            let mut far = Layer::raster("off canvas", d.pixel_format());
+            let outside = Rect::new(2048, 0, 2049, 1);
+            far.surface_mut().unwrap().fill_rect(outside, &[1.0; 4]);
+            let (id, dab) = if visibility {
+                far.visible = false;
+                (far.id, outside)
+            } else {
+                near = Layer::raster("near", d.pixel_format());
+                (near.id, Rect::new(0, 0, 1, 1))
+            };
+            let mut group = Layer::group("shadow", vec![near, far]);
+            group.effects = effects;
+            d.layers.push(group);
+            for unknown in [false, true] {
+                check_shadow_transition(d.clone(), id, dab, visibility, unknown, probe);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_shadow_map_retains_its_coverage_when_painting_the_first_dot() {
+    let (mut d, id) = shadow_row(520, 0.0, "Cone - Inverted");
+    *d.layer_mut(id).unwrap().surface_mut().unwrap() = photocraft_raster::Surface::new(d.pixel_format());
+    for unknown in [false, true] {
+        check_shadow_transition(d.clone(), id, Rect::new(519, 0, 520, 1), false, unknown, 0);
+    }
+}
+
+fn group_over_gap(distance: f32, contour: &str, unknown: bool) -> (Document, LayerId) {
+    let (mut d, _) = shadow_row(1024, distance, contour);
+    let mut near = d.layers.pop().unwrap();
+    let effects = std::mem::take(&mut near.effects);
+    let mut far = Layer::raster("off canvas", d.pixel_format());
+    far.surface_mut().unwrap().fill_rect(Rect::new(2048, 0, 2049, 1), &[1.0; 4]);
+    let mut group = Layer::group("shadow", vec![near, far]);
+    group.effects = effects;
+    let id = group.id;
+    if unknown {
+        let fmt = d.pixel_format();
+        let mut video = Layer::raster("video", fmt);
+        video.visible = false;
+        video.video = Some(photocraft_doc::VideoData::new(vec![photocraft_raster::Surface::new(fmt)], 24.0));
+        d.layers.push(video);
+    }
+    d.layers.push(group);
+    (d, id)
+}
+
+fn assert_shadow_row_matches(before: &Document, s: &Session, probe: i32, bounded: bool) {
+    use photocraft_compose::render;
+    let canvas = before.bounds();
+    let r = if bounded { damage(s).expect("bounded redraw") } else { damage(s).unwrap_or(canvas) }.intersect(&canvas);
+    let mut patched = render(before, canvas);
+    let after = render(&doc(s), canvas);
+    assert_ne!(patched.get(probe, 0), after.get(probe, 0));
+    let part = render(&doc(s), r);
+    for x in r.x0..r.x1 {
+        patched.px[x as usize] = part.get(x, 0);
+    }
+    let stale = patched.px.iter().zip(&after.px).position(|(p, q)| p.map(f32::to_bits) != q.map(f32::to_bits));
+    assert_eq!(stale, None, "first stale pixel after redraw of {r:?} at probe {probe}");
+}
+
+#[test]
+fn whole_group_edits_cover_nonlocal_shadow_maps() {
+    for (cmd, distance, contour, probe) in [("layer.hideLayers", 0.0, "Cone - Inverted", 300), ("layer.delete", 600.0, "Linear", 600)] {
+        let (d, id) = group_over_gap(distance, contour, false);
+        let mut s = crate::session();
+        s.add_document(d, None);
+        for command in [cmd, "edit.undo", "edit.redo"] {
+            let before = doc(&s);
+            let params = if command == cmd { json!({"layer": id.0}) } else { json!({}) };
+            s.execute(command, params).unwrap();
+            assert_shadow_row_matches(&before, &s, probe, true);
+        }
+        for unknown in [false, true] {
+            let (d, id) = group_over_gap(distance, contour, unknown);
+            let group = d.layer(id).unwrap().clone();
+            let mut s = crate::session();
+            s.add_document(d, None);
+            for show in [false, true] {
+                let before = doc(&s);
+                s.edit("change group", |d, _| {
+                    if cmd == "layer.hideLayers" {
+                        d.layer_mut(id).unwrap().visible = show;
+                    } else if show {
+                        d.layers.push(group.clone());
+                    } else {
+                        d.layers.pop();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                s.hint_damage(Rect::new(0, 0, 1, 1));
+                assert_shadow_row_matches(&before, &s, probe, true);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mask_dab_in_a_shadow_gap_keeps_its_local_damage() {
+    for unknown in [false, true] {
+        let (mut d, id) = group_over_gap(0.0, "Cone - Inverted", unknown);
+        let group = d.layer_mut(id).unwrap();
+        group.mask = Some(photocraft_doc::LayerMask::reveal_all());
+        group.advanced.layer_mask_hides_effects = true;
+        let mut s = crate::session();
+        s.add_document(d, None);
+        let dab = Rect::new(300, 0, 301, 1);
+        for op in ["paint", "edit.undo", "edit.redo", "erase"] {
+            let before = doc(&s);
+            let edit = !op.starts_with("edit.");
+            if edit {
+                s.edit(op, |d, _| {
+                    d.layer_mut(id).unwrap().mask.as_mut().unwrap().surface.fill_rect(dab, &[if op == "paint" { 0.0 } else { 1.0 }]);
+                    Ok(())
+                })
+                .unwrap();
+                s.hint_damage(dab);
+            } else {
+                s.execute(op, json!({})).unwrap();
+            }
+            if edit {
+                assert!(damage(&s).unwrap().width() < TILE_SIZE as u32, "the hint stays tighter than a tile");
+            } else if !unknown {
+                assert!(!damage(&s).unwrap().contains(0, 0), "the mask edit stays local");
+            }
+            assert_shadow_row_matches(&before, &s, 300, edit || !unknown);
+        }
+    }
 }
 
 /// The damage `note_damage` used to report after a move: both extents of the moved layer.
