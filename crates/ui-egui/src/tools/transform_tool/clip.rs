@@ -310,9 +310,10 @@ impl ClipPreview {
                         g.artboard.is_none()
                             && super::preview::soft_group(l)
                             && l.children().is_some_and(|children| {
-                                children.iter().filter(|c| c.visible).all(|c| {
-                                    matches!(c.content, LayerContent::Adjustment(_)) && c.mask.is_none() && c.vector_mask.is_none()
-                                })
+                                children
+                                    .iter()
+                                    .filter(|c| c.visible)
+                                    .all(|c| matches!(c.content, LayerContent::Adjustment(_)) && c.mask.is_none() && c.vector_mask.is_none())
                             })
                     }
                     _ => false,
@@ -985,9 +986,7 @@ fn place_feather(app: &mut PhotocraftApp, zoom: f32) {
     // cannot be tested on the prepared copies. Accept only one lightweight
     // soft group with unmasked direct adjustment children, plus unmasked
     // root adjustments, all resolved on the original grid.
-    let eligible = placed
-        && pv.follow.as_ref().is_some_and(|f| f.revision == st.revision)
-        && c.placed_shape(&st.doc, id);
+    let eligible = placed && pv.follow.as_ref().is_some_and(|f| f.revision == st.revision) && c.placed_shape(&st.doc, id);
     let stack = eligible.then(|| StyledStack::new(&st.doc, id)).filter(|s| {
         s.layers.iter().zip(&s.original).any(|(l, &original)| original && matches!(l.content, LayerContent::Group(_)))
             && s.layers.iter().zip(&s.original).all(|(l, &original)| {
@@ -1038,9 +1037,8 @@ pub(super) fn prepare_translation(app: &mut PhotocraftApp, zoom: f32) {
     // destination stack or read the moving texture into an active Warp;
     // let the ordinary follow rebuild the source before either pass uses it.
     if app.transform_preview.as_ref().is_some_and(|pv| {
-        pv.clip.as_ref().is_some_and(|c| {
-            c.placed_feather || app.ui.transform.as_ref().is_some_and(|t| t.session.warp().is_some())
-        }) && app.session.active().is_some_and(|st| st.doc.id == pv.doc.id && pv.follow.as_ref().is_some_and(|f| f.revision != st.revision))
+        pv.clip.as_ref().is_some_and(|c| c.placed_feather || app.ui.transform.as_ref().is_some_and(|t| t.session.warp().is_some()))
+            && app.session.active().is_some_and(|st| st.doc.id == pv.doc.id && pv.follow.as_ref().is_some_and(|f| f.revision != st.revision))
     }) {
         super::follow_edits(app);
     }
@@ -1229,8 +1227,7 @@ pub(super) fn prepare_mesh(app: &mut PhotocraftApp, zoom: f64) {
         {
             return;
         }
-        let boxed = pv.styled.is_some()
-            && app.ui.transform.as_ref().is_some_and(|t| follows_box(t, warp) || (!reduced && half_turn_grid(app, &source, warp)));
+        let boxed = pv.styled.is_some() && app.ui.transform.as_ref().is_some_and(|t| follows_box(t, warp) || (!reduced && half_turn_grid(app, &source, warp)));
         // The native mesh of an offset frame still starts at UV zero.
         // Preserve the document origin of the styled run without
         // replacing its mesh or moving an edited control point.
@@ -1598,8 +1595,7 @@ fn surface_at_destination(mask: &LayerMask, shown: Rect, sample: &impl Fn(i32, i
 /// no resampling; resolved U16 coverage, deferred vectors and every
 /// descendant keep the ordinary destination path.
 fn on_original_grid(layer: &mut Layer, shown: Rect, canvas: Rect, sample: &impl Fn(i32, i32) -> (i32, i32)) {
-    let native_pixel_mask = layer.mask.as_ref().is_some_and(|m| m.surface.format() == PixelFormat::GRAY8 && m.feather == 0.)
-        && layer.vector_mask.is_none();
+    let native_pixel_mask = layer.mask.as_ref().is_some_and(|m| m.surface.format() == PixelFormat::GRAY8 && m.feather == 0.) && layer.vector_mask.is_none();
     if !native_pixel_mask {
         at_destination(layer, shown, canvas, sample);
         return;

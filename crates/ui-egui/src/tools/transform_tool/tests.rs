@@ -6366,7 +6366,15 @@ fn a_translated_double_mask_matches_its_commit_at_the_destination() {
                         both_visible_rgb.push(i);
                     }
                 }
-                eprintln!("AD commit {threshold} {dx} {kind} premul={} straight_rgba={} alpha={} visible_rgb={} at12={:?} doc12={:?}", premul.len(), straight.len(), alpha.len(), both_visible_rgb.len(), shown[12 * 29 + 12], expected[12 * 29 + 12]);
+                eprintln!(
+                    "AD commit {threshold} {dx} {kind} premul={} straight_rgba={} alpha={} visible_rgb={} at12={:?} doc12={:?}",
+                    premul.len(),
+                    straight.len(),
+                    alpha.len(),
+                    both_visible_rgb.len(),
+                    shown[12 * 29 + 12],
+                    expected[12 * 29 + 12]
+                );
                 if threshold {
                     assert!(premul.is_empty(), "threshold {dx} {kind} premul differs at {premul:?}");
                     assert!(alpha.is_empty(), "threshold {dx} {kind} alpha differs at {alpha:?}");
@@ -6497,12 +6505,10 @@ fn mesh_image(app: &PhotocraftApp) -> Arc<egui::ColorImage> {
 /// and frees; a sampled pass tessellates the pass's own shapes and reads the
 /// pixels of the one non-transparent 29×37 transform texture they bind.
 fn canvas_tick(ctx: &egui::Context, app: &mut PhotocraftApp, frame: &mut Submitted, sample: bool) -> Option<Vec<[u8; 4]>> {
-    let mut pass = ctx.run_ui(
-        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.))), ..Default::default() },
-        |ui| {
+    let mut pass =
+        ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 700.))), ..Default::default() }, |ui| {
             egui::CentralPanel::default().show(ui, |ui| crate::canvas::testing::document_area(app, ui));
-        },
-    );
+        });
     frame.upload(&pass);
     let freed = pass.textures_delta.free.clone();
     pass.textures_delta.clear();
