@@ -499,7 +499,11 @@ fn composite_layer_plain_with<A: BufferAlloc>(
         // them, each placed over the original backdrop) is added to the
         // pass-through result. Exact when the children blend Normal, close
         // otherwise (matches psd-tools clipping-mask3/4/5).
-        if has_clipped && let (Some(before), Some(iso)) = (before, render_content_with(layer, rect, cx, alloc)?) {
+        // The isolated term uses the same scanline origin as the group mix.
+        if has_clipped
+            && let Some(before) = before
+            && let Some(iso) = crate::content::render_masked_content_with(layer, rect, cx, alloc, |l, r, cx| crate::rgb8::group_mask(l, r, true, cx).values)?
+        {
             let mut clipped_iso = alloc.clone(&iso)?;
             advanced::composite_clipped_with(clipped, &mut clipped_iso, cx, alloc)?;
             let mut without = alloc.clone(&before)?;

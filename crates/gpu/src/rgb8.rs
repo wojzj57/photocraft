@@ -1,6 +1,7 @@
-//! RGB8 permissions for ordinary final blends. Layer addresses are used only
-//! while the borrowed, immutable document is being planned and encoded.
+//! RGB8 permissions for ordinary final blends and rectangle mask reads.
+//! Layer addresses are used only while planning and encoding the borrowed document.
 //! They never escape into a persistent cache or identify an auxiliary draw.
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -13,6 +14,9 @@ use photocraft_rgb8::policy::{self, Inputs, Step, clipping_groups};
 #[derive(Default)]
 pub(crate) struct Steps {
     pub passes: HashMap<*const Layer, usize>,
+    /// Group mix to all its mask reads in the same clipping unit.
+    /// Checkpoints cannot split this unit. Only the original mix owns an upload.
+    pub clip_masks: HashMap<usize, Vec<usize>>,
     uniform: bool,
 }
 
@@ -37,7 +41,29 @@ impl Steps {
     }
 }
 
-fn analyze(doc: &Document, layers: &[Layer], rect: Rect) -> Rc<[Step]> {
+// The U16 surface and its R16F upload can both lose the distinction
+// between an exact byte and a nearby general sample. Decide before either.
+fn mask_bytes(values: &[f32], rect: Rect) -> Step {
+    let mut bits = vec![0; values.len().div_ceil(64)];
+    let mut count = 0;
+    for (i, &v) in values.iter().enumerate() {
+        if policy::byte_of(v).is_some() {
+            bits[i / 64] |= 1u64 << (i % 64);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        Step::Disabled
+    } else if count == values.len() {
+        Step::Safe
+    } else {
+        Step::Mixed(bits.into(), rect)
+    }
+}
+
+type GroupMasks = HashMap<*const Layer, Step>;
+
+fn analyze(doc: &Document, layers: &[Layer], rect: Rect, groups: Option<(&Steps, &RefCell<GroupMasks>)>) -> Rc<[Step]> {
     let canvas = doc.bounds();
     let mask = |l: &Layer, r| {
         let feathered = masks::has_feather(l).then(|| masks::combined_mask(l, canvas)).flatten();
@@ -50,14 +76,25 @@ fn analyze(doc: &Document, layers: &[Layer], rect: Rect) -> Rc<[Step]> {
         mask: &mask,
         group_mask: &|l, r, clipped| {
             // The old prefix may have a different sibling run from the live document.
-            photocraft_rgb8::rectangles::sample_group(
+            let group = photocraft_rgb8::rectangles::sample_group(
                 l,
                 crate::fx::rgb8(doc.mode, doc.depth),
                 clipped,
                 r,
                 |vm| photocraft_rgb8::rectangles::Rectangles::new(&vm.path),
-                || mask(l, r),
-            )
+                |window| mask(l, window),
+            );
+            if let Some((steps, groups)) = groups
+                && r == rect
+                && group.hard_rectangle
+                && steps.passes.contains_key(&std::ptr::from_ref(l))
+                && let Some(values) = &group.values
+            {
+                // The rectangle sampler emits integer cell counts / 255.
+                // A clipping base used the general sampler, even if hidden.
+                groups.borrow_mut().entry(std::ptr::from_ref(l)).or_insert_with(|| if clipped { mask_bytes(values, r) } else { Step::Safe });
+            }
+            group
         },
         shape: &|l, r| compose::layer_shape(doc, l, r),
         source: advanced::effects_source,
@@ -78,23 +115,29 @@ pub(crate) fn same_prefix(doc: &Document, old: &[Layer], end: usize, rect: Rect)
     let units = clipping_groups(&old[..end]).count();
     rect.tiles().all(|tile| {
         let r = tile.rect().intersect(&rect);
-        let before = analyze(doc, old, r);
-        let after = analyze(doc, &doc.layers, r);
+        // Checkpoints end at complete, unchanged clipping runs. Their mask
+        // bytes cannot depend on the suffix, unlike their child permissions.
+        let before = analyze(doc, old, r, None);
+        let after = analyze(doc, &doc.layers, r, None);
         before.get(..units) == after.get(..units)
     })
 }
 
-fn assign(layers: &[Layer], choices: &[Step], steps: &Steps, out: &mut HashMap<usize, Step>) {
+fn assign(layers: &[Layer], choices: &[Step], steps: &Steps, groups: &GroupMasks, out: &mut HashMap<usize, Step>) {
     for ((i, _), choice) in clipping_groups(layers).zip(choices) {
         let l = &layers[i];
-        match choice {
-            Step::Disabled => {}
-            Step::Group(children) => assign(l.children().unwrap_or_default(), children, steps, out),
-            _ => {
-                if let Some(&index) = steps.passes.get(&std::ptr::from_ref(l)) {
-                    out.insert(index, choice.clone());
-                }
+        let key = std::ptr::from_ref(l);
+        let permission = match choice {
+            Step::Disabled => continue,
+            Step::Group(children) => {
+                assign(l.children().unwrap_or_default(), children, steps, groups, out);
+                let Some(mask) = groups.get(&key) else { continue };
+                mask
             }
+            _ => choice,
+        };
+        if let Some(&index) = steps.passes.get(&key) {
+            out.insert(index, permission.clone());
         }
     }
 }
@@ -142,8 +185,9 @@ fn analyze_tiles(doc: &Document, steps: &Steps, region: Rect) -> Vec<Tile> {
         .map(|tile| {
             let rect = region.intersect(&tile.rect());
             let mut t = Tile { rect, choices: HashMap::new() };
-            let choices = analyze(doc, &doc.layers, rect);
-            assign(&doc.layers, &choices, steps, &mut t.choices);
+            let groups = RefCell::new(GroupMasks::new());
+            let choices = analyze(doc, &doc.layers, rect, Some((steps, &groups)));
+            assign(&doc.layers, &choices, steps, &groups.into_inner(), &mut t.choices);
             t
         })
         .collect()
@@ -203,6 +247,7 @@ pub(crate) fn check_uploads(doc: &Document, steps: &Steps, runs: &[usize], regio
 
 /// Word 3 is either the four constant permission bits or bit 4 selecting
 /// two packed pixels per R8 texel. Only the latter needs the map rectangle.
+#[derive(Clone)]
 pub(crate) struct Run {
     bits: u32,
     pub view: Option<wgpu::TextureView>,
@@ -267,7 +312,14 @@ impl Window {
                 } else {
                     None
                 };
-                window.active.insert(start, Run { bits: u32::from(constant.unwrap_or(16)), view, region });
+                let run = Run { bits: u32::from(constant.unwrap_or(16)), view, region };
+                if let Some(reads) = steps.clip_masks.get(&start) {
+                    // Share the view, bits and document origin without a second upload.
+                    for &mask in reads {
+                        window.active.insert(mask, run.clone());
+                    }
+                }
+                window.active.insert(start, run);
             }
         }
         window
@@ -292,6 +344,48 @@ fn constant_stack_keeps_uniform_records_within_one_encoder() {
     let budget = |side| crate::paging::after_uniforms(doc.bounds(), side, crate::consts::CHUNK, plan.passes.len(), bytes);
     assert_eq!(budget(side).unwrap(), 0);
     assert!(budget(window_side(crate::consts::PAGE, steps.passes.len())).is_err());
+}
+
+#[test]
+fn rectangle_mask_uploads_charge_only_mixed_windows() {
+    use photocraft_color::Color;
+    use photocraft_doc::{Fill, LayerContent, Path, Subpath, VectorMask};
+    use photocraft_geom::Size;
+
+    // A solid fill has no ordinary blend permission. The only possible
+    // mixed upload here is the pass-through group's mask proof.
+    let mut doc = Document::new("mixed mask", Size::new(3, 2), ColorMode::Rgb, SampleType::U8);
+    let mut group = Layer::group("window", vec![Layer::new("ink", LayerContent::Fill(Fill::Solid(Color::BLACK)))]);
+    group.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(0.4, 0.0), (2.01, 0.0), (2.01, 2.0), (0.4, 2.0)])])));
+    doc.layers.push(group);
+    let fits = |d: &Document, rect, limit| {
+        let (plan, steps) = crate::plan::with_steps(d).unwrap();
+        check_uploads(d, &steps, &crate::batch::batch_runs(&plan), rect, 256, limit).is_ok()
+    };
+    assert!(fits(&doc, doc.bounds(), 0));
+    let mut clip = Layer::raster("hidden", doc.pixel_format());
+    clip.visible = false;
+    clip.clipped = true;
+    doc.layers.push(clip);
+    let bytes = upload_bytes(3, 2);
+    assert!(!fits(&doc, doc.bounds(), bytes - 1));
+    assert!(fits(&doc, doc.bounds(), bytes));
+    assert!(fits(&doc, Rect::new(2, 0, 3, 2), 0));
+    // The isolated copy now reads the same mixed coverage without
+    // allocating a second permission texture.
+    doc.layers[1].visible = true;
+    assert!(!fits(&doc, doc.bounds(), bytes - 1));
+    assert!(fits(&doc, doc.bounds(), bytes));
+    assert!(fits(&doc, Rect::new(2, 0, 3, 2), 0));
+    // The inner mix, its own isolated mask and both outer replay reads
+    // must still share one mixed upload, even with an unmasked parent.
+    let outer = Layer::group("outer", doc.layers.to_vec());
+    let mut clip = Layer::raster("outer clip", doc.pixel_format());
+    clip.clipped = true;
+    doc.layers = vec![outer, clip].into();
+    assert!(!fits(&doc, doc.bounds(), bytes - 1));
+    assert!(fits(&doc, doc.bounds(), bytes));
+    assert!(fits(&doc, Rect::new(2, 0, 3, 2), 0));
 }
 
 #[test]

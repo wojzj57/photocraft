@@ -958,12 +958,20 @@ fn fs_content(in: VOut) -> @location(0) vec4<f32> {
     return c;
 }
 
+// The group mix and the isolated term it subtracts must read identical
+// coverage. R16F error is less than half a byte at every proven sample.
+fn group_mask_value(d: vec2<i32>) -> f32 {
+    let mask = mask_value(d);
+    if (rgb8_enabled(d, 0u)) { return round_half_up(mask * 255.0) / 255.0; }
+    return mask;
+}
+
 // Multiply alpha of A by the mask (isolated group content).
 @fragment
 fn fs_mask(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     var c = textureLoad(tex_a, p, 0);
-    c.a = c.a * mask_value(doc_px(p));
+    c.a = c.a * group_mask_value(doc_px(p));
     return c;
 }
 
@@ -1256,7 +1264,7 @@ fn fs_lerp(in: VOut) -> @location(0) vec4<f32> {
     }
     // Keep the same identity as the CPU's full-strength masked group.
     if ((op.flags & F_EIGHT_BIT) != 0u && op.opacity == 1.0 && a.a == 1.0 && all(a == b)) { return a; }
-    let k = op.opacity * mask_value(doc_px(p));
+    let k = op.opacity * group_mask_value(doc_px(p));
     let wa = a.a * (1.0 - k);
     let wb = b.a * k;
     let alpha = wa + wb;

@@ -58,7 +58,7 @@ pub(crate) fn disabled<R>(f: impl FnOnce() -> R) -> R {
 
 pub(crate) fn group_mask(layer: &Layer, rect: Rect, clipped_above: bool, cx: &Ctx) -> photocraft_rgb8::rectangles::GroupMask {
     let clipped_above = clipped_above || cx.isolated_clipping_base == Some(layer.id);
-    photocraft_rgb8::rectangles::sample_group(layer, cx.fx_rgb8, clipped_above, rect, |vm| cx.vector_masks.rectangles(vm), || crate::mask_vals(layer, rect, cx))
+    photocraft_rgb8::rectangles::sample_group(layer, cx.fx_rgb8, clipped_above, rect, |vm| cx.vector_masks.rectangles(vm), |r| crate::mask_vals(layer, r, cx))
 }
 
 pub(crate) fn stack_tails(layers: &[Layer], rect: Rect, cx: &Ctx, render_mode: Option<ColorMode>) -> Rc<[ByteTail]> {

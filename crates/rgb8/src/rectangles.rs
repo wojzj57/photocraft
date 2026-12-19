@@ -4,7 +4,7 @@
 use crate::masks::cache;
 use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{Document, FillRule, Layer, LayerContent, Path, PathOp, Subpath, VectorMask};
-use photocraft_geom::Rect;
+use photocraft_geom::{Rect, TILE_SIZE};
 use photocraft_raster::Surface;
 
 /// Check the layer and its context. Path validation belongs in the geometry cache.
@@ -47,14 +47,41 @@ pub fn sample_group<R: std::borrow::Borrow<Rectangles>>(
     clipped_above: bool,
     rect: Rect,
     geometry: impl FnOnce(&VectorMask) -> Option<R>,
-    general: impl FnOnce() -> Option<Vec<f32>>,
+    general: impl Fn(Rect) -> Option<Vec<f32>>,
 ) -> GroupMask {
     let geometry = hard_group(layer, native_rgb8).and_then(geometry);
     let values = match &geometry {
         Some(rs) if !clipped_above => Some(rs.borrow().render(rect)),
-        _ => general(),
+        Some(_) => clipped_values(rect, general),
+        None => general(rect),
     };
     GroupMask { values, hard_rectangle: geometry.is_some() }
+}
+
+/// The general rasterizer sums f32 edge contributions from the left of each
+/// scanline. A crop can lose a preceding edge's residue and turn a near byte
+/// into an exact one. Use the document tile's origin, then keep only the crop.
+fn clipped_values(rect: Rect, general: impl Fn(Rect) -> Option<Vec<f32>>) -> Option<Vec<f32>> {
+    if rect.is_empty() || (rect.x0.rem_euclid(TILE_SIZE) == 0 && rect.width() <= TILE_SIZE as u32) {
+        return general(rect);
+    }
+    let stride = rect.width() as usize;
+    let mut out = photocraft_raster::scratch::take_exact(stride * rect.height() as usize, 0.0);
+    for tile in rect.tiles() {
+        let grid = tile.rect();
+        let part = rect.intersect(&grid);
+        let src = Rect::new(grid.x0, part.y0, part.x1, part.y1);
+        let values = general(src)?;
+        let skip = part.x0.abs_diff(src.x0) as usize;
+        let dst = part.y0.abs_diff(rect.y0) as usize * stride + part.x0.abs_diff(rect.x0) as usize;
+        let width = part.width() as usize;
+        for (row, samples) in values.chunks_exact(src.width() as usize).enumerate() {
+            let start = dst + row * stride;
+            out[start..start + width].copy_from_slice(&samples[skip..skip + width]);
+        }
+        photocraft_raster::scratch::give(values);
+    }
+    Some(out)
 }
 
 /// Clipping runs follow the base in its own sibling list, even inside a group.

@@ -344,12 +344,20 @@ fn stack_active(layers: &[Layer], rect: Rect, cx: &Work, need: Need) -> Active {
 
 /// A clip over a pass-through group adds the difference of two isolated
 /// projections. It can read the group only where both projections have ink.
-fn group_clips(base: &Layer, clipped: &[Layer], rect: Rect, cx: &Work) -> Active {
+fn group_clips(base: &Layer, clipped: &[Layer], rect: Rect, cx: &Work, group: Option<&GroupMask>) -> Active {
     let clip = stack_active(clipped, rect, cx, Need::Coverage);
     if matches!(clip, Active::None) {
         return clip;
     }
-    let shape = shape_support(base, base, rect, cx);
+    // For a hard rectangle the isolated copy reads the same tile as the
+    // mix. Resampling from a crop can turn a zero into a tiny positive.
+    let shape = if let Some(GroupMask { hard_rectangle: true, values: Some(mask) }) = group
+        && let Some(children) = base.children()
+    {
+        stack_active(children, rect, cx, Need::Shape).except(mask, 0.0)
+    } else {
+        shape_support(base, base, rect, cx)
+    };
     match (clip, shape) {
         (Active::None, _) | (_, Active::None) => Active::None,
         (Active::All, a) | (a, Active::All) => a,
@@ -587,7 +595,7 @@ fn group_active(base: &Layer, clipped: &[Layer], rect: Rect, cx: &Work, need: Ne
         };
         let children = stack_active(&g.children, rect, cx, child_need);
         if child_need == Need::Float {
-            return children.union(group_clips(base, clipped, rect, cx));
+            return children.union(group_clips(base, clipped, rect, cx, None));
         }
         if !masked || matches!(children, Active::None) {
             return children;
@@ -889,7 +897,7 @@ impl Scan<'_> {
         // Any adjacent clip selects the general sampler. Only actual overlap
         // can block rounding in the children when a clip becomes visible.
         let group = (self.cx.group_mask)(base, self.rect, !clips.is_empty());
-        let clips = group_clips(base, clips, self.rect, self.cx);
+        let clips = group_clips(base, clips, self.rect, self.cx, Some(&group));
         let tail = child_tail(base, children, &group, self.rect, self.cx, outer);
         let mask = group.values;
         let before = mask.as_ref().map(|_| self.known.clone());

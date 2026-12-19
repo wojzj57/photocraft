@@ -1126,6 +1126,52 @@ fn partial_source_fallback_preserves_float_predecessors() {
 }
 
 #[test]
+fn clipped_rectangle_samples_match_the_document_tile_before_quantization() {
+    use crate::rgb8::{ByteTail, TailGuard, group_mask, stack_tails};
+    use photocraft_doc::{Path, Subpath, VectorMask};
+
+    let mut d = rgb8_doc(5, 2);
+    let mut child = raster_row("ink", 5, |_| [234, 234, 234, 255]);
+    child.opacity = 234.0 / 255.0;
+    let mut group = Layer::group("window", vec![child]);
+    let rect = |l, r| Subpath::polygon(&[(l, 0.0), (r, 0.0), (r, 2.0), (l, 2.0)]);
+    group.vector_mask = Some(VectorMask::new(Path::new(vec![rect(0.0, 1.4), rect(3.0 + 105.0 / 255.0, 5.0)])));
+    let mut clip = Layer::raster("hidden", d.pixel_format());
+    clip.visible = false;
+    clip.clipped = true;
+    d.layers = vec![raster_row("base", 5, |_| [0, 0, 0, 255]), group, clip].into();
+    let patterns = pattern::PreparedPatterns::new(&[], pattern::PREPARED_PATTERN_BYTES);
+    let cx = Ctx::for_doc(&d, &patterns);
+    let row = Rect::new(0, 0, 5, 1);
+    let original = mask_vals(&d.layers[1], row, &cx).unwrap();
+    let exact: f32 = 150.0 / 255.0;
+    assert_eq!(original[3].to_bits() + 1, exact.to_bits());
+    let _guard = TailGuard::set(ByteTail::Safe);
+    let mut checks = Vec::new();
+    for left in 0..=3 {
+        let r = Rect::new(left, 0, 5, 1);
+        let values = group_mask(&d.layers[1], r, true, &cx).values.unwrap();
+        let steps = stack_tails(&d.layers, r, &cx, None);
+        let ByteTail::Group(children) = &steps[1] else { panic!("missing group") };
+        let permitted = children[0].permits((3 - left) as usize);
+        eprintln!("left={left} mask={:08x?} child={permitted}", values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        checks.push((left, values, permitted));
+    }
+    for (left, values, permitted) in checks {
+        assert_eq!(values, original[left as usize..]);
+        assert!(!permitted);
+    }
+
+    // White over an isolated black group makes its masked alpha observable.
+    d.layers[1].children_mut().unwrap()[0] = raster_row("black", 5, |_| [0, 0, 0, 255]);
+    d.layers[2].visible = true;
+    d.layers[2].surface_mut().unwrap().fill_rect(row, &[1.0; 4]);
+    let point = Rect::new(3, 0, 4, 1);
+    assert_eq!(render(&d, row).get(3, 0)[0], original[3]);
+    assert_eq!(render(&d, point).get(3, 0)[0], original[3]);
+}
+
+#[test]
 fn pass_through_mask_releases_only_zero_coverage() {
     let mut d = overlay_chain(260);
     let plain = render(&d, d.bounds());

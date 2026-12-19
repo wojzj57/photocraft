@@ -24,6 +24,9 @@ pub(super) struct Planner<'a> {
     luts: std::cell::Cell<usize>,
     /// Where the stack being planned sits, for knockouts (`compose::advanced::Scope`).
     scope: Scope,
+    /// First pass of the original stack while replaying a clipping difference.
+    /// Ordinary isolated content never borrows its mask decisions.
+    clip_start: Option<usize>,
     /// The layer whose content and effects are being planned without the masks that hide its
     /// effects (`effects_hiding`, `compose::advanced::effects_source`): `mask_use` leaves those
     /// masks out for this layer only (by identity; its children and clipped layers are others).
@@ -305,6 +308,7 @@ impl<'a> Planner<'a> {
             visits: 0,
             luts: std::cell::Cell::new(0),
             scope: Scope::ROOT,
+            clip_start: None,
             unhid: None,
         }
     }
@@ -845,13 +849,19 @@ impl<'a> Planner<'a> {
         {
             let before = self.retain(backdrop);
             let scope = self.scope.pass_through();
+            let first = if self.scope.isolated { self.clip_start } else { Some(self.passes.len()) };
             let mut after = self.in_scope(scope, |s| s.stack(&g.children, backdrop))?;
             if opacity < 1.0 || layer.mask.is_some() || layer.vector_mask.is_some() {
                 let mut p = Pass::new(Kernel::Lerp, 0);
                 p.a = Some(self.retain(before));
                 p.b = Some(after);
                 p.opacity = opacity;
-                p.mask = self.mask_use_of(layer, Masks::All, Some(!clipped.is_empty()));
+                p.mask = self.replay_mask(layer, self.clip_start).or_else(|| self.mask_use_of(layer, Masks::All, Some(!clipped.is_empty())));
+                // Ignore clipping only for the geometry reservation. The real
+                // run above selects the sampler, and its samples decide the bits.
+                if !self.scope.isolated && photocraft_rgb8::rectangles::for_group(self.cx.doc, layer, false).is_some() {
+                    self.steps.passes.insert(std::ptr::from_ref(layer), self.passes.len());
+                }
                 after = self.emit(p);
             }
             // A Frame's stroke over the frame's content, at the group's opacity (compose).
@@ -870,7 +880,7 @@ impl<'a> Planner<'a> {
             // Layers clipped to a pass-through group (compose: their effect on the group's
             // isolated rendering, each placed over the original backdrop, is added to the
             // pass-through result, premultiplied).
-            let iso = self.content(layer)?;
+            let iso = self.content_inner(layer, first)?;
             let iso_keep = self.retain(iso);
             let clipped_iso = self.clip_onto(&visible_clipped, iso)?;
             let over = |s: &mut Self, src: Slot, before: Slot| {
@@ -1072,14 +1082,34 @@ impl<'a> Planner<'a> {
 
     /// render_content for non-adjustment layers.
     fn content(&mut self, layer: &'a Layer) -> Result<Slot, Unsupported> {
+        self.content_inner(layer, None)
+    }
+
+    /// A difference redraws both the base mask and any nested group mixes.
+    /// Share only the same original group's coverage, never its children's blend permissions.
+    fn replay_mask(&mut self, layer: &'a Layer, first: Option<usize>) -> Option<MaskUse<'a>> {
+        let first = first?;
+        let &mix = self.steps.passes.get(&std::ptr::from_ref(layer))?;
+        if mix < first || self.passes[mix].kernel != Kernel::Lerp {
+            return None;
+        }
+        let mask = self.passes[mix].mask.clone()?;
+        self.steps.clip_masks.entry(mix).or_default().push(self.passes.len());
+        Some(mask)
+    }
+
+    fn content_inner(&mut self, layer: &'a Layer, first: Option<usize>) -> Result<Slot, Unsupported> {
         match &layer.content {
             LayerContent::Group(g) => {
                 let empty = self.clear();
-                let mut s = self.in_scope(Scope::ISOLATED, |s| s.stack(&g.children, empty))?;
+                let outer = std::mem::replace(&mut self.clip_start, first);
+                let children = self.in_scope(Scope::ISOLATED, |s| s.stack(&g.children, empty));
+                self.clip_start = outer;
+                let mut s = children?;
                 if self.has_masks(layer) {
                     let mut p = Pass::new(Kernel::Mask, 0);
                     p.a = Some(s);
-                    p.mask = self.mask_use(layer);
+                    p.mask = self.replay_mask(layer, first).or_else(|| self.mask_use(layer));
                     s = self.emit(p);
                 }
                 // A Frame's stroke over its masked content (compose::render_content).
