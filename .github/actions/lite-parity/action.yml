@@ -1,0 +1,96 @@
+name: 'Lite real two-module parity acceptance'
+description: >-
+  Read-only, reusable acceptance step for one candidate release: verify the
+  real full-Web and Lite product ZIPs, the two immutable artifact identities,
+  the exact pinned ag-psd consumer and seven legal fixtures, then emit one
+  canonical parity.json. `mode: pr-rehearsal` is an explicit, separate entry
+  that emits only rehearsal.json with releaseEligible=false. The caller owns
+  artifact downloads and report upload.
+inputs:
+  mode:
+    description: 'production (default) or the specialized pr-rehearsal entry.'
+    required: false
+    default: 'production'
+  identity-json:
+    description: 'Path to the reviewed candidate identity JSON (production V/F/Y/R/B or PR H/Y/P/V/R/B, artifact IDs and outer SHA256s).'
+    required: true
+  web-outer:
+    description: 'Path to the downloaded Web Actions outer archive (ZIP byte for byte, download-artifact with skip-decompress).'
+    required: true
+  lite-outer:
+    description: 'Path to the downloaded Lite Actions outer archive (ZIP byte for byte, carries the reviewed four files).'
+    required: true
+  web-metadata:
+    description: 'Path to the REST artifact metadata row for the Web artifact ID.'
+    required: true
+  lite-metadata:
+    description: 'Path to the REST artifact metadata row for the Lite artifact ID.'
+    required: true
+  consumer-dir:
+    description: 'Isolated checkout of wojzj57/ag-psd at the exact pinned commit, prepared before this action.'
+    required: true
+  consumer-lock:
+    description: 'Path to the reviewed pinned consumer package-lock.json.'
+    required: true
+  fixtures-dir:
+    description: 'Product-repository packaging/lite/fixtures directory (seven legal PSDs, root PCLite-Isolated.ttf and SHA256SUMS).'
+    required: true
+  fonts-dir:
+    description: 'Optional candidate assets/fonts directory; requires compat-toml.'
+    required: false
+  compat-toml:
+    description: 'Optional packaging/lite/compat.toml with the reviewed [inputFonts] digests.'
+    required: false
+  scratch-dir:
+    description: 'Writable but isolated scratch directory for PNGs, diagnostics and the two bounded ZIP copies.'
+    required: true
+  report-out:
+    description: 'Fresh directory where parity.json (production) or rehearsal.json (pr-rehearsal) is written on full success.'
+    required: true
+outputs:
+  report:
+    description: 'Path to the single result file; only present when the step succeeded.'
+    value: ${{ steps.parity.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - name: Real two-module parity acceptance
+      id: parity
+      shell: bash
+      env:
+        LITE_PARITY_MODE: ${{ inputs.mode }}
+        LITE_PARITY_IDENTITY: ${{ inputs.identity-json }}
+        LITE_PARITY_WEB_OUTER: ${{ inputs.web-outer }}
+        LITE_PARITY_LITE_OUTER: ${{ inputs.lite-outer }}
+        LITE_PARITY_WEB_METADATA: ${{ inputs.web-metadata }}
+        LITE_PARITY_LITE_METADATA: ${{ inputs.lite-metadata }}
+        LITE_PARITY_CONSUMER: ${{ inputs.consumer-dir }}
+        LITE_PARITY_CONSUMER_LOCK: ${{ inputs.consumer-lock }}
+        LITE_PARITY_FIXTURES: ${{ inputs.fixtures-dir }}
+        LITE_PARITY_FONTS: ${{ inputs.fonts-dir }}
+        LITE_PARITY_COMPAT: ${{ inputs.compat-toml }}
+        LITE_PARITY_SCRATCH: ${{ inputs.scratch-dir }}
+        LITE_PARITY_REPORT_OUT: ${{ inputs.report-out }}
+      run: |
+        set -euo pipefail
+        EXTRA=()
+        if [[ -n "$LITE_PARITY_FONTS" ]]; then
+          EXTRA+=(--fonts-dir "$LITE_PARITY_FONTS" --compat-toml "$LITE_PARITY_COMPAT")
+        fi
+        python3 "${{ github.action_path }}/entrypoint.py" \
+          --mode "$LITE_PARITY_MODE" \
+          --identity "$LITE_PARITY_IDENTITY" \
+          --web-outer "$LITE_PARITY_WEB_OUTER" \
+          --lite-outer "$LITE_PARITY_LITE_OUTER" \
+          --web-metadata "$LITE_PARITY_WEB_METADATA" \
+          --lite-metadata "$LITE_PARITY_LITE_METADATA" \
+          --consumer "$LITE_PARITY_CONSUMER" \
+          --consumer-lock "$LITE_PARITY_CONSUMER_LOCK" \
+          --fixtures "$LITE_PARITY_FIXTURES" \
+          --scratch "$LITE_PARITY_SCRATCH" \
+          --report-out "$LITE_PARITY_REPORT_OUT" "${EXTRA[@]}"
+        if [[ "$LITE_PARITY_MODE" = "pr-rehearsal" ]]; then
+          echo "report=$LITE_PARITY_REPORT_OUT/rehearsal.json" >> "$GITHUB_OUTPUT"
+        else
+          echo "report=$LITE_PARITY_REPORT_OUT/parity.json" >> "$GITHUB_OUTPUT"
+        fi

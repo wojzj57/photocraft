@@ -1,0 +1,4 @@
+#!/bin/sh
+# PhotoCraft Lite CLI launcher. No install and no network; always loads beside this script.
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1
+exec node "$script_dir/photocraft-lite.mjs" "$@"
