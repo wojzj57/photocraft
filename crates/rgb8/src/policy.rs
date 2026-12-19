@@ -1012,12 +1012,12 @@ impl Scan<'_> {
         for (i, known) in self.known.iter_mut().enumerate() {
             if clips.contains(i) {
                 *known = false;
-            } else if let (Some(m), Some(old)) = (&mask, &before) {
-                if m[i] != 1.0 {
-                    // A fractional mix cannot destroy the proof where no
-                    // child could change the original backdrop.
-                    *known = old[i] && (m[i] == 0.0 || mixed.as_ref().is_some_and(|a| !a.contains(i)));
-                }
+            } else if let (Some(m), Some(old)) = (&mask, &before)
+                && m[i] != 1.0
+            {
+                // A fractional mix cannot destroy the proof where no
+                // child could change the original backdrop.
+                *known = old[i] && (m[i] == 0.0 || mixed.as_ref().is_some_and(|a| !a.contains(i)));
             }
         }
         recycle_mask(mask);
