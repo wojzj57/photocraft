@@ -22,7 +22,7 @@ use photocraft_doc::{BlendIf, Document, FillCache, Layer, LayerContent, LayerId,
 use photocraft_geom::Rect;
 use photocraft_raster::Surface;
 
-use super::preview::{composite_image, solo_layer};
+use super::preview::{composite_image, feathered_group, solo_layer};
 use crate::PhotocraftApp;
 use crate::transform_fx;
 
@@ -32,6 +32,7 @@ pub(crate) struct ClipPreview {
     group: Option<Group>,
     /// The group's members and how they looked when `group` rendered them.
     key: Option<(Members, Vec<Look>)>,
+    masks: GroupMasks,
     max_side: usize,
     /// The rectangle the moving texels cover, to prepare them again ([`Self::frame`]).
     frame: Rect,
@@ -62,6 +63,8 @@ struct Look {
     content: LayerContent,
     mask: Option<LayerMask>,
     vector_mask: Option<VectorMask>,
+    /// The base's live strength can also change its prepared mask.
+    feathered: bool,
     blend_if: BlendIf,
     fill_cache: Option<FillCache>,
 }
@@ -79,7 +82,7 @@ impl ClipPreview {
     /// The clipping group the layer `id` of `doc` moves in, when it moves whole; its texels cover
     /// `frame`.
     pub(super) fn of(doc: &Document, id: LayerId, frame: Rect, max_side: usize) -> Self {
-        Self { group: Group::of(doc, id, max_side), key: key(doc, id), max_side, frame }
+        Self { group: Group::of(doc, id, max_side), key: key(doc, id), masks: group_masks(doc, id, false), max_side, frame }
     }
 
     /// The rectangle the moving texels cover and their largest side.
@@ -94,13 +97,21 @@ impl ClipPreview {
 
     /// Follows an edit made while the box is open: the moving layer `id` clipped, released or
     /// given other layers clipped to it in `doc`, or a layer of its group given other pixels or
-    /// masks, renders its group again.
-    pub(super) fn follow(&mut self, doc: &Document, id: LayerId) {
+    /// masks, renders its group again. Return whether the moving texture's
+    /// group coverage changed too.
+    pub(super) fn follow(&mut self, doc: &Document, id: LayerId) -> bool {
         let now = key(doc, id);
-        if now != self.key {
+        let masks = group_masks(doc, id, self.masks.strengths.is_some());
+        let coverage_changed = masks.rectangles != self.masks.rectangles || masks.feathers != self.masks.feathers;
+        // A still base and its members share the moving layer's ancestors.
+        // Rendered::of strips ancestor opacity and fill, but keeps their masks.
+        if now != self.key || (coverage_changed && now.is_some()) {
             self.group = Group::of(doc, id, self.max_side);
             self.key = now;
         }
+        let changed = coverage_changed || masks.strengths != self.masks.strengths;
+        self.masks = masks;
+        changed
     }
 
     /// The pixels preparing this preview renders for the layer `id` of `doc`, so a large group
@@ -145,6 +156,50 @@ impl ClipPreview {
     }
 }
 
+#[derive(Default)]
+struct GroupMasks {
+    /// Groups using rectangular coverage before preview isolation.
+    rectangles: Vec<LayerId>,
+    /// Soft masks baked into the original moving layer or its ancestors.
+    feathers: Vec<(LayerId, VectorMask)>,
+    /// Non-unit ancestor opacity and fill baked into a flattened moving texture.
+    /// Keep tracking them even after the last mask loses eligibility.
+    strengths: Option<Vec<(LayerId, u32, u32)>>,
+}
+
+fn group_masks(doc: &Document, id: LayerId, track_strengths: bool) -> GroupMasks {
+    let mut masks = GroupMasks::default();
+    let Some(path) = doc.path_of(id) else { return masks };
+    let mut strengths = Vec::new();
+    let mut layers = &doc.layers[..];
+    for i in path {
+        let Some(layer) = layers.get(i) else { break };
+        // Even a hidden member of a clipping run changes mask coverage.
+        let clipped = layers.get(i + 1).is_some_and(|l| l.clipped);
+        if photocraft_rgb8::rectangles::for_group(doc, layer, clipped).is_some() {
+            masks.rectangles.push(layer.id);
+        } else if let Some(vm) = &layer.vector_mask
+            && feathered_group(doc, layer).is_some()
+        {
+            masks.feathers.push((layer.id, vm.clone()));
+        }
+        if layer.id == id {
+            // Raster texels come straight from the surface. The moving layer's
+            // own opacity and fill are applied live, outside the texture.
+            if (track_strengths || !masks.rectangles.is_empty() || !masks.feathers.is_empty()) && !matches!(layer.content, LayerContent::Raster(_)) {
+                masks.strengths = Some(strengths);
+            }
+            break;
+        }
+        if layer.opacity != 1.0 || layer.fill_opacity != 1.0 {
+            strengths.push((layer.id, layer.opacity.to_bits(), layer.fill_opacity.to_bits()));
+        }
+        let Some(children) = layer.children() else { break };
+        layers = children;
+    }
+    masks
+}
+
 /// The layers in the clipping group of the layer `id` of `doc`: `None` for a layer in none.
 fn members(doc: &Document, id: LayerId) -> Option<Members> {
     let path = doc.path_of(id)?;
@@ -178,6 +233,7 @@ fn key(doc: &Document, id: LayerId) -> Option<(Members, Vec<Look>)> {
             content: l.content.clone(),
             mask: l.mask.clone(),
             vector_mask: l.vector_mask.clone(),
+            feathered: feathered_group(doc, l).is_some(),
             blend_if: l.blend_if.clone(),
             fill_cache: l.fill_cache.clone(),
         })
@@ -279,6 +335,7 @@ impl Rendered {
             // result, not the placeholder.
             l.blend_if = Default::default();
         }
+        super::preview::preserve_group_masks(doc, &mut solo, id, Some(rect));
         let (image, uv) = composite_image(&solo, rect, max_side);
         Some(Self { rect, image, uv })
     }

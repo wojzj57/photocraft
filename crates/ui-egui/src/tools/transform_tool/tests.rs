@@ -1466,6 +1466,45 @@ fn invert() -> photocraft_doc::Layer {
     photocraft_doc::Layer::new("invert", LayerContent::Adjustment(photocraft_doc::Adjustment::Invert))
 }
 
+#[test]
+fn moving_texels_keep_the_feather_at_the_document_edge() {
+    use photocraft_doc::{Layer, Path, Subpath, VectorMask};
+    let mut group = Layer::group("window", vec![invert()]);
+    let path = Path::new(vec![Subpath::polygon(&[(0.5, 4.0), (17.0, 4.0), (17.0, 31.0), (0.5, 31.0)])]);
+    group.vector_mask = Some(VectorMask { feather: 1.0, ..VectorMask::new(path) });
+    let (doc, red) = red_under(29, 37, vec![group]);
+    let area = photocraft_geom::Rect::new(0, 9, 12, 19);
+    let (image, _) = preview_image(&doc, red, None, area, 4096, false);
+    let rendered = photocraft_compose::render(&doc, area).to_rgba8();
+    assert_eq!(image.pixels[0].g(), rendered.pixels[1]);
+}
+
+#[test]
+fn moving_texels_keep_the_original_group_mask_coverage() {
+    use photocraft_doc::{Layer, Path, Subpath, VectorMask};
+    let phase = 0.5 - 1.0 / 2048.0;
+    let (l, t, r, b) = (3.0 + phase, 5.0 + phase, 133.25, 132.75);
+    let mut group = Layer::group("window", vec![invert()]);
+    group.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(r, b), (r, t), (l, t), (l, b)])])));
+    let (mut doc, red) = red_under(143, 139, vec![group]);
+    let area = photocraft_geom::Rect::new(2, 4, 138, 136);
+    let mut corners = Vec::new();
+    for clipped in [false, true] {
+        if clipped {
+            let mut hidden = Layer::raster("hidden", doc.pixel_format());
+            hidden.visible = false;
+            hidden.clipped = true;
+            doc.layers.push(hidden);
+        }
+        let (image, _) = preview_image(&doc, red, None, area, 4096, false);
+        let rendered = photocraft_compose::render(&doc, area).to_rgba8();
+        let i = image.size[0] + 1;
+        corners.push((image.pixels[i].g(), rendered.pixels[4 * i + 1]));
+    }
+    assert_ne!(corners[0].1, corners[1].1);
+    assert!(corners.iter().all(|(preview, canvas)| preview == canvas), "preview and canvas {corners:?}");
+}
+
 /// #11486: at a reduced preview, each texel reads an adjustment's mask inside the source pixels
 /// it shows, not past the edge of the box.
 #[test]
@@ -1709,6 +1748,29 @@ fn artboard_moved_as_a_whole_keeps_its_background() {
     show_only(&mut doc.layers, &[board_id]);
     let rendered = photocraft_compose::render(&doc, photocraft_geom::Rect::new(0, 0, 64, 64));
     assert_eq!(rendered.px[50 * 64 + 50], [0.0, 0.0, 0.0, 1.0], "a whole covering artboard keeps its own background");
+}
+
+#[test]
+fn isolated_transform_keeps_clipped_group_mask_coverage() {
+    use photocraft_doc::{Layer, Path, Subpath, VectorMask};
+    let area = photocraft_geom::Rect::new(2, 4, 16, 15);
+    let mut doc = Document::new("", photocraft_geom::Size::new(21, 17), photocraft_doc::ColorMode::Rgb, photocraft_doc::SampleType::U8);
+    let mut base = Layer::raster("black", doc.pixel_format());
+    base.surface_mut().unwrap().fill_rect(area, &[0.0, 0.0, 0.0, 1.0]);
+    let mut ink = Layer::raster("white", doc.pixel_format());
+    ink.surface_mut().unwrap().fill_rect(area, &[1.0; 4]);
+    let inner = Layer::group("moving", vec![ink]);
+    let id = inner.id;
+    let mut parent = Layer::group("masked", vec![inner]);
+    let (l, t) = (3.5 - 1.0 / 2048.0, 5.5 - 1.0 / 2048.0);
+    parent.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(l, t), (14.0, t), (14.0, 13.0), (l, 13.0)])])));
+    parent.clipped = true;
+    doc.layers.extend([base, parent]);
+    let (image, _) = preview_image(&doc, id, None, area, 4096, false);
+    let canvas = photocraft_compose::render(&doc, area).to_rgba8();
+    for (pixel, rgba) in image.pixels.iter().zip(canvas.pixels.chunks_exact(4)) {
+        assert_eq!(pixel.a(), rgba[0]);
+    }
 }
 
 #[test]
@@ -2491,6 +2553,83 @@ fn warp_mode_previews_a_stored_smart_warp_from_the_unwarped_source() {
     // Opaque to its corners: the flat square, not the cylinder's shape (whose corners are clear).
     for (x, y) in [(0, 0), (23, 0), (0, 23), (23, 23), (12, 12)] {
         assert_eq!(img.pixels[y * 24 + x].a(), 255, "texel {x},{y}");
+    }
+}
+
+#[test]
+fn a_stored_warp_keeps_both_sources_when_parent_strength_changes() {
+    use photocraft_doc::{Layer, Path, Subpath, VectorMask};
+    fn image(app: &PhotocraftApp) -> Arc<egui::ColorImage> {
+        app.transform_preview.as_ref().unwrap().textures.level_image(0).unwrap().0
+    }
+    let sample = |app: &PhotocraftApp| {
+        let img = image(app);
+        let [w, h] = img.size;
+        let alpha = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w / 2, h / 2)].map(|(x, y)| img.pixels[y * w + x].a());
+        (img.size, alpha)
+    };
+    for prop in ["opacity", "fill"] {
+        let mut app = app_with_square(64, photocraft_geom::Rect::new(8, 8, 32, 32));
+        app.run("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+        app.run("layer.smartObjects.warp", json!({"style": "cylinder", "values": [8, 32, 32, 8, 0.5, 0.5, 0.85], "rect": [8, 8, 32, 32]})).unwrap();
+        let id = app.session.active().unwrap().active_layer.unwrap();
+        app.session
+            .edit("nest the cylinder", |doc, _| {
+                let smart = doc.layers.pop().unwrap();
+                assert_eq!(smart.id, id);
+                let mut inner = Layer::group("inner", vec![smart]);
+                inner.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(0.0, 0.0), (64.0, 0.0), (64.0, 64.0), (0.0, 64.0)])])));
+                doc.layers.push(Layer::group("outer", vec![inner]));
+                Ok(())
+            })
+            .unwrap();
+        let parent = app.session.active().unwrap().doc.layers.last().unwrap().id;
+        let ctx = app.ctx().clone();
+        begin_warp(&mut app, &ctx).unwrap();
+        let session = open(&app).id;
+        let warp = session_warp(&app).clone();
+        assert_eq!(warp.warp.style, WarpStyle::Cylinder);
+        // Also edit in box mode with the flat source parked for re-entry.
+        for (in_warp, strength) in [(true, 1.0), (true, 0.5), (true, 1.0), (false, 0.5)] {
+            if !in_warp {
+                leave_warp(&mut app);
+                settle(&mut app);
+            }
+            app.run("layer.setProps", json!({"layer": parent.0, (prop): strength})).unwrap();
+            follow_edits(&mut app);
+            let state = app.session.active().unwrap();
+            assert_eq!(state.active_layer, Some(id));
+            let outer = state.doc.layer(parent).unwrap();
+            assert_eq!((outer.opacity, outer.fill_opacity), if prop == "opacity" { (strength, 1.0) } else { (1.0, strength) });
+            let mut fresh = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+            fresh.session.add_document((*state.doc).clone(), None);
+            fresh.sync_views();
+            fresh.run("layer.select", json!({"layer": id.0})).unwrap();
+            let fresh_ctx = fresh.ctx().clone();
+            begin(&mut fresh, &fresh_ctx).unwrap();
+            let check = |app: &PhotocraftApp, fresh: &PhotocraftApp| {
+                assert_eq!(open(app).id, session);
+                assert_eq!(rect_of(open(app)), rect_of(open(fresh)));
+                assert_eq!(quad_of(open(app)), quad_of(open(fresh)));
+                assert_eq!(open(app).session.warp(), open(fresh).session.warp());
+                assert_eq!(sample(app), sample(fresh), "{prop}={strength}, frame {:?}", rect_of(open(app)));
+                assert!(image(app).pixels == image(fresh).pixels);
+            };
+            if in_warp {
+                enter_warp(&mut fresh, &fresh_ctx);
+                check(&app, &fresh);
+                leave_warp(&mut app);
+                leave_warp(&mut fresh);
+                settle(&mut app);
+            }
+            check(&app, &fresh);
+            enter_warp(&mut app, &ctx);
+            enter_warp(&mut fresh, &fresh_ctx);
+            settle(&mut app);
+            assert_eq!(session_warp(&app), &warp);
+            assert_eq!(sample(&fresh), ([24, 24], [(strength * 255.0).round() as u8; 5]));
+            check(&app, &fresh);
+        }
     }
 }
 

@@ -7335,6 +7335,7 @@ dependencies = [
  "photocraft-plugins",
  "photocraft-raster",
  "photocraft-raw",
+ "photocraft-rgb8",
  "photocraft-testkit",
  "photocraft-text",
  "photocraft-vector",

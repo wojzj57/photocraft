@@ -523,29 +523,45 @@ pub fn follow_edits(app: &mut PhotocraftApp) {
         a.hide_in(&mut pd.layers);
     }
     // A clipping mask made or released while the box is open changes the group it previews with.
-    let mut bare = None;
+    let mut refresh = None;
     if let Some(c) = pv.clip.as_mut() {
-        c.follow(&st.doc, LayerId(t.layer));
+        let coverage_changed = c.follow(&st.doc, LayerId(t.layer));
         c.hide_in(&mut pd);
-        if c.grouped() && pv.styled.is_none() {
-            pv.styled = Some(craft::imaging::ui::transform_preview::StyledPreview::new(format!("transform-{}-styled", pv.session)));
-            bare = Some(c.frame());
+        if coverage_changed || (c.grouped() && pv.styled.is_none()) {
+            let styled = c.grouped() || st.doc.layer(LayerId(t.layer)).is_some_and(photocraft_compose::effects::has_effects);
+            if styled && pv.styled.is_none() {
+                pv.styled = Some(craft::imaging::ui::transform_preview::StyledPreview::new(format!("transform-{}-styled", pv.session)));
+            } else if !styled {
+                pv.styled = None;
+            }
+            let (frame, max_side) = c.frame();
+            let area = if coverage_changed { pv.texture_rect.unwrap_or(frame) } else { frame };
+            refresh = Some((area, max_side));
         }
     }
-    // A flattened layer's texels (type, shapes, smart objects, groups) hold its opacity and fill,
-    // which the composite now applies: prepare them again without, over the same rectangle.
-    if let Some((b, max_side)) = bare
+    // Flattened layers carry their group masks in the moving texels. Rebuild
+    // from the session's content, using the same bare/styled choice as on open.
+    if let Some((b, max_side)) = refresh
         && let Some(moving) = pv.doc.layer(LayerId(t.layer)).filter(|l| !matches!(l.content, LayerContent::Raster(_)))
     {
-        let mut doc = (*st.doc).clone();
-        if let Some(l) = doc.layer_mut(moving.id) {
-            l.content = moving.content.clone();
+        use craft::imaging::ui::transform_preview::{PreviewPixels, PreviewTextures};
+        let mut render = |flat: Option<&super::UnwarpedSource>| {
+            let (content, area, limit, suffix) = match flat {
+                Some(s) => (&s.content, s.bounds, s.max_side, "-unwarped"),
+                None => (&moving.content, b, max_side, ""),
+            };
+            let source = super::preview::MovingSource::Held(content);
+            let (image, uv) = super::preview::moving_preview_image(&st.doc, moving.id, None, area, limit, pv.styled.is_some(), source);
+            PreviewTextures::new(&mut app.texture_serials, format!("transform-{}{suffix}", pv.session), PreviewPixels::new(image, uv))
+        };
+        pv.textures = render(pv.unwarped.as_deref());
+        // Mode switches and undo swap the two textures without rendering.
+        // Both the flat source and the warped result carry the group masks.
+        if let Some(other) = pv.other_texels.as_mut()
+            && (pv.unwarped.is_some() || other.unwarped.is_some())
+        {
+            other.texture = render(other.unwarped.as_deref());
         }
-        // Hidden now, the layer or its groups may be shown again: the visibility hides the preview.
-        super::clip::show_with_ancestors(&mut doc, moving.id);
-        let (image, uv) = super::preview::preview_image(&doc, moving.id, None, b, max_side, true);
-        let pixels = craft::imaging::ui::transform_preview::PreviewPixels::new(image, uv);
-        pv.textures = craft::imaging::ui::transform_preview::PreviewTextures::new(&mut app.texture_serials, format!("transform-{}", pv.session), pixels);
     }
     // Several layers' opacity, fill, visibility and styles are in their composite: composite them
     // again when an edit changed how they look.

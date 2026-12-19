@@ -1036,19 +1036,18 @@ fn preview_without_smart_warp(app: &mut PhotocraftApp, ctx: &egui::Context, r: [
         flat.filters_enabled = false;
         flat.filter_mask = None;
     }
-    let mut plain = (*doc).clone();
-    if let Some(l) = plain.layer_mut(id) {
-        l.content = LayerContent::Smart(flat);
-    }
     let b = photocraft_geom::Rect::new(r[0].round() as i32, r[1].round() as i32, r[2].round() as i32, r[3].round() as i32);
     if b.is_empty() {
         return false;
     }
-    let max_side = ctx.input(|i| i.max_texture_side).max(app.gpu.as_ref().map_or(1, |g| g.max_texture_side()));
+    let max_side = texture_limit(app, ctx);
     let Some(pv) = app.transform_preview.as_mut() else { return false };
-    let (image, uv) = preview_image(&plain, id, None, b, max_side, pv.styled.is_some());
+    let content = LayerContent::Smart(flat);
+    let source = super::preview::MovingSource::Unfiltered(&content);
+    let (image, uv) = super::preview::moving_preview_image(&doc, id, None, b, max_side, pv.styled.is_some(), source);
     let unwarped = PreviewTextures::new(&mut app.texture_serials, format!("transform-{session}-unwarped"), PreviewPixels::new(image, uv));
-    pv.other_texels = Some(OtherTexels { texture: std::mem::replace(&mut pv.textures, unwarped), texture_rect: None });
+    pv.other_texels = Some(OtherTexels { texture: std::mem::replace(&mut pv.textures, unwarped), texture_rect: None, unwarped: None });
+    pv.unwarped = Some(Box::new(super::UnwarpedSource { content, bounds: b, max_side }));
     true
 }
 
@@ -1109,7 +1108,7 @@ fn enter_type_warp(app: &mut PhotocraftApp, ctx: &egui::Context) {
         let wide = std::mem::replace(&mut pv.textures, warped);
         let texture_rect = pv.texture_rect.take();
         if texture_rect.is_some() || reframed {
-            pv.other_texels = Some(OtherTexels { texture: wide, texture_rect });
+            pv.other_texels = Some(OtherTexels { texture: wide, texture_rect, unwarped: None });
         }
     }
     // Unwarped type opens as Arc at Bend 0, H 0, V 0, as the reference does (#12499).
