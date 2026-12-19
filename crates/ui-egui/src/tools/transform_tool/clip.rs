@@ -46,6 +46,18 @@ pub(crate) struct ClipPreview {
     can_translate: bool,
     /// An empty run whose adjustments are deferred to the styled pass.
     deferred_empty: bool,
+    /// The style pass feathers the linked path after translating it.
+    placed_feather: bool,
+    /// The upper adjustments that the placed pass composites once at the
+    /// destination, prepared with the entry into that pass. A base opacity
+    /// edit with unchanged eligibility keeps it; only an exit or a real
+    /// invalidation drops it. `after` stays unchanged.
+    placed_after: Option<StyledStack>,
+    /// Structural eligibility of the live upper layers at entry: a
+    /// following edit re-checks it without copying a key or a stack. A
+    /// budget rejection can still leave this true with `placed_after` None,
+    /// so later edits with the same shape do not prepare the same stack.
+    placed_shaped: bool,
     /// Leave the original adjusted texture in place while the style
     /// pass reads native texels directly from the held raster.
     direct: bool,
@@ -110,6 +122,9 @@ impl ClipPreview {
             after: None,
             can_translate: false,
             deferred_empty: false,
+            placed_feather: false,
+            placed_after: None,
+            placed_shaped: false,
             direct: false,
             mesh_base: None,
             max_side,
@@ -167,7 +182,7 @@ impl ClipPreview {
 
     fn follow_adjustments(&mut self, doc: &Document, id: LayerId) -> bool {
         let layer = doc.layer(id);
-        let plain = self.group.as_ref().filter(|group| group.plain_base(doc, id));
+        let plain = self.group.as_ref().filter(|group| group.raster_base(doc, id).is_some_and(|l| !effects::has_effects(l)));
         let independent = plain.is_some_and(|group| group.independent(doc));
         // A hidden member or an empty ordinary raster contributes nothing
         // in compose_group. The base can still carry its adjustments, even
@@ -210,8 +225,11 @@ impl ClipPreview {
             && self.adjustments.tracking()
             && self.frame == doc.bounds()
             && self.frame.width().max(self.frame.height()) as usize <= self.max_side
-            && SOLO.plain_base(doc, id);
+            && SOLO.raster_base(doc, id).is_some_and(|l| !effects::has_effects(l) || (stationary && l.blend_if.is_default()));
+        // Styles still use the stationary mask for their input shape.
+        // They cannot take over the independent adjustment pass.
         let standalone = held_base
+            && !bare
             && self.adjustments.active()
             && layer.is_some_and(|l| l.visible && l.blend_if.is_default() && l.opacity == 1. && l.fill_opacity == 1.)
             && doc.layers.iter().skip(1).any(|l| l.visible && super::preview::soft_group(l))
@@ -242,7 +260,64 @@ impl ClipPreview {
         if ranges_changed {
             self.base_ranges = applied.cloned();
         }
-        was_after != after || was_direct != self.direct || ((!after || self.direct) && adjustments_changed) || ranges_changed || masks_changed
+        let refresh = (self.placed_feather && !held_base)
+            || was_after != after
+            || was_direct != self.direct
+            || ((!after || self.direct) && adjustments_changed)
+            || ranges_changed
+            || masks_changed;
+        if self.placed_feather && !refresh {
+            // A base opacity edit needs no new moving image: re-check the
+            // upper layers once. A change of eligibility in either
+            // direction goes through the ordinary refresh, so the next
+            // entry or exit restores source and stack together.
+            let shaped = self.placed_shape(doc, id);
+            if shaped != self.placed_shaped {
+                self.placed_shaped = shaped;
+                self.placed_feather = false;
+                self.placed_after = None;
+                return true;
+            }
+            return false;
+        }
+        if refresh {
+            // The new moving image has its linked masks baked again. A
+            // prepared destination stack cannot outlive the source, upper
+            // layers or session that it was built for.
+            self.placed_feather = false;
+            self.placed_after = None;
+        }
+        refresh
+    }
+
+    /// Whether the live upper adjustment stack has the one soft group and
+    /// unmasked direct adjustments the placed pass can composite once.
+    fn placed_shape(&self, doc: &Document, id: LayerId) -> bool {
+        self.carries_adjustments()
+            && SOLO.raster_base(doc, id).is_some_and(|l| {
+                l.visible
+                    && l.blend_if.is_default()
+                    && l.mask.as_ref().is_some_and(|m| m.enabled && !m.linked)
+                    && l.vector_mask.as_ref().is_some_and(|v| v.enabled && v.linked && v.feather > 0.)
+            })
+            && SOLO.independent(doc)
+            && {
+                let mut groups = 0;
+                doc.layers.iter().skip(1).filter(|l| l.visible).all(|l| match &l.content {
+                    LayerContent::Adjustment(_) => l.mask.is_none() && l.vector_mask.is_none(),
+                    LayerContent::Group(g) => {
+                        groups += 1;
+                        g.artboard.is_none()
+                            && super::preview::soft_group(l)
+                            && l.children().is_some_and(|children| {
+                                children.iter().filter(|c| c.visible).all(|c| {
+                                    matches!(c.content, LayerContent::Adjustment(_)) && c.mask.is_none() && c.vector_mask.is_none()
+                                })
+                            })
+                    }
+                    _ => false,
+                }) && groups == 1
+            }
     }
 
     /// The pixels preparing this preview renders for the layer `id` of `doc`, so a large group
@@ -413,20 +488,19 @@ fn is_masked(layer: &Layer) -> bool {
 }
 
 impl Group {
-    fn plain(l: &Layer) -> bool {
+    fn plain_pixels(l: &Layer) -> bool {
         matches!(l.content, LayerContent::Raster(_))
             && l.blend == BlendMode::Normal
             && l.advanced.is_default()
             && l.excluded_channels == 0
-            && !effects::has_effects(l)
             && l.blend_if.ranges.iter().all(|[_, under]| under.is_full())
     }
 
     // Only the base determines which of its masks follow its pixels.
     // A change to a clipping member cannot take over that coverage.
-    fn plain_base(&self, doc: &Document, id: LayerId) -> bool {
-        let Self::Base { .. } = self else { return false };
-        doc.mode == ColorMode::Rgb && doc.depth == photocraft_color::SampleType::U8 && doc.layers.first().is_some_and(|l| l.id == id && Self::plain(l))
+    fn raster_base<'a>(&self, doc: &'a Document, id: LayerId) -> Option<&'a Layer> {
+        let Self::Base { .. } = self else { return None };
+        doc.layers.first().filter(|l| doc.mode == ColorMode::Rgb && doc.depth == photocraft_color::SampleType::U8 && l.id == id && Self::plain_pixels(l))
     }
 
     // A transparent default with no stored tiles proves this
@@ -464,7 +538,9 @@ impl Group {
         }
         let Self::Base { clipped } = self else { return false };
         clipped.iter().all(|(id, px)| {
-            doc.layer(*id).is_some_and(|l| !l.visible || Self::plain(l) || (px.as_ref().is_some_and(|r| r.rect.is_empty()) && Self::transparent(l)))
+            doc.layer(*id).is_some_and(|l| {
+                !l.visible || (Self::plain_pixels(l) && !effects::has_effects(l)) || (px.as_ref().is_some_and(|r| r.rect.is_empty()) && Self::transparent(l))
+            })
         }) && doc
             .layers
             .iter()
@@ -644,6 +720,7 @@ pub struct ClipSource<'a> {
     in_place: bool,
     translated: bool,
     held: Option<(&'a Surface, i32, i32)>,
+    feather_offset: Option<photocraft_geom::Affine>,
     stationary: bool,
     after: Option<&'a StyledStack>,
     revision: u64,
@@ -675,7 +752,7 @@ impl<'a> ClipSource<'a> {
             clip,
             base_tested: preview.base_ranges.is_some(),
             in_place: t.untouched() && preview.frame == st.doc.bounds(),
-            translated: preview.can_translate || native,
+            translated: preview.can_translate || native || (preview.placed_feather && preview.placed_after.is_some()),
             held: if preview.direct {
                 let at = t.session.quad()[0];
                 Some((pv.doc.layer(layer.id)?.surface()?, at.x as i32, at.y as i32))
@@ -683,7 +760,11 @@ impl<'a> ClipSource<'a> {
                 None
             },
             stationary: preview.separate_masks(),
-            after: preview.after.as_ref(),
+            feather_offset: preview.placed_feather.then(|| {
+                let p = t.session.quad()[0];
+                photocraft_geom::Affine::translate(p.x, p.y)
+            }),
+            after: preview.after.as_ref().or(preview.placed_after.as_ref()),
             revision: transform_fx::revision_of(st.revision, layer),
         })
     }
@@ -784,9 +865,19 @@ impl ClipSource<'_> {
         if self.stationary {
             // Only linked masks have travelled with the sampled texels.
             work.mask = self.layer.mask.as_ref().filter(|m| m.enabled && !m.linked).cloned();
-            work.vector_mask = self.layer.vector_mask.as_ref().filter(|m| m.enabled && !m.linked).cloned();
-            super::preview::prepare_clip_masks(&mut work, self.doc.bounds());
-            at_destination(&mut work, shown, self.doc.bounds(), &sample);
+            if let Some(offset) = &self.feather_offset {
+                // A translated path can meet a different document edge.
+                // Resolve both masks together on that original-sized grid.
+                work.vector_mask = self.layer.vector_mask.clone();
+                if let Some(v) = &mut work.vector_mask {
+                    v.path = v.path.transform(offset);
+                }
+                super::preview::prepare_clip_masks(&mut work, self.doc.bounds());
+            } else {
+                work.vector_mask = self.layer.vector_mask.as_ref().filter(|m| m.enabled && !m.linked).cloned();
+                super::preview::prepare_clip_masks(&mut work, self.doc.bounds());
+                at_destination(&mut work, shown, self.doc.bounds(), &sample);
+            }
         }
         let mut layers = vec![work];
         for (l, px) in self.clipped() {
@@ -811,10 +902,13 @@ impl ClipSource<'_> {
             mesh.is_none() && s == 1. && ((self.in_place && shown == self.doc.bounds()) || (self.translated && self.doc.bounds().contains_rect(&shown)));
         for (mut adjustment, original) in self.after.into_iter().flat_map(|a| a.layers.iter().cloned().zip(&a.original)) {
             if same_grid && *original {
-                // The group's U16 tiles already address this grid. Child
-                // masks still follow their usual sampling rules.
+                // The group's U16 tiles already address this grid. A child's
+                // own unfeathered GRAY8 pixel mask also addresses it: keep
+                // that surface and its density. Resolved U16 coverage,
+                // deferred vectors and every descendant keep the ordinary
+                // destination path.
                 for child in adjustment.children_mut().into_iter().flatten() {
-                    at_destination(child, shown, self.doc.bounds(), &sample);
+                    on_original_grid(child, shown, self.doc.bounds(), &sample);
                 }
             } else {
                 at_destination(&mut adjustment, shown, self.doc.bounds(), &sample);
@@ -861,10 +955,95 @@ fn native_translation(app: &PhotocraftApp, zoom: f32) -> bool {
         && pv.textures.level_image(0).is_some_and(|(image, uv)| uv == [1., 1.] && image.size == [pv.doc.size.width as usize, pv.doc.size.height as usize])
 }
 
+/// A stationary pixel mask and a linked soft path can share the original
+/// document grid on integer moves. Switch the source only on entry/exit:
+/// all intervening offsets reuse the same unmasked texels, adjusted unless
+/// a destination stack takes over, which keeps those texels bare instead.
+fn place_feather(app: &mut PhotocraftApp, zoom: f32) {
+    use craft::imaging::ui::transform_preview::{StyledBudget, StyledPreview};
+    let (Some(t), Some(pv)) = (&app.ui.transform, &app.transform_preview) else { return };
+    let Some(c) = pv.clip.as_ref().filter(|c| c.group.is_none() && c.separate_masks() && c.after.is_none()) else { return };
+    if !c.base_masks.vector.as_ref().is_some_and(|v| v.feather > 0.) {
+        return;
+    }
+    let Some(st) = app.session.active().filter(|s| s.doc.id == pv.doc.id) else { return };
+    let at = t.session.quad()[0];
+    let placed = (at.x != 0. || at.y != 0.)
+        && st.doc.layer(LayerId(t.layer)).is_some_and(|l| !effects::has_effects(l))
+        && t.session.warp().is_none()
+        && t.content_aware.is_none()
+        && c.frame.size().area() <= StyledBudget::MIN_PIXELS as u64
+        && native_grid(t, pv)
+        && native_translation(app, zoom);
+    if placed == c.placed_feather {
+        return;
+    }
+    let id = LayerId(t.layer);
+    let Some(moving) = pv.doc.layer(id) else { return };
+    // Check the live layers before building the stack: after_clip resolves
+    // soft groups into U16 masks and clears their vector mask, so soft_group
+    // cannot be tested on the prepared copies. Accept only one lightweight
+    // soft group with unmasked direct adjustment children, plus unmasked
+    // root adjustments, all resolved on the original grid.
+    let eligible = placed
+        && pv.follow.as_ref().is_some_and(|f| f.revision == st.revision)
+        && c.placed_shape(&st.doc, id);
+    let stack = eligible.then(|| StyledStack::new(&st.doc, id)).filter(|s| {
+        s.layers.iter().zip(&s.original).any(|(l, &original)| original && matches!(l.content, LayerContent::Group(_)))
+            && s.layers.iter().zip(&s.original).all(|(l, &original)| {
+                if original {
+                    matches!(l.content, LayerContent::Group(_))
+                        && l.mask.as_ref().is_some_and(|m| m.surface.format() == photocraft_rgb8::masks::cache::FORMAT)
+                        && l.vector_mask.is_none()
+                } else {
+                    matches!(l.content, LayerContent::Adjustment(_)) && l.mask.is_none() && l.vector_mask.is_none()
+                }
+            })
+            && s.layers.iter().all(|l| l.children().into_iter().flatten().all(|c| c.mask.is_none() && c.vector_mask.is_none()))
+    });
+    // Charge the candidate's own cost once, before the stack is attached:
+    // the existing ClipSource has not seen it yet. Use the un-clamped drag
+    // budget against the whole canvas grown by both content borders, not
+    // the currently translated crop, so moving back cannot exceed it.
+    let affordable = stack.as_ref().is_some_and(|s| {
+        let (Some(t), Some(pv), Some(source)) = (&app.ui.transform, &app.transform_preview, ClipSource::new(app)) else { return false };
+        let frame = StyledFrame::new(&pv.textures, super::draw::texture_quad(t, pv), [pv.doc.size.width, pv.doc.size.height], zoom);
+        let cost = source.pixel_cost_ns() + s.cost;
+        let pixels = frame.budget.drag_ms * 1.0e6 / (cost + frame.budget.resample_ns);
+        let edge = 4.0 * f64::from(source.reach(1.).max(0));
+        let whole = (f64::from(frame.canvas[0]) + edge) * (f64::from(frame.canvas[1]) + edge);
+        let Some(plan) = StylePlan::new(frame.quad, frame.canvas, frame.zoom, pixels, |scale| source.reach(scale)) else { return false };
+        plan.scale == 1. && whole <= pixels
+    });
+    let stack = stack.filter(|_| affordable);
+    let source = if placed { super::preview::MovingSource::Unmasked(&moving.content) } else { super::preview::MovingSource::ClipBase(&moving.content) };
+    // Skip the source adjustment only when the destination stack took over.
+    // Otherwise the original placed source and its baked adjustments stand.
+    let bare = !c.carries_adjustments() || (placed && stack.is_some());
+    let (image, uv) = super::preview::moving_preview_image(&st.doc, id, None, c.frame, c.max_side, bare, source);
+    let Some(pv) = app.transform_preview.as_mut() else { return };
+    let Some(c) = pv.clip.as_mut() else { return };
+    c.placed_feather = placed;
+    c.placed_after = stack;
+    c.placed_shaped = placed && eligible;
+    pv.textures = PreviewTextures::new(&mut app.texture_serials, format!("transform-{}", pv.session), PreviewPixels::new(image, uv));
+    pv.styled = Some(StyledPreview::new(format!("transform-{}-styled", pv.session)));
+}
+
 /// Keep the adjusted source at rest and during native integer moves.
 /// Reduced plans still use the framework's original mip and interpolation.
 pub(super) fn prepare_translation(app: &mut PhotocraftApp, zoom: f32) {
     use craft::imaging::ui::transform_preview::{StyledBudget, StyledPreview};
+    // A session that has not followed its document cannot use a placed
+    // destination stack; let the ordinary follow rebuild source and
+    // stack together instead of showing the bare source with an old stack.
+    if app.transform_preview.as_ref().is_some_and(|pv| {
+        pv.clip.as_ref().is_some_and(|c| c.placed_feather)
+            && app.session.active().is_some_and(|st| st.doc.id == pv.doc.id && pv.follow.as_ref().is_some_and(|f| f.revision != st.revision))
+    }) {
+        super::follow_edits(app);
+    }
+    place_feather(app, zoom);
     let (Some(t), Some(pv)) = (&app.ui.transform, app.transform_preview.as_mut()) else { return };
     let Some(clip) = pv.clip.as_mut().filter(|c| c.can_translate) else { return };
     let quad = t.session.quad();
@@ -897,13 +1076,18 @@ pub(super) fn prepare_translation(app: &mut PhotocraftApp, zoom: f32) {
     if translated == was_translated && direct == clip.direct {
         return;
     }
+    let followed = pv.follow.as_ref().is_some_and(|f| f.revision == st.revision);
     let Some(moving) = pv.doc.layer(id) else { return };
     let bare = translated && !direct;
     if bare != (was_translated && !clip.direct) {
         // Leaving a bare translation, level zero came from this session's
         // held raster. Reapply the current adjustments to those exact
         // texels without first allocating and filling a second input.
+        // The canvas follows edits after this pass: an unsynced session
+        // may have added masks the held texels have not sampled yet, so
+        // only the followed session's level zero is still their source.
         let reused = if !bare
+            && followed
             && pv.texture_rect.is_none()
             && pv.texture_frame.is_none()
             && pv.other_texels.is_none()
@@ -1352,6 +1536,21 @@ fn surface_at_destination(mask: &LayerMask, shown: Rect, sample: &impl Fn(i32, i
         }
     }
     dest
+}
+
+/// On the original grid, a layer's own unfeathered GRAY8 pixel mask needs
+/// no resampling; resolved U16 coverage, deferred vectors and every
+/// descendant keep the ordinary destination path.
+fn on_original_grid(layer: &mut Layer, shown: Rect, canvas: Rect, sample: &impl Fn(i32, i32) -> (i32, i32)) {
+    let native_pixel_mask = layer.mask.as_ref().is_some_and(|m| m.surface.format() == PixelFormat::GRAY8 && m.feather == 0.)
+        && layer.vector_mask.is_none();
+    if !native_pixel_mask {
+        at_destination(layer, shown, canvas, sample);
+        return;
+    }
+    for child in layer.children_mut().into_iter().flatten() {
+        at_destination(child, shown, canvas, sample);
+    }
 }
 
 /// Match the preview's byte masks in document coordinates. Resolved

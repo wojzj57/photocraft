@@ -594,6 +594,8 @@ pub(super) enum MovingSource<'a> {
     Current,
     /// The clipping compositor applies stationary masks at the destination.
     ClipBase(&'a LayerContent),
+    /// Both masks are resolved at the translated document position.
+    Unmasked(&'a LayerContent),
     Unfiltered(&'a LayerContent),
     /// Use the original pixels with the current masks. The box or styled
     /// composite applies the current opacity and fill at draw time.
@@ -615,7 +617,7 @@ pub(super) fn moving_preview_image(
     // already adjusted texture or a solo render with its masks baked in.
     let content = match source {
         MovingSource::Current => layer.map(|l| &l.content),
-        MovingSource::Held(content, _) | MovingSource::ClipBase(content) => Some(content),
+        MovingSource::Held(content, _) | MovingSource::ClipBase(content) | MovingSource::Unmasked(content) => Some(content),
         MovingSource::Unfiltered(_) => None,
     };
     let raw = lifted.or(match content {
@@ -665,6 +667,9 @@ pub(super) fn moving_preview_image(
     // A flattened render already has the masks applied; linked masks move with the pixels of a
     // raster layer, so its moving texels carry them (#205).
     let moving_mask = layer.filter(|_| raw.is_some()).and_then(|l| {
+        if matches!(source, MovingSource::Unmasked(_)) {
+            return None;
+        }
         if matches!(source, MovingSource::ClipBase(_)) && l.mask.as_ref().is_some_and(|m| m.enabled) && l.vector_mask.as_ref().is_some_and(|m| m.enabled) {
             let mut linked = l.clone();
             linked.mask = linked.mask.filter(|m| m.linked);
