@@ -552,7 +552,10 @@ pub fn follow_edits(app: &mut PhotocraftApp) {
                 Some(s) => (&s.content, s.bounds, s.max_side, "-unwarped"),
                 None => (&moving.content, b, max_side, ""),
             };
-            let source = super::preview::MovingSource::Held(content, pv.clip.as_ref().and_then(|c| c.base_ranges.as_ref()));
+            let source = match pv.clip.as_ref() {
+                Some(c) if c.separate_masks() => super::preview::MovingSource::ClipBase(content),
+                clip => super::preview::MovingSource::Held(content, clip.and_then(|c| c.base_ranges.as_ref())),
+            };
             let (image, uv) = super::preview::moving_preview_image(&st.doc, moving.id, None, area, limit, bare, source);
             PreviewTextures::new(&mut app.texture_serials, format!("transform-{}{suffix}", pv.session), PreviewPixels::new(image, uv))
         };

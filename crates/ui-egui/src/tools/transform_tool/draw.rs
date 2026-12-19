@@ -63,6 +63,9 @@ struct Shown {
 /// transform controls share its id and must not open a second box in the same pass), and the box's snap lines, which
 /// the session's canvas tool hands to the host in this frame's pass ([`super::canvas_tool`]).
 pub fn show_in_canvas(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: egui::Rect, now: f64, doc: DocId) -> SessionShown {
+    if app.transform_preview.as_ref().is_some_and(|pv| pv.doc.id == doc && pv.ready()) {
+        super::clip::prepare_mesh(app);
+    }
     if let Some(pv) = app.transform_preview.as_mut() {
         pv.warp_grid.sync(app.ui.transform.as_ref().and_then(|t| t.session.warp()));
     }
@@ -236,12 +239,13 @@ fn show_preview(app: &PhotocraftApp, t: &FreeTransform, pv: &OpenPreview, ui: &m
     // Painted in place after this mark, then taken out for the picture slot.
     let mark = PaintSlot::reserve(ui.painter());
     let display = preview_display(app, ui.ctx());
-    let boxed = t.session.phase() == TransformPhase::Box;
+    let styled_quad = pv.clip.as_ref().is_some_and(|c| c.styled_quad());
+    let boxed = t.session.phase() == TransformPhase::Box || styled_quad;
     // The layers that get the styled preview stay PhotoCraft's: a visible layer with a style or
     // in a clipping group.
     let source = composited(app).filter(|_| boxed && pv.styled.is_some());
-    let (map, textures) = match t.session.warp() {
-        Some(w) => (PreviewMap::mesh(&w.mesh, t.session.rect()), &pv.textures),
+    let (map, textures) = match t.session.warp().filter(|_| !styled_quad) {
+        Some(w) => (PreviewMap::mesh(&w.mesh, t.session.rect()), pv.clip.as_ref().and_then(|c| c.mesh_texture()).unwrap_or(&pv.textures)),
         None => {
             let live = pv.content_aware.as_ref().filter(|_| source.is_none()).and_then(|live| live.shown(t)).map(|(textures, _)| textures);
             (PreviewMap::quad(texture_quad(t, pv)), live.unwrap_or(&pv.textures))

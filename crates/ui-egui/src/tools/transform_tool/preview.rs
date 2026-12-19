@@ -291,13 +291,18 @@ pub(super) fn prepare_layer(
     if bounds.is_empty() {
         return Err("Could not transform: the layer is empty".into());
     }
-    let source = unfiltered.and_then(|_| pd.layer(id)).map_or(MovingSource::Current, |l| MovingSource::Unfiltered(&l.content));
+    let source = if clip.as_ref().is_some_and(super::clip::ClipPreview::separate_masks) {
+        MovingSource::ClipBase(&layer.content)
+    } else {
+        unfiltered.and_then(|_| pd.layer(id)).map_or(MovingSource::Current, |l| MovingSource::Unfiltered(&l.content))
+    };
     let mut masks = AdjustmentMasks::default();
     if lifted.is_some() && !frame_only {
         masks.follow(doc, id, false);
     }
     let hold = masks.feather;
-    let (image, uv) = moving_preview_image(doc, id, lifted.as_ref(), bounds, max_side, styled || hold, source);
+    let bare = styled && !clip.as_ref().is_some_and(super::clip::ClipPreview::carries_adjustments);
+    let (image, uv) = moving_preview_image(doc, id, lifted.as_ref(), bounds, max_side, bare || hold, source);
     let (image, lifted_adjustments) = if hold && let Some(shown) = adjusted(doc, id, bounds, &image, None) {
         (shown, Some(Box::new(LiftedAdjustments { image, uv, bounds, masks })))
     } else {
@@ -587,6 +592,8 @@ pub(super) fn preview_image(
 
 pub(super) enum MovingSource<'a> {
     Current,
+    /// The clipping compositor applies stationary masks at the destination.
+    ClipBase(&'a LayerContent),
     Unfiltered(&'a LayerContent),
     /// Use the original pixels with the current masks. The box or styled
     /// composite applies the current opacity and fill at draw time.
@@ -608,7 +615,7 @@ pub(super) fn moving_preview_image(
     // already adjusted texture or a solo render with its masks baked in.
     let content = match source {
         MovingSource::Current => layer.map(|l| &l.content),
-        MovingSource::Held(content, _) => Some(content),
+        MovingSource::Held(content, _) | MovingSource::ClipBase(content) => Some(content),
         MovingSource::Unfiltered(_) => None,
     };
     let raw = lifted.or(match content {
@@ -657,7 +664,17 @@ pub(super) fn moving_preview_image(
     let pixels = read_surface(surf, b, max_side);
     // A flattened render already has the masks applied; linked masks move with the pixels of a
     // raster layer, so its moving texels carry them (#205).
-    let pixels = match layer.filter(|_| raw.is_some()).and_then(|l| preview_mask(l, b, max_side)) {
+    let moving_mask = layer.filter(|_| raw.is_some()).and_then(|l| {
+        if matches!(source, MovingSource::ClipBase(_)) && l.mask.as_ref().is_some_and(|m| m.enabled) && l.vector_mask.as_ref().is_some_and(|m| m.enabled) {
+            let mut linked = l.clone();
+            linked.mask = linked.mask.filter(|m| m.linked);
+            linked.vector_mask = linked.vector_mask.filter(|v| v.linked);
+            preview_mask(&linked, b, max_side)
+        } else {
+            preview_mask(l, b, max_side)
+        }
+    });
+    let pixels = match moving_mask {
         Some(mask) => pixels.masked(&mask),
         None => pixels,
     };
@@ -721,7 +738,7 @@ fn adjusted(
     flat.layers.push(moving);
     let canvas = doc.bounds();
     for mut a in adjustments {
-        at_texels(&mut a, canvas, b, k, [tw, th]);
+        at_texels(&mut a, canvas, b, k, [tw, th], doc.depth == photocraft_color::SampleType::U8 && b == canvas && texels == canvas);
         flat.layers.push(a);
     }
     let rgba = photocraft_compose::render(&flat, texels).to_rgba8();
@@ -800,8 +817,19 @@ pub(super) struct AdjustmentMasks {
 }
 
 impl AdjustmentMasks {
+    /// The styled base can start with ordinary adjustments already above it.
+    pub(super) fn track_stack(&mut self) {
+        self.tracking = true;
+    }
+
     pub(super) fn active(&self) -> bool {
         !self.sources.is_empty()
+    }
+
+    /// A mask on an adjustment samples document positions even when
+    /// the clipping group has no other ink or colour conditions.
+    pub(super) fn masked_adjustment(&self) -> bool {
+        self.sources.iter().any(|s| matches!(s.step, AdjustmentStep::Layer { .. }) && (s.vector.is_some() || s.pixel.is_some()))
     }
 
     pub(super) fn tracking(&self) -> bool {
@@ -827,10 +855,51 @@ impl AdjustmentMasks {
     }
 }
 
+/// Adjustments above an independently composited clipping group. Prepare
+/// soft coverage once per edit. A hard vector can be evaluated just where
+/// the styled frame samples it, without retaining a canvas-sized result.
+pub(super) fn prepare_clip_masks(l: &mut photocraft_doc::Layer, canvas: photocraft_geom::Rect) {
+    let hard = l.vector_mask.as_ref().is_some_and(|m| m.enabled && m.feather == 0.) && l.mask.as_ref().is_none_or(|m| !m.enabled || m.feather == 0.);
+    if !hard {
+        if let Some(surface) = photocraft_compose::masks::combined_mask(l, canvas) {
+            l.mask = Some(photocraft_doc::LayerMask { surface, ..photocraft_doc::LayerMask::reveal_all() });
+        }
+        l.vector_mask = None;
+    }
+    for child in l.children_mut().into_iter().flatten() {
+        prepare_clip_masks(child, canvas);
+    }
+}
+
+/// At fractional strength the compositor multiplies the group's coverage
+/// before byte rounding. Keep a resolved soft vector at its original depth
+/// when the preview uses precisely the document's pixel grid.
+fn soft_group(l: &photocraft_doc::Layer) -> bool {
+    matches!(&l.content, LayerContent::Group(g) if g.artboard.is_none())
+        && l.opacity > 0.
+        && l.opacity < 1.
+        && l.mask.is_none()
+        && l.vector_mask.as_ref().is_some_and(|v| v.enabled && v.feather > 0.)
+}
+
+pub(super) fn after_clip(doc: &Document, id: LayerId) -> (Vec<photocraft_doc::Layer>, Vec<bool>) {
+    let mut layers = Vec::new();
+    adjustments_over(&doc.layers, id, doc, &mut Adjustments::Render(&mut layers));
+    let original = layers
+        .iter_mut()
+        .map(|l| {
+            let soft = soft_group(l);
+            prepare_clip_masks(l, doc.bounds());
+            soft && l.mask.as_ref().is_some_and(|m| m.surface.format() == photocraft_rgb8::masks::cache::FORMAT)
+        })
+        .collect();
+    (layers, original)
+}
+
 /// Layer `l` (an adjustment, or a Pass Through group of them) and its children unclipped, with
 /// their masks read at texel scale ([`texel_mask`]); an artboard's board becomes part of its mask.
-fn at_texels(l: &mut photocraft_doc::Layer, canvas: photocraft_geom::Rect, b: photocraft_geom::Rect, k: usize, texels: [usize; 2]) {
-    l.mask = texel_mask(l, canvas, b, k, texels);
+fn at_texels(l: &mut photocraft_doc::Layer, canvas: photocraft_geom::Rect, b: photocraft_geom::Rect, k: usize, texels: [usize; 2], native: bool) {
+    l.mask = texel_mask(l, canvas, b, k, texels, native);
     l.vector_mask = None;
     l.clipped = false;
     if let LayerContent::Group(g) = &mut l.content
@@ -849,7 +918,7 @@ fn at_texels(l: &mut photocraft_doc::Layer, canvas: photocraft_geom::Rect, b: ph
         mask.surface.write_region(r, &values);
     }
     for c in l.children_mut().into_iter().flatten() {
-        at_texels(c, canvas, b, k, texels);
+        at_texels(c, canvas, b, k, texels, false);
     }
 }
 
@@ -862,8 +931,12 @@ fn texel_mask(
     b: photocraft_geom::Rect,
     k: usize,
     [tw, th]: [usize; 2],
+    native: bool,
 ) -> Option<photocraft_doc::LayerMask> {
     let combined = photocraft_compose::masks::combined_mask(l, canvas);
+    if native && soft_group(l) && combined.as_ref().is_some_and(|s| s.format() == photocraft_rgb8::masks::cache::FORMAT) {
+        return combined.map(|surface| photocraft_doc::LayerMask { surface, ..photocraft_doc::LayerMask::reveal_all() });
+    }
     let pixel = l.mask.as_ref().filter(|m| m.enabled);
     let (surface, density) = match (&combined, pixel) {
         (Some(s), _) => (s, 1.0),

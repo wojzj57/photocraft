@@ -2068,6 +2068,803 @@ fn a_linked_base_mask_cannot_stick_after_a_range_edit_at_zero_opacity() {
 }
 
 #[test]
+fn a_clipped_base_tests_resampled_colours_before_stationary_adjustments() {
+    for (edge, dx) in [(true, 0.5), (false, 17.)] {
+        let (mut app, red) = conditional_base(false, edge);
+        let _ = app.ui.transform.as_mut().unwrap().session.apply(TransformEdit::Interpolation(Interpolation::Bilinear), 0.);
+        let before = app.session.active().unwrap().doc.clone();
+        let mut reopened = transform_red((*before).clone(), red);
+        let _ = reopened.ui.transform.as_mut().unwrap().session.apply(TransformEdit::Interpolation(Interpolation::Bilinear), 0.);
+        move_box(&mut reopened, dx, 0.);
+        move_box(&mut app, dx, 0.);
+        assert!(open(&app).session.interpolation() == Interpolation::Bilinear);
+        let shown = styled_on_canvas(&app);
+        assert!(shown == styled_on_canvas(&reopened));
+        commit(&mut app);
+        assert!(app.ui.transform.is_none());
+        let canvas = photocraft_compose::flatten(&app.session.active().unwrap().doc).to_rgba8();
+        app.run("edit.undo", json!({})).unwrap();
+        let st = app.session.active().unwrap();
+        assert!(st.doc.layers == before.layers && st.doc.selection == before.selection);
+        assert!(photocraft_compose::flatten(&st.doc).to_rgba8().pixels == photocraft_compose::flatten(&before).to_rgba8().pixels);
+        assert_eq!(st.selected_layers(), &[red]);
+        for (a, b) in shown.iter().zip(canvas.pixels.as_chunks::<4>().0) {
+            assert_eq!(a, b);
+        }
+    }
+}
+
+#[test]
+fn a_visible_clipping_member_and_its_base_share_the_outer_adjustment() {
+    let group = inversion_window(1.0);
+    let window = group.id;
+    let outer = photocraft_doc::Layer::group("outer", vec![group, invert()]);
+    let mut member = photocraft_doc::Layer::raster("member", photocraft_color::PixelFormat::RGBA8);
+    member.visible = false;
+    member.surface_mut().unwrap().fill_rect(photocraft_geom::Rect::new(25, 9, 26, 10), &[0., 1., 0., 1.]);
+    let id = member.id;
+    let (doc, red) = red_under(29, 37, vec![member, outer]);
+    let mut app = transform_red(doc, red);
+    edit_above_red(&mut app, red, json!({"layer":window.0,"visible":false}));
+    for visible in [true, false, true] {
+        edit_above_red(&mut app, red, json!({"layer":id.0,"visible":visible,"clipped":true}));
+        let doc = &app.session.active().unwrap().doc;
+        let direct = photocraft_compose::flatten(doc).to_rgba8();
+        let shown = styled_on_canvas(&app);
+        assert!(shown == styled_on_canvas(&transform_red((**doc).clone(), red)));
+        for (pixel, expected) in shown.iter().zip(direct.pixels.as_chunks::<4>().0) {
+            assert_eq!(pixel, expected);
+        }
+    }
+}
+
+#[test]
+fn unlinking_a_base_mask_keeps_its_coverage_in_document_space() {
+    use photocraft_doc::{Layer, Path, Subpath, VectorMask};
+    for pixel in [false, true] {
+        let empty = Layer::raster("empty", photocraft_color::PixelFormat::RGBA8);
+        let member = empty.id;
+        let group = inversion_window(1.0);
+        let window = group.id;
+        let (mut doc, red) = red_under(29, 37, vec![empty, group]);
+        let path = Path::new(vec![Subpath::polygon(&[(0., 0.), (14.5, 0.), (14.5, 37.), (0., 37.)])]);
+        doc.layer_mut(red).unwrap().vector_mask = Some(VectorMask { enabled: false, ..VectorMask::new(path) });
+        let mut app = select_red(doc, red);
+        if pixel {
+            app.run("layer.layerMask.revealAll", json!({"layer":red.0})).unwrap();
+        }
+        let ctx = app.ctx().clone();
+        begin(&mut app, &ctx).unwrap();
+        edit_above_red(&mut app, red, json!({"layer":window.0,"opacity":0.99999}));
+        edit_above_red(&mut app, red, json!({"layer":member.0,"clipped":true}));
+        let range = |app: &mut PhotocraftApp, cut: u8| {
+            edit_red_command(app, red, "layer.layerStyle.blendingOptions", json!({"layer":red.0,"blendIf":{"channel":"red","thisLayer":[cut,255]}}))
+        };
+        range(&mut app, 128);
+        edit_above_red(&mut app, red, json!({"layer":red.0,"opacity":0.0}));
+        edit_red_command(&mut app, red, "layer.vectorMask.edit", json!({"layer":red.0,"enabled":true}));
+        range(&mut app, 129);
+        let command = if pixel { "layer.layerMask.linked" } else { "layer.vectorMask.edit" };
+        for linked in [false, true] {
+            edit_red_command(&mut app, red, command, json!({"layer":red.0,"linked":linked}));
+            if !linked {
+                edit_above_red(&mut app, red, json!({"layer":red.0,"opacity":1.0}));
+            }
+            let doc = &app.session.active().unwrap().doc;
+            let canvas = photocraft_compose::flatten(doc).to_rgba8();
+            let shown = styled_on_canvas(&app);
+            let right = moving_image(&app).pixels[9 * 29 + 25].a();
+            assert_eq!(right == 0, pixel || linked);
+            for (p, c) in shown.iter().zip(canvas.pixels.as_chunks::<4>().0) {
+                assert_eq!(*p, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]).to_array());
+            }
+            assert!(shown == styled_on_canvas(&transform_red((**doc).clone(), red)));
+        }
+    }
+}
+
+#[test]
+fn only_the_linked_base_mask_moves_with_the_clipping_group() {
+    use photocraft_doc::{Layer, Path, Subpath, VectorMask};
+    let path = Path::new(vec![Subpath::polygon(&[(0., 0.), (14.5, 0.), (14.5, 37.), (0., 37.)])]);
+    for linked in [false, true] {
+        let empty = Layer::raster("empty", photocraft_color::PixelFormat::RGBA8);
+        let member = empty.id;
+        let group = inversion_window(1.0);
+        let window = group.id;
+        let (mut doc, red) = red_under(29, 37, vec![empty, group]);
+        doc.layer_mut(red).unwrap().vector_mask = Some(VectorMask::new(path.clone()));
+        let mut app = transform_red(doc, red);
+        let (session, frame) = (open(&app).id, quad_of(open(&app)));
+        edit_above_red(&mut app, red, json!({"layer":window.0,"opacity":0.99999}));
+        edit_above_red(&mut app, red, json!({"layer":member.0,"clipped":true}));
+        edit_red_command(&mut app, red, "layer.layerStyle.blendingOptions", json!({"layer":red.0,"blendIf":{"channel":"red","thisLayer":[129,255]}}));
+        if !linked {
+            edit_red_command(&mut app, red, "layer.vectorMask.edit", json!({"layer":red.0,"linked":false}));
+        }
+        let before = app.session.active().unwrap().doc.clone();
+        let original = before.layer(red).unwrap();
+        assert!(original.mask.is_none() && before.selection.is_none());
+        let v = original.vector_mask.as_ref().unwrap();
+        assert!(v.enabled && v.linked == linked && v.path == path);
+        assert_eq!(before.layer(window).unwrap().opacity, 0.99999);
+        assert!(before.layer(member).unwrap().clipped);
+        assert_eq!(original.blend_if.get(1)[0].black, [129, 129]);
+        let _ = app.ui.transform.as_mut().unwrap().session.apply(TransformEdit::Interpolation(Interpolation::Bilinear), 0.);
+        move_box(&mut app, 3., 0.);
+        end_if_left(&mut app);
+        follow_edits(&mut app);
+        let t = open(&app);
+        assert_eq!(t.id, session);
+        assert!(t.layer == red.0 && t.layers.is_empty() && t.target.is_none() && !t.selection && t.path.is_none());
+        assert!(t.session.interpolation() == Interpolation::Bilinear);
+        assert_eq!(quad_of(t), frame.map(|[x, y]| [x + 3., y]));
+        let transform = super::begin::rect_to_quad_affine(rect_of(t), quad_of(t)).unwrap();
+        assert_eq!(transform.m, photocraft_geom::Affine::translate(3., 0.).m);
+        let shown = styled_on_canvas(&app);
+        commit(&mut app);
+        assert!(app.ui.transform.is_none());
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selected_layers(), &[red]);
+        let moved = st.doc.layer(red).unwrap().vector_mask.as_ref().unwrap();
+        assert!(moved.enabled && moved.linked == linked);
+        assert_eq!(moved.path, if linked { path.transform(&transform) } else { path.clone() });
+        let canvas = photocraft_compose::flatten(&st.doc).to_rgba8();
+        app.run("edit.undo", json!({})).unwrap();
+        let st = app.session.active().unwrap();
+        assert!(st.doc.layers == before.layers && st.doc.selection == before.selection);
+        assert_eq!(st.active_layer, Some(red));
+        assert_eq!(st.selected_layers(), &[red]);
+        assert!(photocraft_compose::flatten(&st.doc).to_rgba8().pixels == photocraft_compose::flatten(&before).to_rgba8().pixels);
+        for (p, c) in shown.iter().zip(canvas.pixels.as_chunks::<4>().0) {
+            assert_eq!(*p, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]).to_array());
+        }
+    }
+}
+
+#[test]
+fn a_clipping_base_follows_mask_link_and_enable_changes() {
+    use photocraft_doc::{Layer, Path, Subpath, VectorMask};
+    for linked in [true, false] {
+        let mut member = Layer::raster("empty", photocraft_color::PixelFormat::RGBA8);
+        member.visible = false;
+        member.clipped = true;
+        let mut top = Layer::raster("above", photocraft_color::PixelFormat::RGBA8);
+        top.visible = false;
+        let id = top.id;
+        let (mut doc, red) = red_under(29, 37, vec![member, top]);
+        let path = Path::new(vec![Subpath::polygon(&[(0., 0.), (14.5, 0.), (14.5, 37.), (0., 37.)])]);
+        doc.layer_mut(red).unwrap().vector_mask = Some(VectorMask { enabled: linked, linked, ..VectorMask::new(path) });
+        let mut app = transform_red(doc, red);
+        let mask = "layer.vectorMask.edit";
+        let edits = if linked {
+            vec![(mask, json!({"layer":red.0, "linked":false})), ("layer.setProps", json!({"layer":id.0, "visible":true}))]
+        } else {
+            vec![(mask, json!({"layer":red.0,"enabled":true})), (mask, json!({"layer":red.0,"linked":true})), (mask, json!({"layer":red.0,"enabled":false}))]
+        };
+        for (command, edit) in edits {
+            edit_red_command(&mut app, red, command, edit);
+            let doc = &app.session.active().unwrap().doc;
+            let canvas = photocraft_compose::flatten(doc).to_rgba8();
+            let shown = styled_on_canvas(&app);
+            for (p, c) in shown.iter().zip(canvas.pixels.as_chunks::<4>().0) {
+                let pixel = Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]);
+                assert_eq!(pixel.to_srgba_unmultiplied(), *c);
+                assert_eq!(pixel, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
+            }
+            assert!(shown == styled_on_canvas(&transform_red((**doc).clone(), red)));
+        }
+    }
+}
+
+#[test]
+fn a_masked_adjustment_stays_in_place_over_an_empty_clipping_group() {
+    use photocraft_doc::{Layer, Path, Subpath, VectorMask};
+    for masked in [true, false] {
+        let mut member = Layer::raster("empty", photocraft_color::PixelFormat::RGBA8);
+        member.clipped = true;
+        let mut adjustment = invert();
+        if masked {
+            let path = Path::new(vec![Subpath::polygon(&[(0., 0.), (12., 0.), (12., 37.), (0., 37.)])]);
+            adjustment.vector_mask = Some(VectorMask::new(path));
+        }
+        let (doc, red) = red_under(29, 37, vec![member, adjustment]);
+        let mut app = transform_red(doc, red);
+        let before = app.session.active().unwrap().doc.clone();
+        let original = photocraft_compose::flatten(&before).to_rgba8();
+        assert!(styled_on_canvas(&app) == original.pixels.as_chunks::<4>().0);
+        let _ = app.ui.transform.as_mut().unwrap().session.apply(TransformEdit::Interpolation(Interpolation::Bilinear), 0.);
+        move_box(&mut app, 17., 0.);
+        end_if_left(&mut app);
+        follow_edits(&mut app);
+        let shown = styled_on_canvas(&app);
+        commit(&mut app);
+        assert!(app.ui.transform.is_none());
+        let canvas = photocraft_compose::flatten(&app.session.active().unwrap().doc).to_rgba8();
+        app.run("edit.undo", json!({})).unwrap();
+        let st = app.session.active().unwrap();
+        assert!(st.doc.layers == before.layers && st.doc.selection == before.selection);
+        assert!(photocraft_compose::flatten(&st.doc).to_rgba8().pixels == original.pixels);
+        assert_eq!(st.selected_layers(), &[red]);
+        for (p, c) in shown.iter().zip(canvas.pixels.as_chunks::<4>().0) {
+            assert_eq!(p, c);
+        }
+    }
+}
+
+/// Read the texture actually submitted by the warp, matching its upload by
+/// ID. The unedited mesh must cover every centre with the corresponding UV.
+fn unmoved_mesh_pixels(app: &mut PhotocraftApp) -> Vec<[u8; 4]> {
+    use craft::ui::canvas::{Canvas, canvas_space};
+    use craft::ui::contract::ShowContainer;
+    let ctx = app.ctx().clone();
+    PhotocraftApp::setup_context(&ctx, Default::default());
+    let doc = app.session.active().unwrap().doc.id;
+    let pv = app.transform_preview.as_ref().unwrap();
+    assert!(pv.ready() && pv.above.as_ref().is_none_or(|a| a.frame().is_none()));
+    assert!(photocraft_compose::flatten(&pv.doc).to_rgba8().pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
+    assert!(super::draw::preview_display(app, &ctx).is_none());
+    let mut picture = Vec::new();
+    let room = egui::Rect::from_min_size(egui::pos2(32., 48.), egui::vec2(129., 137.));
+    let view = craft::behavior::CanvasView::new(room, Point::new(14.5, 18.5), 1.);
+    let mut rect = egui::Rect::NOTHING;
+    let mut uploaded = std::collections::HashMap::new();
+    for _ in 0..3 {
+        let mut pass =
+            ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 300.))), ..Default::default() }, |ui| {
+                Canvas::new("Transform").view(view).show_at(ui, room, |ui, body| {
+                    let Some(space) = canvas_space(&body.env) else { return };
+                    rect = egui::Rect::from_min_max(space.view.to_screen(Point::new(0., 0.)), space.view.to_screen(Point::new(29., 37.)));
+                    assert!(ui.clip_rect().contains_rect(rect));
+                    assert_eq!(rect.size(), egui::vec2(29., 37.));
+                    let shown = show_in_canvas(app, ui, body.rect, 0., doc);
+                    assert!(shown.shown);
+                    picture = shown.picture;
+                });
+            });
+        for (&id, changes) in &pass.textures_delta.set {
+            if let Some(delta) = changes.last().filter(|d| d.pos.is_none()) {
+                let egui::ImageData::Color(image) = &delta.image;
+                uploaded.insert(id, image.clone());
+            }
+        }
+        pass.textures_delta.clear();
+        if !picture.is_empty() {
+            break;
+        }
+    }
+    let mut meshes = Vec::new();
+    fn collect<'a>(shape: &'a egui::Shape, clip: egui::Rect, out: &mut Vec<(&'a egui::Mesh, egui::Rect)>) {
+        match shape {
+            egui::Shape::PaintChunk(chunk) => {
+                for item in chunk.iter() {
+                    collect(&item.shape, clip.intersect(item.clip_rect), out)
+                }
+            }
+            egui::Shape::Vec(list) => {
+                for s in list {
+                    collect(s, clip, out)
+                }
+            }
+            egui::Shape::Mesh(m) => out.push((m, clip)),
+            egui::Shape::Noop => {}
+            _ => panic!("non-mesh picture"),
+        }
+    }
+    for s in &picture {
+        collect(s, rect, &mut meshes);
+    }
+    eprintln!("mesh n={} uploads={:?}", meshes.len(), uploaded.keys().collect::<Vec<_>>());
+    assert_eq!(meshes.len(), 1);
+    let (mesh, clip) = meshes[0];
+    let image = uploaded.get(&mesh.texture_id).unwrap();
+    eprintln!(
+        "mesh id={:?} vertices={} triangles={} extent={:?} texture={:?} first={:?} last={:?} clip={clip:?}",
+        mesh.texture_id,
+        mesh.vertices.len(),
+        mesh.indices.len() / 3,
+        mesh.calc_bounds(),
+        image.size,
+        mesh.vertices.first(),
+        mesh.vertices.last()
+    );
+    assert!(mesh.vertices.iter().all(|v| v.color == egui::Color32::WHITE));
+    assert_eq!(image.size, [29, 37]);
+    let mut hits = vec![None; 29 * 37];
+    let mut max_d = 0.0f32;
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = tri.map(|i| mesh.vertices[i as usize]);
+        let cross = |u: egui::Vec2, v: egui::Vec2| u.x * v.y - u.y * v.x;
+        let det = cross(b.pos - a.pos, c.pos - a.pos);
+        if det == 0. {
+            continue;
+        }
+        for (i, hit) in hits.iter_mut().enumerate() {
+            let p = rect.min + egui::vec2((i % 29) as f32 + 0.5, (i / 29) as f32 + 0.5);
+            if !clip.contains(p) {
+                continue;
+            }
+            let s = cross(p - a.pos, c.pos - a.pos) / det;
+            let t = cross(b.pos - a.pos, p - a.pos) / det;
+            if s >= 0. && t >= 0. && s + t <= 1. {
+                let uv = a.uv + (b.uv - a.uv) * s + (c.uv - a.uv) * t;
+                let d = egui::vec2(uv.x * 29., uv.y * 37.);
+                max_d = max_d.max((d - (p - rect.min)).length());
+                let index = d.y.floor() as usize * 29 + d.x.floor() as usize;
+                assert_eq!(index, i);
+                *hit = Some(image.pixels[index].to_array());
+            }
+        }
+    }
+    eprintln!("samples covered={} max_uv_error={max_d}", hits.iter().flatten().count());
+    assert!(max_d * 255. * 2. < 0.5, "no half-level bilinear shift");
+    hits.into_iter().map(Option::unwrap).collect()
+}
+#[test]
+fn warp_draws_the_conditioned_clipping_base_and_returns_to_the_box() {
+    for range in [[0, 127], [128, 255]] {
+        let empty = photocraft_doc::Layer::raster("empty", photocraft_color::PixelFormat::RGBA8);
+        let member = empty.id;
+        let g = inversion_window(1.);
+        let group = g.id;
+        let (doc, red) = red_under(29, 37, vec![empty, g]);
+        let mut app = transform_red(doc, red);
+        edit_above_red(&mut app, red, json!({"layer":group.0,"opacity":0.99999}));
+        edit_above_red(&mut app, red, json!({"layer":member.0,"clipped":true}));
+        edit_red_command(&mut app, red, "layer.layerStyle.blendingOptions", json!({"layer":red.0,"blendIf":{"channel":"red","thisLayer":range}}));
+        let d = app.session.active().unwrap().doc.clone();
+        let canvas = photocraft_compose::flatten(&d).to_rgba8();
+        let mut fresh = transform_red((*d).clone(), red);
+        for a in [&mut app, &mut fresh] {
+            let ctx = a.ctx().clone();
+            let expected = (open(a).id, quad_of(open(a)));
+            let rev = a.session.active().unwrap().revision;
+            let held = moving_image(a);
+            assert!(styled_on_canvas(a) == canvas.pixels.as_chunks::<4>().0);
+            crate::menus::invoke(a, &ctx, "edit.transform.warp", json!({})).unwrap();
+            end_if_left(a);
+            follow_edits(a);
+            assert!(open(a).session.warp().is_some() && styled_composite(a, 1.).is_none());
+            let shown = unmoved_mesh_pixels(a);
+            assert_eq!((open(a).id, quad_of(open(a))), expected);
+            assert_eq!(a.session.active().unwrap().selected_layers(), &[red]);
+            a.run("edit.undo", json!({})).unwrap();
+            end_if_left(a);
+            follow_edits(a);
+            assert!(open(a).session.warp().is_none());
+            assert_eq!((open(a).id, quad_of(open(a))), expected);
+            assert_eq!(a.session.active().unwrap().revision, rev);
+            assert!(Arc::ptr_eq(&moving_image(a), &held));
+            assert!(styled_on_canvas(a) == canvas.pixels.as_chunks::<4>().0);
+            for (p, c) in shown.iter().zip(canvas.pixels.as_chunks::<4>().0) {
+                assert_eq!(p, c);
+            }
+        }
+    }
+}
+
+#[test]
+fn warp_keeps_a_standalone_adjustment_above_an_empty_clip() {
+    use photocraft_doc::{Layer, Path, Subpath, VectorMask};
+    let mut mismatches = Vec::new();
+    for case in ["vector", "white", "none"] {
+        let mut e = Layer::raster("empty", photocraft_color::PixelFormat::RGBA8);
+        e.clipped = true;
+        let member = e.id;
+        let mut layers = vec![e];
+        if case == "vector" {
+            let mut i = invert();
+            i.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(0., 0.), (12., 0.), (12., 37.), (0., 37.)])])));
+            layers.push(i);
+        }
+        let (doc, red) = red_under(29, 37, layers);
+        let mut app = select_red(doc, member);
+        if case != "vector" {
+            app.run("layer.newAdjustmentLayer.invert", json!({})).unwrap();
+            let m = app.session.active().unwrap().doc.layers[2].mask.as_ref().unwrap();
+            assert!(m.enabled && (0..37).all(|y| (0..29).all(|x| m.value(x, y) == 1.)));
+            if case == "none" {
+                app.run("layer.layerMask.delete", json!({})).unwrap();
+            }
+        }
+        app.run("layer.select", json!({"layer":red.0})).unwrap();
+        let st = app.session.active().unwrap();
+        let layers = &st.doc.layers;
+        let adj = &layers[2];
+        assert_eq!(layers.len(), 3);
+        assert_eq!((layers[0].id, layers[1].id), (red, member));
+        assert!(layers[1].visible && layers[1].clipped && layers[1].surface().unwrap().content_bounds().is_empty());
+        assert!(matches!(adj.content, LayerContent::Adjustment(photocraft_doc::Adjustment::Invert)) && adj.visible && !adj.clipped);
+        assert_eq!(adj.mask.is_some(), case == "white");
+        assert_eq!(adj.vector_mask.as_ref().is_some_and(|v| v.enabled), case == "vector");
+        eprintln!("mode={case} bottom to top {:?} {:?} {:?} pixel={} vector={}", red, member, adj.id, adj.mask.is_some(), adj.vector_mask.is_some());
+        let canvas = photocraft_compose::flatten(&st.doc).to_rgba8();
+        let rev = st.revision;
+        let ctx = app.ctx().clone();
+        crate::menus::invoke(&mut app, &ctx, "edit.freeTransform", json!({})).unwrap();
+        end_if_left(&mut app);
+        follow_edits(&mut app);
+        let expected = (open(&app).id, quad_of(open(&app)));
+        let initial = styled_on_canvas(&app);
+        crate::menus::invoke(&mut app, &ctx, "edit.transform.warp", json!({})).unwrap();
+        end_if_left(&mut app);
+        follow_edits(&mut app);
+        assert!(open(&app).session.warp().is_some());
+        assert_eq!((open(&app).id, quad_of(open(&app))), expected);
+        let warp = unmoved_mesh_pixels(&mut app);
+        app.run("edit.undo", json!({})).unwrap();
+        end_if_left(&mut app);
+        follow_edits(&mut app);
+        assert!(open(&app).session.warp().is_none());
+        assert_eq!((open(&app).id, quad_of(open(&app))), expected);
+        assert_eq!(app.session.active().unwrap().revision, rev);
+        assert_eq!(app.session.active().unwrap().selected_layers(), &[red]);
+        for (phase, pix) in [("box", initial), ("warp", warp), ("undo", styled_on_canvas(&app))] {
+            let mut delta = [0; 2];
+            for (p, c) in pix.iter().zip(canvas.pixels.as_chunks::<4>().0) {
+                delta[0] += usize::from(p[..3] != c[..3]);
+                delta[1] += usize::from(p[3] != c[3]);
+            }
+            eprintln!(
+                "{case} {phase} at 8,25={:?} doc={:?} RGB,A={delta:?}",
+                [8, 25].map(|x| pix[9 * 29 + x]),
+                [8, 25].map(|x| canvas.pixels.as_chunks::<4>().0[9 * 29 + x])
+            );
+            if delta != [0, 0] {
+                mismatches.push((case, phase, delta));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+fn fractional_group_coverage_stays_precise_on_the_original_grid() {
+    for visible in [false, true] {
+        let mut empty = photocraft_doc::Layer::raster("empty", photocraft_color::PixelFormat::RGBA8);
+        empty.visible = visible;
+        let member = empty.id;
+        let g = inversion_window(1.);
+        let group = g.id;
+        let (doc, red) = red_under(29, 37, vec![empty, g]);
+        let mut app = transform_red(doc, red);
+        let props = "layer.setProps";
+        let blend = "layer.layerStyle.blendingOptions";
+        let mask = "layer.vectorMask.edit";
+        let high = json!({"layer":red.0,"blendIf":{"channel":"red","thisLayer":[128,255]}});
+        for (command, edit) in [
+            (props, json!({"layer":group.0,"opacity":0.99999})),
+            (props, json!({"layer":member.0,"clipped":true})),
+            (props, json!({"layer":group.0,"opacity":0.25})),
+            (blend, high.clone()),
+            (blend, json!({"layer":red.0,"blendIf":{"channel":"red","thisLayer":[0,127]}})),
+            (blend, high),
+            (mask, json!({"layer":group.0,"enabled":false})),
+            (mask, json!({"layer":group.0,"enabled":true})),
+            (blend, json!({"layer":red.0,"blendIf":null})),
+            (props, json!({"layer":member.0,"clipped":false})),
+        ] {
+            edit_red_command(&mut app, red, command, edit);
+            let d = &app.session.active().unwrap().doc;
+            let direct = photocraft_compose::flatten(d).to_rgba8();
+            let fresh = transform_red((**d).clone(), red);
+            for shown in [&*app, &*fresh] {
+                let pixels =
+                    if d.layer(member).unwrap().clipped { styled_on_canvas(shown) } else { moving_image(shown).pixels.iter().map(|p| p.to_array()).collect() };
+                let expected = direct.pixels.as_chunks::<4>().0;
+                assert_eq!(pixels.len(), expected.len());
+                for (actual, pixel) in pixels.iter().zip(expected) {
+                    assert_eq!(actual, pixel);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn entering_and_leaving_a_plain_clip_respects_base_masks_and_adjustments() {
+    use photocraft_doc::{Layer, Path, Subpath, VectorMask};
+    for adjusted in [false, true] {
+        let mut e = Layer::raster("member", photocraft_color::PixelFormat::RGBA8);
+        let mut top = Layer::raster("cover", photocraft_color::PixelFormat::RGBA8);
+        e.visible = false;
+        e.clipped = !adjusted;
+        top.visible = adjusted;
+        let (member, cover) = (e.id, top.id);
+        let layers = if adjusted { vec![e, invert(), top] } else { vec![e, top] };
+        let (mut doc, red) = red_under(29, 37, layers);
+        let path = Path::new(vec![Subpath::polygon(&[(0., 0.), (14.5, 0.), (14.5, 37.), (0., 37.)])]);
+        doc.layer_mut(red).unwrap().vector_mask = Some(VectorMask { linked: true, ..VectorMask::new(path) });
+        let mut app = transform_red(doc, red);
+        let props = "layer.setProps";
+        let edits = if adjusted {
+            vec![(props, json!({"layer":member.0,"clipped":true})), (props, json!({"layer":member.0,"clipped":false}))]
+        } else {
+            vec![
+                (props, json!({"layer":cover.0,"visible":true})),
+                ("layer.vectorMask.edit", json!({"layer":red.0,"linked":false})),
+                (props, json!({"layer":member.0,"visible":true,"blend":"Multiply"})),
+                (props, json!({"layer":member.0,"visible":false})),
+            ]
+        };
+        for (command, edit) in edits {
+            edit_red_command(&mut app, red, command, edit);
+            let d = &app.session.active().unwrap().doc;
+            let direct = photocraft_compose::flatten(d).to_rgba8();
+            let fresh = transform_red((**d).clone(), red);
+            for a in [&*app, &*fresh] {
+                let pv = a.transform_preview.as_ref().unwrap();
+                assert!(pv.above.as_ref().is_none_or(|a| a.frame().is_none()));
+                assert!(photocraft_compose::flatten(&pv.doc).to_rgba8().pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
+                let visible =
+                    if d.layer(member).unwrap().clipped { styled_on_canvas(a) } else { moving_image(a).pixels.iter().map(|p| p.to_array()).collect() };
+                assert_eq!(visible.len() * 4, direct.pixels.len());
+                for ([r, g, b, a], p) in visible.into_iter().zip(direct.pixels.as_chunks::<4>().0) {
+                    let value = Color32::from_rgba_premultiplied(r, g, b, a);
+                    assert_eq!(value.to_srgba_unmultiplied(), *p);
+                    assert_eq!(value, Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Submitted(std::collections::HashMap<egui::TextureId, egui::ColorImage>);
+
+impl Submitted {
+    fn read(&mut self, app: &mut PhotocraftApp, phase: &str) -> Vec<[u8; 4]> {
+        use craft::ui::canvas::{Canvas, canvas_space};
+        use craft::ui::contract::ShowContainer;
+        let ctx = app.ctx().clone();
+        let doc = app.session.active().unwrap().doc.id;
+        let pv = app.transform_preview.as_ref().unwrap();
+        assert!(pv.ready() && pv.above.as_ref().is_none_or(|a| a.frame().is_none()));
+        assert!(photocraft_compose::flatten(&pv.doc).to_rgba8().pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
+        assert!(super::draw::preview_display(app, &ctx).is_none());
+        let room = egui::Rect::from_min_size(egui::pos2(32., 48.), egui::vec2(129., 137.));
+        let view = craft::behavior::CanvasView::new(room, Point::new(14.5, 18.5), 1.);
+        for _ in 0..3 {
+            let mut rect = egui::Rect::NOTHING;
+            let mut picture = Vec::new();
+            let mut pass = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 300.))), ..Default::default() },
+                |ui| {
+                    Canvas::new("Transform").view(view).show_at(ui, room, |ui, body| {
+                        let Some(space) = canvas_space(&body.env) else { return };
+                        rect = egui::Rect::from_min_max(space.view.to_screen(Point::new(0., 0.)), space.view.to_screen(Point::new(29., 37.)));
+                        assert!(ui.clip_rect().contains_rect(rect));
+                        assert_eq!(rect.size(), egui::vec2(29., 37.));
+                        let shown = show_in_canvas(app, ui, body.rect, 0., doc);
+                        assert!(shown.shown);
+                        picture = shown.picture;
+                    });
+                },
+            );
+            for (&id, changes) in &pass.textures_delta.set {
+                if id == egui::TextureId::default() {
+                    continue;
+                }
+                for delta in changes {
+                    let egui::ImageData::Color(image) = &delta.image;
+                    if let Some([x, y]) = delta.pos {
+                        let old = self.0.get_mut(&id).unwrap();
+                        let w = old.size[0];
+                        for (r, line) in image.pixels.chunks_exact(image.size[0]).enumerate() {
+                            let at = (y + r) * w + x;
+                            old.pixels[at..at + line.len()].copy_from_slice(line);
+                        }
+                    } else {
+                        self.0.insert(id, (**image).clone());
+                    }
+                }
+            }
+            let freed = pass.textures_delta.free.clone();
+            pass.textures_delta.clear();
+            let shapes = picture
+                .into_iter()
+                .map(|shape| egui::epaint::ClippedShape { shape, clip_rect: room, transform_after_tessellation: Default::default() })
+                .collect();
+            let draws = ctx.tessellate(shapes, pass.pixels_per_point);
+            let pixels = if !draws.is_empty() {
+                assert_eq!(draws.len(), 1, "{phase}");
+                let egui::epaint::Primitive::Mesh(mesh) = &draws[0].primitive else { panic!("mesh missing") };
+                let img = &self.0[&mesh.texture_id];
+                let clip = draws[0].clip_rect.intersect(rect);
+                eprintln!("{phase}: texture={:?} size={:?} triangles={} clip={clip:?}", mesh.texture_id, img.size, mesh.indices.len() / 3);
+                let mut out = vec![[0; 4]; 29 * 37];
+                let mut hits = vec![false; out.len()];
+
+                assert!(mesh.vertices.iter().all(|v| v.color == Color32::WHITE));
+                for tri in mesh.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = tri.map(|i| mesh.vertices[i as usize]);
+                    let cross = |u: egui::Vec2, v: egui::Vec2| u.x * v.y - u.y * v.x;
+                    let det = cross(b.pos - a.pos, c.pos - a.pos);
+                    if det == 0. {
+                        continue;
+                    }
+                    for (i, px) in out.iter_mut().enumerate() {
+                        let p = rect.min + egui::vec2((i % 29) as f32 + 0.5, (i / 29) as f32 + 0.5);
+                        if !clip.contains(p) {
+                            continue;
+                        }
+                        let s = cross(p - a.pos, c.pos - a.pos) / det;
+                        let t = cross(b.pos - a.pos, p - a.pos) / det;
+                        if s >= 0. && t >= 0. && s + t <= 1. {
+                            let uv = a.uv + (b.uv - a.uv) * s + (c.uv - a.uv) * t;
+                            let x = uv.x * img.size[0] as f32;
+                            let y = uv.y * img.size[1] as f32;
+                            if open(app).session.interpolation() != Interpolation::NearestNeighbor {
+                                assert!(((x.fract() - 0.5).abs() + (y.fract() - 0.5).abs()) * 255. < 0.5);
+                            }
+
+                            let c = img.pixels[y.floor() as usize * img.size[0] + x.floor() as usize].to_array();
+                            if hits[i] {
+                                assert_eq!(*px, c);
+                            }
+                            *px = c;
+                            hits[i] = true;
+                        }
+                    }
+                }
+
+                Some(out)
+            } else {
+                None
+            };
+            for id in freed {
+                self.0.remove(&id);
+            }
+            if let Some(px) = pixels {
+                return px;
+            }
+        }
+        panic!("no submitted image")
+    }
+}
+#[test]
+fn untouched_warp_respects_document_sampling_after_a_box_edit() {
+    let mut failures = Vec::new();
+    for kind in ["point", "column", "left"] {
+        for moved in [false, true] {
+            let mut e = photocraft_doc::Layer::raster("empty", photocraft_color::PixelFormat::RGBA8);
+            e.clipped = true;
+            let member = e.id;
+            let (doc, red) = red_under(29, 37, vec![e]);
+            let mut app = select_red(doc, member);
+            let ctx = app.ctx().clone();
+            PhotocraftApp::setup_context(&ctx, Default::default());
+            let (x, y, w, h) = match kind {
+                "point" => (25, 9, 1, 1),
+                "left" => (0, 0, 12, 37),
+                _ => (11, 0, 1, 37),
+            };
+            app.run("select.rect", json!({"x":x,"y":y,"width":w,"height":h})).unwrap();
+            app.run("layer.newAdjustmentLayer.invert", json!({})).unwrap();
+            let id = app.session.active().unwrap().doc.layers[2].id;
+            if kind == "point" {
+                app.run("layer.setProps", json!({"layer":id.0,"blend":"Dissolve","opacity":0.5})).unwrap();
+            }
+            app.run("layer.select", json!({"layer":red.0})).unwrap();
+            let before = app.session.active().unwrap().doc.clone();
+            assert!(before.selection.is_none());
+            assert_eq!(before.layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![red, member, id]);
+            let i = before.layer(id).unwrap();
+            assert!(i.visible && !i.clipped && matches!(i.content, LayerContent::Adjustment(photocraft_doc::Adjustment::Invert)));
+            assert_eq!(
+                (i.blend, i.opacity),
+                if kind == "point" { (photocraft_color::BlendMode::Dissolve, 0.5) } else { (photocraft_color::BlendMode::Normal, 1.) }
+            );
+            let mask = i.mask.as_ref().unwrap();
+            assert!(mask.enabled);
+            for row in 0..37 {
+                for col in 0..29 {
+                    assert_eq!(mask.value(col, row), if (x..x + w).contains(&col) && (y..y + h).contains(&row) { 1. } else { 0. });
+                }
+            }
+            crate::menus::invoke(&mut app, &ctx, "edit.freeTransform", json!({})).unwrap();
+            let tx = open(&app).id;
+            let rev = app.session.active().unwrap().revision;
+            let filter = if kind == "point" { Interpolation::Bilinear } else { Interpolation::NearestNeighbor };
+            let _ = app.ui.transform.as_mut().unwrap().session.apply(TransformEdit::Interpolation(filter), 0.);
+            let start = *open(&app).session.state();
+            let to = if kind == "point" { start.moved(Vec2::new(17., 0.)) } else { start.scaled_about_pivot(3., 3.) };
+            if moved {
+                box_events(&mut app, 1, &[to]);
+            }
+            settle(&mut app);
+            let quad = quad_of(open(&app));
+            let mut frame = Submitted::default();
+            let mut images = Vec::new();
+            for phase in ["box", "warp", "back", "again"] {
+                match phase {
+                    "warp" | "again" => {
+                        crate::menus::invoke(&mut app, &ctx, "edit.transform.warp", json!({})).unwrap();
+                    }
+                    "back" => {
+                        app.run("edit.undo", json!({})).unwrap();
+                    }
+                    _ => {}
+                }
+                end_if_left(&mut app);
+                follow_edits(&mut app);
+                let t = open(&app);
+                assert_eq!(t.id, tx);
+                assert_eq!(app.session.active().unwrap().selected_layers(), &[red]);
+                assert_eq!(app.session.active().unwrap().revision, rev);
+                assert_eq!(t.session.interpolation(), filter);
+                let warp = t.session.warp();
+                assert_eq!(warp.is_some(), matches!(phase, "warp" | "again"));
+                if let Some(warp) = warp {
+                    for (corner, [u, v]) in quad.iter().zip([[0., 0.], [29., 0.], [29., 37.], [0., 37.]]) {
+                        let (x, y) = warp.warp.map(u, v);
+                        assert!((x - corner[0]).abs() < 1e-8 && (y - corner[1]).abs() < 1e-8);
+                    }
+                } else {
+                    assert_eq!(quad_of(t), quad);
+                }
+                eprintln!(
+                    "G {kind} {moved} {phase} tx={tx} rev={rev} filter={filter:?} masks={:?} quad={:?} mapped={:?}",
+                    (x, y, w, h),
+                    quad_of(t),
+                    warp.map(|w| [w.warp.map(0., 0.), w.warp.map(29., 37.)])
+                );
+                images.push((phase, frame.read(&mut app, phase)));
+                if moved && kind == "column" && phase == "again" {
+                    // Moving only an interior handle must restore mesh
+                    // sampling, even with the same four outer corners.
+                    let before = warp_mesh(&app);
+                    let mut pulled = before.clone();
+                    pulled.points[5] += Vec2::new(3., 2.);
+                    pull_mesh(&mut app, 2, pulled);
+                    let changed = warp_mesh(&app);
+                    for i in [0, 3, 12, 15] {
+                        assert_eq!(before.points[i], changed.points[i]);
+                    }
+                    assert_ne!(changed.points[5], before.points[5]);
+                    let _ = frame.read(&mut app, "pulled");
+                    assert!(app.transform_preview.as_ref().unwrap().clip.as_ref().unwrap().mesh_texture().is_some());
+                    app.run("edit.undo", json!({})).unwrap();
+                    end_if_left(&mut app);
+                    follow_edits(&mut app);
+                    assert_eq!(warp_mesh(&app).points, before.points);
+                    images.push(("restored", frame.read(&mut app, "restored")));
+                    assert!(app.transform_preview.as_ref().unwrap().clip.as_ref().unwrap().mesh_texture().is_none());
+                }
+            }
+            commit(&mut app);
+            assert!(app.ui.transform.is_none());
+            let st = app.session.active().unwrap();
+            let rendered = photocraft_compose::flatten(&st.doc).to_rgba8();
+            let direct = rendered.pixels.as_chunks::<4>().0;
+            let committed = st.revision != rev;
+            assert!(committed || !moved);
+            for (phase, pixels) in images {
+                let mut delta = [0usize; 3];
+                for (p, c) in pixels.iter().zip(direct) {
+                    delta[0] += usize::from(*p != *c);
+                    delta[1] += usize::from(p[3] != c[3]);
+                    delta[2] += usize::from(p[3] > 0 && c[3] > 0 && p[..3] != c[..3]);
+                }
+                let spots = |v: &[[u8; 4]]| [0, 8, 10, 11, 12, 25].map(|x| v[9 * 29 + x]);
+                eprintln!("G_result {kind} {moved} {phase} committed={committed} delta={delta:?} live={:?} canvas={:?}", spots(&pixels), spots(direct));
+                if delta != [0; 3] {
+                    failures.push((kind, moved, phase, delta));
+                }
+            }
+            if committed {
+                app.run("edit.undo", json!({})).unwrap();
+            }
+            let st = app.session.active().unwrap();
+            assert!(st.doc.layers == before.layers && st.doc.selection == before.selection);
+            assert_eq!(st.selected_layers(), &[red]);
+            assert!(photocraft_compose::flatten(&st.doc).to_rgba8().pixels == photocraft_compose::flatten(&before).to_rgba8().pixels);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn adjustment_group_follows_strength_while_the_raster_moves() {
     let canvas = |app: &PhotocraftApp| photocraft_compose::flatten(&app.session.active().unwrap().doc).to_rgba8().pixels;
     // The tiny opacity change switches mask coverage without visibly dimming the interior.

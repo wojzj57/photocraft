@@ -986,17 +986,21 @@ pub fn enter_warp(app: &mut PhotocraftApp, ctx: &egui::Context) {
             ([frame.x0, frame.y0, frame.x1, frame.y1], moved.map(|c| [c.x, c.y]), true)
         }
     };
-    let h = Homography::rect_to_quad(rect, quad).unwrap_or(Homography::IDENTITY);
-    let mesh = BezierMesh::identity(rect, 1, 1).map_points(|p| {
-        let (x, y) = h.apply(p[0], p[1]);
-        [x, y]
-    });
-    report_warp(app, Warp::custom(mesh, rect), false, over_source);
+    report_warp(app, box_warp(rect, quad), false, over_source);
     // The warp toggle of an untouched Free Transform box: the commit is a Free Transform step
     // (#17579). Edit › Transform › Warp clears it again ([`begin_warp`]).
     if let Some(t) = app.ui.transform.as_mut() {
         t.free_transform_warp = untouched;
     }
+}
+
+pub(super) fn box_warp(rect: [f64; 4], quad: [[f64; 2]; 4]) -> Warp {
+    let h = Homography::rect_to_quad(rect, quad).unwrap_or(Homography::IDENTITY);
+    let mesh = BezierMesh::identity(rect, 1, 1).map_points(|p| {
+        let (x, y) = h.apply(p[0], p[1]);
+        [x, y]
+    });
+    Warp::custom(mesh, rect)
 }
 
 /// Whether the active layer is warped: a Warp box is open on it, or it is a smart object with a
