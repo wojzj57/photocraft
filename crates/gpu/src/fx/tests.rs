@@ -556,6 +556,81 @@ fn size_one_outer_glow_convolves_the_cpus_kernel() {
     }
 }
 
+/// The same outer glow uses whole windows only in the RGB8 byte program.
+/// Every excluded program retains both fractional reach and centred taps.
+#[test]
+fn outer_softer_glow_spread_limits_whole_windows_to_byte_masks() {
+    use crate::plan::Kernel;
+    use photocraft_doc::{FxPaint, Glow, GlowSource, GlowTechnique};
+    let light = GlobalLight::default();
+    let softer = |size: f32, spread: f32, contour: Contour| Glow {
+        common: FxCommon::new(BlendMode::Normal, 1.0),
+        paint: FxPaint::Color(photocraft_color::Color::BLACK),
+        technique: GlowTechnique::Softer,
+        spread,
+        size,
+        contour,
+        anti_alias: false,
+        range: 0.75,
+        jitter: 0.0,
+        noise: 0.0,
+        source: GlowSource::Edge,
+    };
+    let blurs = |e: &Effect, rgb8| {
+        program_with(e, &light, StrokeShape::Raster, &[], (0.0, 0.0), rgb8)
+            .stages
+            .iter()
+            .filter(|st| st.kernel == Kernel::MBlur)
+            .map(|st| (st.radius, st.lut.clone().map(|l| (*l).clone()).unwrap_or_default()))
+            .collect::<Vec<_>>()
+    };
+    let check_width = |e: &Effect, width: f32, what: &str| {
+        let (r, w) = photocraft_compose::effects::tent_kernel(width);
+        let got = blurs(e, true);
+        if r <= 0 {
+            assert!(got.is_empty(), "{what}: width {width} is the identity blur, expected no MBlur pass, got {got:?}");
+            return;
+        }
+        assert_eq!(got.len(), 2, "{what}: two separable passes");
+        for (radius, lut) in &got {
+            assert_eq!(*radius, r, "{what}: kernel radius for width {width}");
+            assert_eq!(lut.as_slice(), w.as_slice(), "{what}: taps for width {width}");
+        }
+    };
+    let shared = |size: f32, spread: f32| photocraft_compose::effects::spread_split(size, spread).1;
+    for (spread, width) in [(0.25, 13_i32), (0.24, 14)] {
+        let effect = Effect::OuterGlow(softer(18.0, spread, Contour::Linear));
+        let fractional = photocraft_compose::effects::tent_kernel(shared(18.0, spread));
+        assert_eq!(blurs(&effect, false), vec![fractional; 2]);
+        let radius = width - 1;
+        let taps: Vec<_> = (-radius..=radius).map(|i| (width - i.abs()) as f32 / (width * width) as f32).collect();
+        assert_eq!(blurs(&effect, true), vec![(radius, taps); 2]);
+    }
+    // Guards: width stays spread_split's.
+    check_width(&Effect::OuterGlow(softer(10.0, 0.6, Contour::Linear)), shared(10.0, 0.6), "whole product with subtraction roundoff");
+    check_width(&Effect::OuterGlow(softer(10.0, 0.2, Contour::Linear)), shared(10.0, 0.2), "Size 10 Spread 20 % (whole product)");
+    check_width(&Effect::OuterGlow(softer(18.0, 0.0, Contour::Linear)), shared(18.0, 0.0), "Size 18 Spread 0");
+    check_width(&Effect::OuterGlow(softer(18.5, 0.25, Contour::Linear)), shared(18.5, 0.25), "fractional Size 18.5");
+    check_width(&Effect::OuterGlow(softer(10.0, 0.04, Contour::Linear)), shared(10.0, 0.04), "Size 10 Spread 4 % (radius 0)");
+    check_width(&Effect::OuterGlow(softer(3.0, 0.5, Contour::Linear)), shared(3.0, 0.5), "Size 3 Spread 50 % (degenerate width)");
+    check_width(&Effect::OuterGlow(softer(1.0, 0.5, Contour::Linear)), shared(1.0, 0.5), "Size 1 Spread 50 %");
+    check_width(&Effect::InnerGlow(softer(18.0, 0.25, Contour::Linear)), shared(18.0, 0.25), "inner glow Size 18 Spread 25 %");
+    let cone = Contour::Custom {
+        name: "Cone".into(),
+        points: [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)].iter().map(|&(input, output)| photocraft_doc::adjust::CurvePoint { input, output }).collect(),
+        corners: vec![],
+    };
+    check_width(&Effect::OuterGlow(softer(18.0, 0.25, cone)), shared(18.0, 0.25), "custom contour Size 18 Spread 25 %");
+    // A shadow with the same Size and Spread keeps the shared width.
+    let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+    shadow.distance = 0.0;
+    shadow.size = 18.0;
+    shadow.spread = 0.25;
+    shadow.contour = Contour::Linear;
+    shadow.anti_alias = false;
+    check_width(&Effect::DropShadow(shadow), shared(18.0, 0.25), "drop shadow Size 18 Spread 25 %");
+}
+
 /// The second review thread on this PR asks what the Size 1 branch does to semi-transparent and
 /// anti-aliased source pixels, whose behaviour issue #14950 leaves unmeasured. The glow program
 /// takes its kernel from the effect settings alone and reads only the layer's shape: no distance

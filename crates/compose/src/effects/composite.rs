@@ -68,7 +68,7 @@ pub(crate) fn build_maps_prepared(
         .map(|(i, e)| match e {
             Effect::DropShadow(s) => vec![shadow_map(&shape, s, light, false, (rect.x0, rect.y0))],
             Effect::InnerShadow(s) => vec![shadow_map(&shape, s, light, true, (rect.x0, rect.y0))],
-            Effect::OuterGlow(g) => vec![glow_map(&shape, g, false, (rect.x0, rect.y0))],
+            Effect::OuterGlow(g) => vec![super::paint::outer_glow_map(&shape, g, (rect.x0, rect.y0), fx_rgb8)],
             Effect::InnerGlow(g) => vec![glow_map(&shape, g, true, (rect.x0, rect.y0))],
             Effect::Satin(s) => vec![satin_map(&shape, s)],
             // Stroke Emboss (#8639): an Inner Bevel of the layer's outline with its Stroke effects

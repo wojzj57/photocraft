@@ -55,6 +55,8 @@ const MAX_PLAN_VISITS: usize = 100_000;
 enum Cov {
     /// An effect map; `outside` beyond its region.
     Map(MapRef, f32),
+    /// A byte mask stored as half floats, zero outside.
+    ByteMap(MapRef),
     /// Full coverage.
     One,
 }
@@ -1496,7 +1498,9 @@ impl<'a> Planner<'a> {
                 // Match CPU exterior knockout: a see-through fill must not reveal the
                 // glow through its own shape. The shader applies m × (1 − alpha × k).
                 let see_through = 1.0 - layer.fill_opacity.clamp(0.0, 1.0);
-                w = self.paint_k(w, content, Cov::Map(map(i, 0), 0.0), &paint, g.common.blend, g.common.opacity, F_KNOCKOUT, clip, sb, see_through);
+                let rgb8 = crate::fx::rgb8(self.cx.mode, self.cx.depth);
+                let cov = if crate::fx::byte_glow(g, rgb8).is_some() { Cov::ByteMap(map(i, 0)) } else { Cov::Map(map(i, 0), 0.0) };
+                w = self.paint_k(w, content, cov, &paint, g.common.blend, g.common.opacity, F_KNOCKOUT, clip, sb, see_through);
             }
         }
 
@@ -2020,6 +2024,10 @@ impl<'a> Planner<'a> {
                 p.params[2][3] = outside;
             }
             Cov::One => p.adjust_kind = 1,
+            Cov::ByteMap(m) => {
+                p.adjust_kind = 2;
+                p.map = Some(m);
+            }
         }
         p.extra[3] = knockout;
         self.emit(p)

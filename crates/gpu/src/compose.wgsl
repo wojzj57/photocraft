@@ -1415,8 +1415,8 @@ fn outline_share(cov: f32, l: f32) -> f32 {
 }
 
 // effects::paint: composite `colour × coverage × opacity` into A. B is the layer (its alpha `a`
-// is the effect shape). Coverage `kind`: 0 the effect map, 1 full; then F_KNOCKOUT m × (1 − a k)
-// (k = `p4.w`),
+// is the effect shape). Coverage `kind`: 0 the effect map, 1 full, 2 a byte map.
+// Then F_KNOCKOUT m × (1 − a k) (k = `p4.w`),
 // F_GATE inside ? m : 0, F_REL inside ? min(m / a, 1) : 0, F_STROKE_OUT inside ? (vector ? 0 : 1)
 // : m. F_REPLACE: the paint replaces A by the coverage instead of blending over it.
 @fragment
@@ -1428,6 +1428,8 @@ fn fs_fxpaint(in: VOut) -> @location(0) vec4<f32> {
     let inside_shape = a > INSIDE_EPS;
     var m = 1.0;
     if (op.kind == 0) { m = map_value(d, op.p2.w); }
+    // Recover the byte grid from the half-float map before knockout and opacity.
+    if (op.kind == 2) { m = round_half_up(map_value(d, 0.0) * 255.0) / 255.0; }
     if ((op.flags & F_KNOCKOUT) != 0u) { m = m * (1.0 - a * op.p4.w); }
     if ((op.flags & F_GATE) != 0u && !inside_shape) { m = 0.0; }
     if ((op.flags & F_REL) != 0u) {
@@ -1705,6 +1707,8 @@ fn fs_mglow(in: VOut) -> @location(0) vec4<f32> {
 fn fs_mfinish(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     var v = textureLoad(tex_a, p, 0).r;
+    // RGB8 spread glow: p1.x is the byte Range. Quantise coverage before MAP16.
+    if (op.p1.x > 0.0) { return mout(round_half_up(clamp(v / op.p1.x, 0.0, 1.0) * 255.0) / 255.0); }
     if (op.p0.x > 0.5) { v = abs(v - textureLoad(tex_b, p, 0).r); }
     if (op.p0.y > 0.5 && op.p0.y < 1.5) { v = 1.0 - v; }
     if (op.p0.z > 0.5) { v = lut(0, v); }

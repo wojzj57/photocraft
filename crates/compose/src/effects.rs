@@ -439,6 +439,9 @@ mod tests;
 mod outer_glow_range_one_tests;
 
 #[cfg(test)]
+mod outer_glow_spread_tests;
+
+#[cfg(test)]
 mod satin_anti_alias_tests;
 #[cfg(test)]
 mod satin_invert_contour_tests;

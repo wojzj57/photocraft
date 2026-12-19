@@ -747,6 +747,37 @@ fn glow_alpha_weight(shape: &Map, x: usize, y: usize, alpha: f32) -> f32 {
     1.0 - t * t * (3.0 - 2.0 * t)
 }
 
+/// Only a Softer Linear glow whose rounded spread actually replaced a fractional width
+/// uses whole windows in RGB8. Check the product too: size × (1 − spread) can lose a
+/// bit even when size × spread is integral. Keep in sync with the GPU's byte_glow.
+pub(super) fn outer_glow_map(shape: &Map, g: &Glow, origin: (i32, i32), rgb8: bool) -> Map {
+    let (r, bw) = spread_split(g.size, g.spread);
+    let w = g.size - r;
+    if rgb8
+        && g.technique == GlowTechnique::Softer
+        && matches!(g.contour, Contour::Linear)
+        && matches!(g.paint, FxPaint::Color(_))
+        && !g.anti_alias
+        && g.noise == 0.0
+        && (0.01..=1.0).contains(&g.range)
+        && g.size <= super::MAX_REACH
+        && g.size.fract() == 0.0
+        && g.spread > 0.0
+        && r >= 1.0
+        && w > 1.0
+        && w != bw
+        && g.size * g.spread != r
+    {
+        // The 24% and 25% straight edges use byte Range, then byte coverage,
+        // before knockout and opacity. Dilation and the horizontal pass stay float.
+        let range = (g.range * 255.0).round() / 255.0;
+        let mut m = dilate(shape, r);
+        super::blur::tent_axes(&mut m, w, true, |v| v as f32, |v| ((v as f32 / range).clamp(0.0, 1.0) * 255.0).round() / 255.0);
+        return m;
+    }
+    glow_map(shape, g, false, origin)
+}
+
 pub(super) fn glow_map(shape: &Map, g: &Glow, inner: bool, origin: (i32, i32)) -> Map {
     // An inner glow is built from the edge inwards; a centre-source glow is its inverse, taken
     // after the contour and Range (Photoshop 27.11, measured: the centre glow is exactly

@@ -35,6 +35,7 @@ use photocraft_raster::{Surface, Tile};
 use crate::plan::Kernel;
 
 mod builders;
+pub(crate) use builders::byte_glow;
 
 /// Input of a map stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

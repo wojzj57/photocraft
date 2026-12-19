@@ -2361,6 +2361,112 @@ fn precise_outer_glow_matches_the_cpu_on_translucent_interiors_and_edges() {
     fx_check(&mut g, &doc, "precise outer glow over partial alpha");
 }
 
+/// At Size 18, Spread 25% the RGB8 byte mask stops at row 15. The U16
+/// fractional tent still reaches row 13 on the same square.
+#[test]
+fn outer_softer_linear_glow_spread_matches_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let mut doc = Document::new("soft glow spread", Size::new(96, 96), ColorMode::Rgb, SampleType::U8);
+    let mut layer = Layer::raster("shape", doc.pixel_format());
+    layer.surface_mut().unwrap().fill_rect(Rect::new(32, 32, 64, 64), &[0.0, 0.4, 1.0, 1.0]);
+    let mut effect = glow(FxPaint::Color(Color::rgb(0.0, 0.5, 1.0)), GlowTechnique::Softer, 18.0, 0.25, GlowSource::Edge);
+    effect.common = FxCommon::new(BlendMode::Normal, 1.0);
+    effect.range = 0.75;
+    layer.effects.items.push(Effect::OuterGlow(effect));
+    doc.layers.push(layer);
+    fx_check(&mut g, &doc, "outer softer glow spread: Size 18, Spread 25 %");
+    let gpu = render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, doc.bounds()).expect("gpu render");
+    let cpu = photocraft_compose::render(&doc, doc.bounds());
+    let alpha = |x: i32, y: i32| gpu[(y * 96 + x) as usize][3];
+    assert!(alpha(48, 15) > 0.0, "row 15 is inside the 13 px tent: {}", alpha(48, 15));
+    assert_eq!(alpha(48, 13), 0.0, "row 13 is beyond the 13 px tent");
+    assert_eq!(alpha(48, 14), 0.0, "row 14 is beyond the 13 px tent");
+    assert!((cpu.get(48, 15)[3] - alpha(48, 15)).abs() <= TOL, "row 15 CPU {} vs GPU {}", cpu.get(48, 15)[3], alpha(48, 15));
+    assert_eq!(cpu.get(48, 13)[3], 0.0, "row 13 is clear on the CPU too");
+
+    doc.depth = SampleType::U16;
+    let high = check_full(&mut g, &doc, "U16 outer glow spread");
+    assert!(photocraft_compose::render(&doc, doc.bounds()).get(48, 13)[3] > 0.0);
+    assert!(high.whole[13 * 96 + 48][3] > 0.0);
+}
+
+#[test]
+fn rgb8_spread_glow_recovers_byte_coverage_before_opacity() {
+    let Some(mut g) = gpu() else { return };
+    let mut doc = Document::new("spread", Size::new(352, 96), ColorMode::Rgb, SampleType::U8);
+    let mut layer = Layer::raster("wide bar", doc.pixel_format());
+    layer.surface_mut().unwrap().fill_rect(Rect::new(32, 32, 320, 64), &[1.0; 4]);
+    doc.layers.push(layer);
+    for spread in [0.24, 0.25] {
+        let mut effect = glow(FxPaint::Color(Color::BLACK), GlowTechnique::Softer, 18.0, spread, GlowSource::Edge);
+        effect.common.opacity = 0.5;
+        effect.range = 0.75;
+        doc.layers[0].effects.items = vec![Effect::OuterGlow(effect)];
+        let cpu = photocraft_compose::render(&doc, doc.bounds());
+        for comp in [&mut g.comp, &mut g.paged] {
+            let out = render_to_vec(comp, &g.device, &g.queue, &doc, doc.bounds()).expect("GPU spread glow");
+            assert_eq!(out.len(), cpu.px.len());
+            // A half-float coverage error can change byte rounding at half opacity.
+            for (i, (a, b)) in cpu.px.iter().zip(out).enumerate() {
+                assert!((a[3] - b[3]).abs() <= f32::EPSILON, "spread {spread} pixel {i}: {a:?} vs {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn spread_glow_and_its_group_shadow_follow_document_format() {
+    use photocraft_gpu::render_to_vec_stats;
+    let Some(mut g) = gpu() else { return };
+    let rgb8 = (ColorMode::Rgb, SampleType::U8);
+    let mut doc = Document::new("glow", Size::new(320, TILE_SIZE as u32 + 80), rgb8.0, rgb8.1);
+    let mut child = Layer::raster("bar", doc.pixel_format());
+    child.surface_mut().unwrap().fill_rect(Rect::new(16, 16, 304, 32), &[1.0; 4]);
+    let pixels = child.surface().unwrap().clone();
+    let mut effect = glow(FxPaint::Color(Color::BLACK), GlowTechnique::Softer, 7.0, 0.2, GlowSource::Edge);
+    effect.common = FxCommon::new(BlendMode::Normal, 1.0);
+    effect.range = 1.0;
+    child.effects.items.push(Effect::OuterGlow(effect));
+    // The hard shadow reproduces the child's glow in a separate band. Stale
+    // group coverage remains visible there even if the leaf map was rebuilt.
+    let mut group = Layer::group("group", vec![child]);
+    group.effects.items.push(Effect::DropShadow(shadow(BlendMode::Normal, 1.0, 90.0, 32.0, 0.0, 0.0)));
+    doc.layers.push(group);
+
+    let mut check = |format, dy| {
+        (doc.mode, doc.depth) = format;
+        let child = &mut doc.layers[0].children_mut().unwrap()[0];
+        *child.surface_mut().unwrap() = pixels.translated(0, dy, pixels.content_bounds());
+        let rect = Rect::new(0, 0, 320, 80).translate(0, dy);
+        let (warm, stats) = render_to_vec_stats(&mut g.comp, &g.device, &g.queue, &doc, rect).expect("GPU glow");
+        let mut fresh = doc.clone();
+        fresh.layers[0] = doc.layers[0].duplicate();
+        let (cold, paged) = render_to_vec_stats(&mut g.paged, &g.device, &g.queue, &fresh, rect).expect("paged GPU glow");
+        assert!(stats.passes > 0 && paged.cells > stats.cells && paged.fx_programs > stats.fx_programs, "{stats:?} vs {paged:?}");
+        assert!(warm == cold, "stale glow or shadow at {format:?}, dy {dy}");
+        let cpu = photocraft_compose::render(&fresh, rect);
+        // Four pixels above the bar, one pixel of spread leaves (3+2+1)/36,
+        // exactly 42.5 byte levels. Sample on the page seam and in the shadow.
+        let alpha = [12, 44].map(|y| warm[y * 320 + PAGED_LIMIT as usize][3] * 255.0);
+        let reference = [12, 44].map(|y| cpu.get(PAGED_LIMIT as i32, y + dy)[3] * 255.0);
+        if format == rgb8 {
+            assert_eq!(reference, [42.5f32.round(); 2]);
+        }
+        // The shadow and non-byte maps pass through half-float storage.
+        let tolerance = half::f16::EPSILON.to_f32();
+        assert!(alpha.iter().zip(reference).all(|(a, b)| (*a - b).abs() <= b * tolerance), "{format:?}: GPU {alpha:?} vs CPU {reference:?}");
+        alpha
+    };
+    let initial = check(rgb8, 0);
+    for other in [(ColorMode::Rgb, SampleType::U16), (ColorMode::Rgb, SampleType::F32), (ColorMode::Grayscale, SampleType::U8)] {
+        let changed = check(other, 0);
+        assert!(initial.iter().zip(changed).all(|(a, b)| *a != b), "{other:?}: {initial:?} vs {changed:?}");
+        assert_eq!(check(rgb8, 0), initial);
+        assert_eq!(check(other, TILE_SIZE), changed);
+        assert_eq!(check(rgb8, 0), initial);
+    }
+}
+
 #[test]
 fn layer_effects_every_kind() {
     let Some(mut g) = gpu() else { return };

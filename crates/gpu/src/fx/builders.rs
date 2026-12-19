@@ -2,7 +2,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use photocraft_compose::effects::{self as fx, BevelGeom, BevelPaint, FieldKind};
-use photocraft_doc::{Bevel, BevelTechnique, BevelTexture, GlobalLight, Glow, GlowSource, GlowTechnique, Pattern, Satin, Shadow, StrokeFx};
+use photocraft_doc::{Bevel, BevelTechnique, BevelTexture, Contour, FxPaint, GlobalLight, Glow, GlowSource, GlowTechnique, Pattern, Satin, Shadow, StrokeFx};
 
 use super::{B, In, StrokeShape, contour_lut, offset, stage};
 use crate::plan::{Kernel, stroke_widths};
@@ -10,6 +10,28 @@ use crate::plan::{Kernel, stroke_widths};
 /// A flag as the shaders read it: 1.0 or 0.0.
 fn flag(v: bool) -> f32 {
     f32::from(u8::from(v))
+}
+
+/// Dilation, whole window and byte Range for an outer glow. Match CPU outer_glow_map
+/// both when building the map and when recovering its byte levels at paint time.
+pub(crate) fn byte_glow(g: &Glow, rgb8: bool) -> Option<(f32, i32, f32)> {
+    let (r, bw) = fx::spread_split(g.size, g.spread);
+    let w = g.size - r;
+    (rgb8
+        && g.technique == GlowTechnique::Softer
+        && matches!(g.contour, Contour::Linear)
+        && matches!(g.paint, FxPaint::Color(_))
+        && !g.anti_alias
+        && g.noise == 0.0
+        && (0.01..=1.0).contains(&g.range)
+        && g.size <= fx::MAX_REACH
+        && g.size.fract() == 0.0
+        && g.spread > 0.0
+        && r >= 1.0
+        && w > 1.0
+        && w != bw
+        && g.size * g.spread != r)
+        .then(|| (r, w as i32, (g.range * 255.0).round() / 255.0))
 }
 
 impl B {
@@ -36,15 +58,15 @@ impl B {
         let m = if inner && s.size == 1.0 && s.spread == 0.0 {
             self.conv(src, fx::size_one_kernel())
         } else {
-            self.spread_blur(src, (s.size, s.spread), inner, dx, dy)
+            self.spread_blur(src, fx::spread_split(s.size, s.spread), inner, dx, dy)
         };
         self.finish(m, None, false, &s.contour, inner, 0);
         1
     }
 
-    /// `src` spread or choked by `spread` of `size`, then blurred by the rest.
-    fn spread_blur(&mut self, src: In, (size, spread): (f32, f32), inner: bool, dx: f32, dy: f32) -> In {
-        let (r, bw) = fx::spread_split(size, spread);
+    /// `src` spread or choked by the dilation radius `r` of the split `(r, bw)`, then blurred by
+    /// its width `bw` (see `fx::spread_split`).
+    fn spread_blur(&mut self, src: In, (r, bw): (f32, f32), inner: bool, dx: f32, dy: f32) -> In {
         if r <= 0.0 {
             return self.blur(src, bw);
         }
@@ -61,6 +83,19 @@ impl B {
 
     /// Outer or Inner Glow stages, Precise or Softer. Returns the number of maps written.
     pub(super) fn glow(&mut self, g: &Glow, inner: bool) -> usize {
+        if !inner && let Some((r, w, range)) = byte_glow(g, self.rgb8) {
+            let d = self.field(FieldKind::StrokeOutside, r);
+            let spread = self.dilate(In::Shape, d, r);
+            // Two whole windows of opposite phase, including for even widths.
+            let radius = w - 1;
+            let taps = (-radius..=radius).map(|i| (w - i.abs()) as f32 / (w * w) as f32).collect();
+            let m = self.conv(spread, (radius, taps));
+            let mut finish = stage(Kernel::MFinish, Some(m), None, [0.0; 4], 0);
+            finish.p1[0] = range;
+            finish.out = Some(0);
+            self.stages.push(finish);
+            return 1;
+        }
         // glow_map
         let center = inner && g.source == GlowSource::Center;
         let m = match g.technique {
@@ -104,7 +139,7 @@ impl B {
                 if !inner && g.size == 1.0 && g.spread == 0.0 {
                     self.conv(src, fx::size_one_kernel())
                 } else {
-                    self.spread_blur(src, (g.size, g.spread), inner, 0.0, 0.0)
+                    self.spread_blur(src, fx::spread_split(g.size, g.spread), inner, 0.0, 0.0)
                 }
             }
         };
