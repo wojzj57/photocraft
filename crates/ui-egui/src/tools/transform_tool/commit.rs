@@ -525,9 +525,11 @@ pub fn follow_edits(app: &mut PhotocraftApp) {
     // A clipping mask made or released while the box is open changes the group it previews with.
     let mut refresh = None;
     if let Some(c) = pv.clip.as_mut() {
-        let coverage_changed = c.follow(&st.doc, LayerId(t.layer));
+        let was_grouped = c.grouped();
+        let (coverage_changed, adjustments_changed) = c.follow(&st.doc, LayerId(t.layer));
         c.hide_in(&mut pd);
-        if coverage_changed || (c.grouped() && pv.styled.is_none()) {
+        let released = was_grouped && !c.grouped() && c.carries_adjustments();
+        if coverage_changed || adjustments_changed || released || (c.grouped() && pv.styled.is_none()) {
             let styled = c.grouped() || st.doc.layer(LayerId(t.layer)).is_some_and(photocraft_compose::effects::has_effects);
             if styled && pv.styled.is_none() {
                 pv.styled = Some(craft::imaging::ui::transform_preview::StyledPreview::new(format!("transform-{}-styled", pv.session)));
@@ -535,14 +537,14 @@ pub fn follow_edits(app: &mut PhotocraftApp) {
                 pv.styled = None;
             }
             let (frame, max_side) = c.frame();
-            let area = if coverage_changed { pv.texture_rect.unwrap_or(frame) } else { frame };
-            refresh = Some((area, max_side));
+            let area = if coverage_changed || adjustments_changed { pv.texture_rect.unwrap_or(frame) } else { frame };
+            refresh = Some((area, max_side, adjustments_changed, styled && !c.carries_adjustments()));
         }
     }
-    // Flattened layers carry their group masks in the moving texels. Rebuild
-    // from the session's content, using the same bare/styled choice as on open.
-    if let Some((b, max_side)) = refresh
-        && let Some(moving) = pv.doc.layer(LayerId(t.layer)).filter(|l| !matches!(l.content, LayerContent::Raster(_)))
+    // Flattened layers carry their group masks. Raw rasters only need a
+    // rebuild for adjustments above them, from the session's original pixels.
+    if let Some((b, max_side, adjustments_changed, bare)) = refresh
+        && let Some(moving) = pv.doc.layer(LayerId(t.layer)).filter(|l| adjustments_changed || !matches!(l.content, LayerContent::Raster(_)))
     {
         use craft::imaging::ui::transform_preview::{PreviewPixels, PreviewTextures};
         let mut render = |flat: Option<&super::UnwarpedSource>| {
@@ -550,8 +552,8 @@ pub fn follow_edits(app: &mut PhotocraftApp) {
                 Some(s) => (&s.content, s.bounds, s.max_side, "-unwarped"),
                 None => (&moving.content, b, max_side, ""),
             };
-            let source = super::preview::MovingSource::Held(content);
-            let (image, uv) = super::preview::moving_preview_image(&st.doc, moving.id, None, area, limit, pv.styled.is_some(), source);
+            let source = super::preview::MovingSource::Held(content, pv.clip.as_ref().and_then(|c| c.base_ranges.as_ref()));
+            let (image, uv) = super::preview::moving_preview_image(&st.doc, moving.id, None, area, limit, bare, source);
             PreviewTextures::new(&mut app.texture_serials, format!("transform-{}{suffix}", pv.session), PreviewPixels::new(image, uv))
         };
         pv.textures = render(pv.unwarped.as_deref());
@@ -562,6 +564,11 @@ pub fn follow_edits(app: &mut PhotocraftApp) {
         {
             other.texture = render(other.unwarped.as_deref());
         }
+    }
+    if let Some(lifted) = pv.lifted_adjustments.as_mut()
+        && let Some(pixels) = lifted.follow(&st.doc, LayerId(t.layer))
+    {
+        pv.textures = super::PreviewTextures::new(&mut app.texture_serials, format!("transform-{}", pv.session), pixels);
     }
     // Several layers' opacity, fill, visibility and styles are in their composite: composite them
     // again when an edit changed how they look.

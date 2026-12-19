@@ -22,7 +22,7 @@ use photocraft_doc::{BlendIf, Document, FillCache, Layer, LayerContent, LayerId,
 use photocraft_geom::Rect;
 use photocraft_raster::Surface;
 
-use super::preview::{composite_image, feathered_group, solo_layer};
+use super::preview::{AdjustmentMasks, composite_image, feathered_group, solo_layer};
 use crate::PhotocraftApp;
 use crate::transform_fx;
 
@@ -33,6 +33,11 @@ pub(crate) struct ClipPreview {
     /// The group's members and how they looked when `group` rendered them.
     key: Option<(Members, Vec<Look>)>,
     masks: GroupMasks,
+    /// Special group masks applied by adjustments above the moving layer.
+    adjustments: AdjustmentMasks,
+    /// This Layer ranges already applied to the held raster before its adjustments.
+    pub(super) base_ranges: Option<BlendIf>,
+    base_masks: MovingMasks,
     max_side: usize,
     /// The rectangle the moving texels cover, to prepare them again ([`Self::frame`]).
     frame: Rect,
@@ -82,7 +87,19 @@ impl ClipPreview {
     /// The clipping group the layer `id` of `doc` moves in, when it moves whole; its texels cover
     /// `frame`.
     pub(super) fn of(doc: &Document, id: LayerId, frame: Rect, max_side: usize) -> Self {
-        Self { group: Group::of(doc, id, max_side), key: key(doc, id), masks: group_masks(doc, id, false), max_side, frame }
+        let group = Group::of(doc, id, max_side);
+        let mut adjustments = AdjustmentMasks::default();
+        adjustments.follow(doc, id, group.is_some() || doc.layer(id).is_some_and(effects::has_effects));
+        Self {
+            group,
+            key: key(doc, id),
+            masks: group_masks(doc, id, false),
+            adjustments,
+            base_ranges: None,
+            base_masks: MovingMasks::default(),
+            max_side,
+            frame,
+        }
     }
 
     /// The rectangle the moving texels cover and their largest side.
@@ -95,11 +112,15 @@ impl ClipPreview {
         self.group.is_some()
     }
 
+    pub(super) fn carries_adjustments(&self) -> bool {
+        self.adjustments.active()
+    }
+
     /// Follows an edit made while the box is open: the moving layer `id` clipped, released or
     /// given other layers clipped to it in `doc`, or a layer of its group given other pixels or
-    /// masks, renders its group again. Return whether the moving texture's
-    /// group coverage changed too.
-    pub(super) fn follow(&mut self, doc: &Document, id: LayerId) -> bool {
+    /// masks, renders its group again. Report changes to its own group
+    /// coverage separately from adjustments baked even into raw rasters.
+    pub(super) fn follow(&mut self, doc: &Document, id: LayerId) -> (bool, bool) {
         let now = key(doc, id);
         let masks = group_masks(doc, id, self.masks.strengths.is_some());
         let coverage_changed = masks.rectangles != self.masks.rectangles || masks.feathers != self.masks.feathers;
@@ -111,7 +132,35 @@ impl ClipPreview {
         }
         let changed = coverage_changed || masks.strengths != self.masks.strengths;
         self.masks = masks;
-        changed
+        // A hidden member or an empty ordinary raster contributes nothing
+        // in compose_group. The base can still carry its adjustments, even
+        // when one temporarily stops contributing and then returns.
+        let layer = doc.layer(id);
+        // Test a simple base's own colours in the adjustment render. A
+        // condition that also needs a backdrop must stay in compose_group.
+        let base = layer.filter(|l| {
+            matches!(l.content, LayerContent::Raster(_)) && self.adjustments.tracking() && self.group.as_ref().is_some_and(|group| group.empty_over_base(doc))
+        });
+        let ranges = base.filter(|l| l.blend_if.ranges.iter().any(|[this, _]| !this.is_full()));
+        let keep = base.is_some()
+            && ranges.is_none_or(|l| {
+                l.blend == BlendMode::Normal
+                    && l.advanced.is_default()
+                    && l.excluded_channels == 0
+                    && l.blend_if.ranges.iter().all(|[_, under]| under.is_full())
+            });
+        let bare = (self.grouped() && !keep) || layer.is_some_and(effects::has_effects);
+        let adjustments_changed = self.adjustments.follow(doc, id, bare);
+        let conditioned = ranges.filter(|_| self.carries_adjustments());
+        let masks = conditioned.map(MovingMasks::of).unwrap_or_default();
+        let masks_changed = self.base_masks != masks;
+        self.base_masks = masks;
+        let applied = conditioned.map(|l| &l.blend_if);
+        let ranges_changed = applied != self.base_ranges.as_ref();
+        if ranges_changed {
+            self.base_ranges = applied.cloned();
+        }
+        (changed, adjustments_changed || ranges_changed || masks_changed)
     }
 
     /// The pixels preparing this preview renders for the layer `id` of `doc`, so a large group
@@ -153,6 +202,26 @@ impl ClipPreview {
             _ => &[],
         };
         ids.iter().map(|(id, _)| *id)
+    }
+}
+
+/// Linked masks already applied to the held raster by preview_mask.
+/// They can change independently of the layer's opacity and ranges.
+#[derive(Default, PartialEq)]
+struct MovingMasks {
+    pixel: Option<(u64, u32, u32)>,
+    vector: Option<VectorMask>,
+}
+
+impl MovingMasks {
+    fn of(layer: &Layer) -> Self {
+        let pixel = layer.mask.as_ref().filter(|m| m.enabled);
+        let vector = layer.vector_mask.as_ref().filter(|v| v.enabled);
+        let combined = pixel.is_none_or(|m| m.linked) && vector.is_none_or(|v| v.linked);
+        Self {
+            pixel: pixel.filter(|m| m.linked).map(|m| (m.surface.generation(), m.density.to_bits(), if combined { m.feather.to_bits() } else { 0 })),
+            vector: vector.filter(|_| combined).cloned(),
+        }
     }
 }
 
@@ -260,6 +329,19 @@ fn is_masked(layer: &Layer) -> bool {
 }
 
 impl Group {
+    fn empty_over_base(&self, doc: &Document) -> bool {
+        let Self::Base { clipped } = self else { return false };
+        clipped.iter().all(|(id, pixels)| {
+            doc.layer(*id).is_some_and(|l| {
+                !l.visible
+                    || (matches!(l.content, LayerContent::Raster(_))
+                        && l.blend == BlendMode::Normal
+                        && !effects::has_effects(l)
+                        && pixels.as_ref().is_some_and(|p| p.rect.is_empty()))
+            })
+        })
+    }
+
     fn of(doc: &Document, id: LayerId, max_side: usize) -> Option<Self> {
         Some(match members(doc, id)? {
             Members::Clipped(base) => {
@@ -388,6 +470,7 @@ pub struct ClipSource<'a> {
     doc: &'a Document,
     layer: &'a Layer,
     clip: &'a Group,
+    base_tested: bool,
     revision: u64,
 }
 
@@ -396,10 +479,11 @@ impl<'a> ClipSource<'a> {
     /// a hidden one.
     pub fn new(app: &'a PhotocraftApp) -> Option<Self> {
         let (t, pv) = (app.ui.transform.as_ref()?, app.transform_preview.as_ref()?);
-        let clip = pv.clip.as_ref()?.group.as_ref()?;
+        let preview = pv.clip.as_ref()?;
+        let clip = preview.group.as_ref()?;
         let st = app.session.active().filter(|st| st.doc.id == pv.doc.id)?;
         let layer = st.doc.layer(LayerId(t.layer)).filter(|l| l.visible)?;
-        Some(Self { doc: &st.doc, layer, clip, revision: transform_fx::revision_of(st.revision, layer) })
+        Some(Self { doc: &st.doc, layer, clip, base_tested: preview.base_ranges.is_some(), revision: transform_fx::revision_of(st.revision, layer) })
     }
 
     /// The still layers of the group as they are now.
@@ -460,6 +544,11 @@ impl ClipSource<'_> {
             s.write_region(area, &flat);
         }
         work.clipped = false;
+        if self.base_tested {
+            // The texels already carry the result. Testing the adjusted
+            // colours again would change coverage (and double a fade).
+            work.blend_if = BlendIf::default();
+        }
         let s = plan.scale;
         let mut layers = vec![work];
         for (l, px) in self.clipped() {

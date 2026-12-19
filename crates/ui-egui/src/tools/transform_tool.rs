@@ -166,6 +166,8 @@ pub struct OpenPreview {
     several: Option<Several>,
     /// The moving layer's clipping group (#6700), composited through `styled`.
     clip: Option<clip::ClipPreview>,
+    /// A lifted selection's source texels for adjustments that can change coverage.
+    lifted_adjustments: Option<Box<preview::LiftedAdjustments>>,
     /// The document area `textures` cover when it is more than the box's frame: a paragraph's
     /// letters that draw outside its text box, or point type's ink past its text box (faux italic,
     /// baseline shift, overhanging glyphs, #20036). They are mapped through the frame's transform.
@@ -206,6 +208,7 @@ impl OpenPreview {
             unwarped: None,
             several: None,
             clip: None,
+            lifted_adjustments: None,
             texture_rect: None,
         }
     }
