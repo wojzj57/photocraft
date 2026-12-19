@@ -831,102 +831,275 @@ impl ClipSource<'_> {
     }
 }
 
+const WINDOW_LIMIT: u64 = (photocraft_geom::TILE_SIZE as u64).pow(2);
+
+fn hard_support(vector: &VectorMask, layer: &Layer, canvas: Rect, compiled: &photocraft_vector::CompiledVectorMask) -> Rect {
+    use photocraft_vector::feather;
+    // Support is chosen before the compositor rounds the product to
+    // U16. Even an exterior that rounds to zero can expose painted
+    // tiles. Sample the same far cell as build_mask_within.
+    let mut support = feather::path_area(&vector.path, 0.);
+    if let Some(m) = layer.mask.as_ref().filter(|m| m.enabled) {
+        let far = Rect::from_xywh(canvas.x0.saturating_sub(1_000_000), canvas.y0.saturating_sub(1_000_000), 1, 1);
+        if compiled.render_sequential(far).first().is_some_and(|&v| v > 0.) {
+            support = support.union(&feather::grow(m.surface.content_bounds(), 0.));
+        }
+    }
+    support.intersect(&canvas)
+}
+
+// Match the horizontal block origin in build_blocks. A zero-halo
+// landscape band can span only part of the width. Keep the compositor
+// fallback if a square block might be required.
+fn hard_stride(support: Rect, limit: u64) -> Option<u32> {
+    let samples = photocraft_rgb8::masks::MAX_MASK_WORKING_BYTES / (3 * std::mem::size_of::<f32>() as u64);
+    let (width, height) = (u64::from(support.width()), u64::from(support.height()));
+    let stride = if width <= height { width } else { width.min(samples / height.max(1)) }.max(1);
+    (stride <= limit && width.min(height) <= limit && width.min(height) * 64 <= samples).then_some(stride as u32)
+}
+
+// The original block spans the narrow side for every supported canvas.
+// Keep its path rather than pinning an entire U16 surface in each stack.
+pub(super) fn defer_hard_mask(layer: &Layer, canvas: Rect) -> bool {
+    let Some(vector) = layer.vector_mask.as_ref().filter(|v| v.enabled && v.feather == 0.) else { return false };
+    if layer.mask.as_ref().is_some_and(|m| m.enabled && m.feather != 0.) {
+        return false;
+    }
+    if canvas.width() <= photocraft_format::MAX_CANVAS_SIDE {
+        return true;
+    }
+    let compiled = photocraft_vector::CompiledVectorMask::new(vector);
+    hard_stride(hard_support(vector, layer, canvas, &compiled), WINDOW_LIMIT).is_some()
+}
+
+// For a single integer rectangle the scanline changes only by whole
+// pixels at both edges. Starting partway along it preserves the sum.
+// Even a fractional rectangle can leave a rounding residue at the far edge.
+fn integral_rectangle(path: &photocraft_doc::Path) -> bool {
+    let [sub] = path.subpaths.as_slice() else { return false };
+    sub.knots.iter().all(|k| k.anchor.x.fract() == 0. && k.anchor.y.fract() == 0.) && photocraft_rgb8::rectangles::Rectangles::new(path).is_some()
+}
+
 /// A hard vector has no halo. Keep the original document's outside value,
 /// including inversion and both densities, by asking the compositor for
 /// its default at that same origin with no pixels to materialise.
 fn hard_at_destination(layer: &mut Layer, canvas: Rect, shown: Rect, sample: &impl Fn(i32, i32) -> (i32, i32)) -> LayerMask {
-    use photocraft_geom::TILE_SIZE;
-    use photocraft_vector::{CompiledVectorMask, feather};
+    use photocraft_vector::CompiledVectorMask;
     let mut dest = LayerMask::reveal_all();
     let origin = Rect::from_xywh(canvas.x0, canvas.y0, 0, 0);
     let outside = photocraft_compose::masks::combined_mask(layer, origin).map_or(1., |s| s.sample_channel(canvas.x0, canvas.y0, 0));
-    // The compositor includes painted tiles only where the vector
-    // reveals the exterior. Check that independently of the pixel
-    // mask's own default, which may be black.
-    let painted = if let Some(m) = layer.mask.as_ref().filter(|m| m.enabled) { feather::grow(m.surface.content_bounds(), 0.) } else { Rect::EMPTY };
-    let reveal = if !painted.is_empty() && outside == 0. {
-        let pixel = layer.mask.take();
-        let vector = photocraft_compose::masks::combined_mask(layer, origin);
-        layer.mask = pixel;
-        vector.is_some_and(|s| s.sample_channel(canvas.x0, canvas.y0, 0) > 0.)
-    } else {
-        true
-    };
     let Some(vector) = layer.vector_mask.as_ref() else { return dest };
-    let path = feather::path_area(&vector.path, 0.);
-    let support = if reveal || vector.density < 1. { path.union(&painted) } else { path }.intersect(&canvas);
-    // Coverage is a floating-point prefix sum from the source block's
-    // left edge. Keep that edge even for a narrow view. Zero-halo masks
-    // in build_blocks span the shorter axis, splitting landscape masks
-    // into columns at the dense three-plane budget.
-    let limit = (TILE_SIZE as u64).pow(2);
-    let samples = photocraft_rgb8::masks::MAX_MASK_WORKING_BYTES / (3 * std::mem::size_of::<f32>() as u64);
-    let (width, height) = (u64::from(support.width()), u64::from(support.height()));
-    let stride = if width <= height { width } else { width.min(samples / height.max(1)) }.max(1);
-    if stride > limit || width.min(height) > limit {
-        // An extreme scanline or a mask that can need square blocks
-        // cannot be safely cropped by this bounded reader.
+    let compiled = CompiledVectorMask::new(vector);
+    let support = hard_support(vector, layer, canvas, &compiled);
+    let ordinary = hard_stride(support, WINDOW_LIMIT);
+    let Some(stride) = ordinary.or_else(|| hard_stride(support, u64::from(photocraft_format::MAX_CANVAS_SIDE))) else {
         if let Some(surface) = photocraft_compose::masks::combined_mask(layer, canvas) {
             return surface_at_destination(&LayerMask { surface, ..LayerMask::reveal_all() }, shown, sample);
         }
         return dest;
-    }
-    let stride = stride as i32;
-    let compiled = CompiledVectorMask::new(vector);
+    };
+    let shorten = ordinary.is_none() && integral_rectangle(&vector.path);
     let mut sites = Vec::new();
     let mut values = Vec::new();
-    for tile in shown.tiles() {
-        let dst = tile.rect().intersect(&shown);
+    hard_batches(shown, ordinary.is_none(), |dst| {
         sites.clear();
         values.clear();
         for y in dst.y0..dst.y1 {
             for x in dst.x0..dst.x1 {
-                sites.push(sample(x, y));
+                let (u, v) = sample(x, y);
+                if support.contains(u, v) {
+                    let left = u - (u.abs_diff(support.x0) % stride) as i32;
+                    // Each destination batch has at most TILE_SIZE² entries.
+                    sites.push((left, v, u, values.len() as u32));
+                }
+                values.push(1. - (1. - outside));
             }
         }
-        // A reduced frame or a mesh can span a much larger source. Split
-        // the requests before their source window exceeds one tile of work.
-        let mut remaining = sites.as_slice();
-        while !remaining.is_empty() {
-            let mut area = Rect::EMPTY;
-            let mut n = 0;
-            for &(x, y) in remaining {
-                if support.contains(x, y) {
-                    let left = x - (x - support.x0) % stride;
-                    let next = area.union(&Rect::new(left, y, x + 1, y + 1));
-                    if (!area.is_empty() && left != area.x0) || next.size().area() > limit {
-                        break;
-                    }
-                    area = next;
-                }
-                n += 1;
+        hard_windows(&mut sites, WINDOW_LIMIT, shorten, |area, read| {
+            let Some(data) = photocraft_rgb8::masks::sample(layer, area, None, |_| compiled.render_sequential(area)) else { return };
+            for &(_, y, x, index) in read {
+                let i = (y - area.y0) as usize * area.width() as usize + (x - area.x0) as usize;
+                // combined_mask encodes the product once, before the
+                // preview samples the resulting channel at unit density.
+                let mut bytes = [0; 2];
+                let format = photocraft_color::SampleType::U16;
+                photocraft_color::write_sample(&mut bytes, format, 0, data[i]);
+                values[index as usize] = 1. - (1. - photocraft_color::read_sample(&bytes, format, 0));
             }
-            let (read, rest) = remaining.split_at(n);
-            remaining = rest;
-            let data = if area.is_empty() { None } else { photocraft_rgb8::masks::sample(layer, area, None, |_| compiled.render_sequential(area)) };
-            for &(x, y) in read {
-                let v = if let Some(data) = &data
-                    && area.contains(x, y)
-                {
-                    let i = (y - area.y0) as usize * area.width() as usize + (x - area.x0) as usize;
-                    // combined_mask encodes the product once, before the
-                    // preview samples the resulting channel at unit density.
-                    let mut bytes = [0; 2];
-                    let format = photocraft_color::SampleType::U16;
-                    photocraft_color::write_sample(&mut bytes, format, 0, data[i]);
-                    photocraft_color::read_sample(&bytes, format, 0)
-                } else {
-                    outside
-                };
-                values.push(1. - (1. - v));
-            }
-            if let Some(data) = data {
+            // sample borrows a buffer only when reading the pixel mask.
+            // A vector-only result is the rasterizer's own allocation.
+            if layer.mask.is_some() {
                 photocraft_raster::scratch::give(data);
             }
-        }
+        });
         dest.surface.write_region(dst, &values);
-    }
+    });
     dest
+}
+
+// For exceptionally wide source prefixes, span adjacent destination
+// tiles in one bounded strip so a row is not restarted at every tile.
+// Ordinary masks keep the original tile traversal.
+fn hard_batches(shown: Rect, wide: bool, mut visit: impl FnMut(Rect)) {
+    if !wide {
+        for tile in shown.tiles() {
+            visit(tile.rect().intersect(&shown));
+        }
+        return;
+    }
+    let width = shown.width().clamp(1, WINDOW_LIMIT as u32);
+    let rows = (WINDOW_LIMIT as u32) / width;
+    for y in (shown.y0..shown.y1).step_by(rows as usize) {
+        for x in (shown.x0..shown.x1).step_by(width as usize) {
+            visit(Rect::new(x, y, x.saturating_add(width as i32).min(shown.x1), y.saturating_add(rows as i32).min(shown.y1)));
+        }
+    }
+}
+
+// Block left, source row, source column and original destination index.
+type MaskSite = (i32, i32, i32, u32);
+
+/// A warp can visit the same source row in many separate runs. Scan
+/// each prefix once per batch. Starting a window filters every edge
+/// above its top, even finished ones, so pack adjacent rows together.
+/// Allow up to two cells of padding per requested prefix cell while
+/// a band's widths grow and shrink. Bound the right padding of each
+/// row as well: even one short row may have many long slanted edges.
+fn hard_windows(sites: &mut [MaskSite], limit: u64, shorten: bool, mut read: impl FnMut(Rect, &[MaskSite])) {
+    sites.sort_unstable();
+    // Keep each strict band intact. Only a change of block or row, the
+    // hard area limit, or a width jump beyond three narrowest rows ends
+    // a candidate. An illegal union can become legal again later, so
+    // remember its most recent legal prefix; the unresolved tail gets
+    // one more pass of the same conditions, then strict bands only.
+    candidate_windows(sites, limit, shorten, &mut read);
+}
+
+fn candidate_windows(sites: &[MaskSite], limit: u64, shorten: bool, read: &mut impl FnMut(Rect, &[MaskSite])) {
+    let mut all = Join::empty();
+    let mut tail = Join::empty();
+    let (mut start, mut cut, mut end) = (0usize, 0usize, 0usize);
+    let mut legal: Option<Rect> = None;
+    // `all` accumulates the whole candidate; `tail` accumulates only the
+    // bands after the most recent legal prefix. Both need constant space.
+    hard_bands(sites, limit, shorten, |band, shortest, band_required, rows| {
+        let split = all.split(&band, shortest, limit);
+        if split {
+            if let Some(area) = legal {
+                read(area, &sites[start..cut]);
+            }
+            flush_tail(&sites[cut..end], tail, limit, shorten, read);
+            start = end;
+            cut = start;
+            all = Join::empty();
+            tail = Join::empty();
+            legal = None;
+        }
+        all.add(band, shortest, band_required);
+        end += rows.len();
+        if all.legal() {
+            legal = Some(all.area);
+            cut = end;
+            tail = Join::empty();
+        } else {
+            tail.add(band, shortest, band_required);
+        }
+    });
+    if let Some(area) = legal {
+        read(area, &sites[start..cut]);
+    }
+    flush_tail(&sites[cut..end], tail, limit, shorten, read);
+}
+
+/// Area, required cells, narrowest row and band count of a candidate.
+#[derive(Clone, Copy)]
+struct Join {
+    area: Rect,
+    required: u64,
+    narrowest: u32,
+    bands: u64,
+}
+
+impl Join {
+    fn empty() -> Self {
+        Self { area: Rect::EMPTY, required: 0, narrowest: u32::MAX, bands: 0 }
+    }
+
+    /// Whether `band` must start a new candidate.
+    fn split(&self, band: &Rect, shortest: u32, limit: u64) -> bool {
+        if self.area.is_empty() {
+            return false;
+        }
+        let joined = self.area.union(band);
+        let narrowest = self.narrowest.min(shortest);
+        self.area.x0 != band.x0
+            || self.area.y1 != band.y0
+            || joined.size().area() > limit
+            // A narrow-row minimum joins the shortest alternating prefixes;
+            // ordinary rows keep the original three-width breakpoint.
+            || joined.width() > narrowest.saturating_mul(3).max(4)
+    }
+
+    fn add(&mut self, band: Rect, shortest: u32, required: u64) {
+        self.narrowest = self.narrowest.min(shortest);
+        self.area = self.area.union(&band);
+        self.required += required;
+        self.bands += 1;
+    }
+
+    /// The same two extra cells per required cell as the strict bands,
+    /// plus the narrowest-row and K² padding bounds that keep the edge
+    /// work linear.
+    fn legal(&self) -> bool {
+        let area = self.area.size().area();
+        area <= 3 * self.required
+            && self.area.width() - self.narrowest <= self.area.height()
+            && (self.bands == 1 || area - self.required <= self.bands * self.bands)
+    }
+}
+
+// The tail is one continuous, bounded candidate. Read it whole when its
+// accumulated bounds are legal; otherwise read its strict bands once.
+fn flush_tail(sites: &[MaskSite], tail: Join, limit: u64, shorten: bool, read: &mut impl FnMut(Rect, &[MaskSite])) {
+    if tail.area.is_empty() {
+        return;
+    }
+    if tail.legal() {
+        read(tail.area, sites);
+    } else {
+        hard_bands(sites, limit, shorten, |rect, _, _, rows| read(rect, rows));
+    }
+}
+
+fn hard_bands(sites: &[MaskSite], limit: u64, shorten: bool, mut visit: impl FnMut(Rect, u32, u64, &[MaskSite])) {
+    let (mut start, mut end) = (0, 0);
+    let mut area = Rect::EMPTY;
+    let mut required = 0;
+    let mut narrowest = u32::MAX;
+    for row in sites.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+        let Some(&(left, y, x, _)) = row.last() else { continue };
+        let left = if shorten { row[0].2 } else { left };
+        let prefix = Rect::new(left, y, x + 1, y + 1);
+        let joined = area.union(&prefix);
+        let work = required + u64::from(prefix.width());
+        let spread = joined.width().saturating_sub(narrowest.min(prefix.width()));
+        // A single original-block prefix may exceed the tile limit.
+        // It always stands alone and stops at the last requested column.
+        if !area.is_empty() && (area.x0 != left || area.y1 != y || spread > joined.height() || joined.size().area() > limit.min(3 * work)) {
+            visit(area, narrowest, required, &sites[start..end]);
+            start = end;
+            area = Rect::EMPTY;
+            required = 0;
+            narrowest = u32::MAX;
+        }
+        narrowest = narrowest.min(prefix.width());
+        area = area.union(&prefix);
+        required += u64::from(prefix.width());
+        end += row.len();
+    }
+    if start != end {
+        visit(area, narrowest, required, &sites[start..end]);
+    }
 }
 
 fn surface_at_destination(mask: &LayerMask, shown: Rect, sample: &impl Fn(i32, i32) -> (i32, i32)) -> LayerMask {
@@ -1013,6 +1186,193 @@ mod mask_tests {
     }
 
     #[test]
+    fn the_hard_window_limit_applies_to_the_original_prefix() {
+        // Small logical limits exercise both sides without allocating a
+        // large canvas. A wide canvas alone need not force a full mask.
+        let canvas = Rect::new(0, 0, 33, 15);
+        for right in [8., 33.] {
+            let path = Path::new(vec![Subpath::polygon(&[(0., 0.), (right, 0.), (right, 15.), (0., 15.)])]);
+            let vector = VectorMask::new(path);
+            let layer = Layer::raster("base", PixelFormat::RGBA8);
+            let support = hard_support(&vector, &layer, canvas, &photocraft_vector::CompiledVectorMask::new(&vector));
+            assert!(hard_stride(support, 33).is_some());
+            assert_eq!(hard_stride(support, 32).is_some(), right < 32.);
+        }
+    }
+
+    #[test]
+    fn wide_prefixes_only_read_requested_rows_and_share_destination_tiles() {
+        // Index arithmetic only. No vector surface is allocated.
+        let start = photocraft_geom::TILE_SIZE as i32;
+        let shown = Rect::new(start - 4, 1, start + 4, 9);
+        let mut batches = Vec::new();
+        hard_batches(shown, true, |r| batches.push(r));
+        assert_eq!(batches, vec![shown]);
+        let mut sites = vec![(0, 2, 6, 0), (0, 3, 34, 1), (0, 3, 31, 2), (0, 4, 3, 3)];
+        let mut windows = Vec::new();
+        hard_windows(&mut sites, 32, false, |rect, _| windows.push(rect));
+        assert_eq!(windows, vec![Rect::new(0, 2, 7, 3), Rect::new(0, 3, 35, 4), Rect::new(0, 4, 4, 5)]);
+    }
+
+    #[test]
+    fn only_integer_rectangles_can_skip_a_wide_scanline_prefix() {
+        use photocraft_vector::CompiledVectorMask;
+        let rect = |l, r, h| Path::new(vec![Subpath::polygon(&[(l, 0.), (r, 0.), (r, h), (l, h)])]);
+        let narrow = rect(0.1, 1.5, 2.);
+        assert!(!integral_rectangle(&narrow));
+        let vm = CompiledVectorMask::new(&VectorMask::new(narrow));
+        let full = vm.render_sequential(Rect::new(0, 0, 2, 2));
+        let cut = vm.render_sequential(Rect::new(1, 0, 2, 2));
+        assert_ne!(full[1], cut[0]);
+        for (x0, x1) in [(1., 32.), (0.2, 32.625)] {
+            let mut path = rect(x0, x1, 9.);
+            for inverted in [false, true] {
+                path.inverted = inverted;
+                let skip = integral_rectangle(&path);
+                assert_eq!(skip, !inverted && x0.fract() == 0.);
+                for pixel in [false, true] {
+                    let mut l = Layer::raster("", PixelFormat::RGBA8);
+                    l.vector_mask = Some(VectorMask { density: 0.73, ..VectorMask::new(path.clone()) });
+                    if pixel {
+                        let mut m = LayerMask { density: 0.62, ..LayerMask::reveal_all() };
+                        m.surface.fill_rect(Rect::new(29, 1, 32, 6), &[0.34]);
+                        l.mask = Some(m);
+                    }
+                    let expected = photocraft_compose::masks::combined_mask(&l, Rect::new(0, 0, 33, 9)).unwrap();
+                    let vm = CompiledVectorMask::new(l.vector_mask.as_ref().unwrap());
+                    let mut sites = (0..8).flat_map(|y| (30..33).rev().map(move |x| (0, y, x, 0))).collect::<Vec<_>>();
+                    let mut count = 0;
+                    hard_windows(&mut sites, 32, skip, |area, row| {
+                        assert_eq!(area.x0, if skip { 30 } else { 0 });
+                        let data = photocraft_rgb8::masks::sample(&l, area, None, |_| vm.render_sequential(area)).unwrap();
+                        for &(_, y, x, _) in row {
+                            let at = ((y - area.y0) as usize) * area.width() as usize + (x - area.x0) as usize;
+                            let mut bytes = [0; 2];
+                            photocraft_color::write_sample(&mut bytes, photocraft_color::SampleType::U16, 0, data[at]);
+                            assert_eq!(photocraft_color::read_sample(&bytes, photocraft_color::SampleType::U16, 0), expected.sample_channel(x, y, 0));
+                            count += 1;
+                        }
+                        if pixel {
+                            photocraft_raster::scratch::give(data);
+                        }
+                    });
+                    assert_eq!(count, sites.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn joining_short_prefixes_preserves_wide_bands_and_narrow_tails() {
+        let mut stepped = vec![30; 8];
+        stepped.extend([8; 8]);
+        stepped.extend([7, 2].repeat(200));
+        let falling = [vec![256; 128], vec![1; 128]].concat();
+        for widths in [stepped, falling] {
+            let mut sites = widths.iter().enumerate().map(|(y, &w)| (0, y as i32, w - 1, y as u32)).collect::<Vec<_>>();
+            let mut windows = Vec::new();
+            hard_windows(&mut sites, WINDOW_LIMIT, false, |area, rows| {
+                assert!(rows.iter().all(|&(_, y, x, _)| area.contains(x, y)));
+                windows.push(area);
+            });
+            assert_eq!(windows.len(), 2);
+            let split = widths.iter().take_while(|&&w| w == widths[0]).count();
+            assert_eq!(windows[0].height() as usize, split);
+            assert_eq!(windows[1].width() as i32, widths[split]);
+        }
+    }
+
+    #[test]
+    fn adjacent_alternating_prefixes_share_edge_setup() {
+        for reverse in [false, true] {
+            let mut sites = Vec::new();
+            for start in [0, 20] {
+                for y in 1..33 {
+                    let w = if (y % 2 == 0) == reverse { 2 } else { 5 };
+                    sites.push((start, y, start + w - 1, sites.len() as u32));
+                }
+            }
+            let mut windows = Vec::new();
+            hard_windows(&mut sites, 256, false, |area, rows| {
+                assert!(rows.iter().all(|&(left, y, x, _)| left == area.x0 && area.contains(x, y) && area.x1 - x - 1 <= area.height() as i32));
+                windows.push(area);
+            });
+            assert_eq!(windows, [Rect::new(0, 1, 5, 33), Rect::new(20, 1, 25, 33)]);
+        }
+    }
+
+    #[test]
+    fn a_short_row_cannot_inherit_the_whole_width_of_a_long_band() {
+        for widths in
+            [std::iter::repeat_n(500, 28).chain([1]).collect::<Vec<_>>(), std::iter::once(1).chain(std::iter::repeat_n(500, 28)).collect(), [500, 1].repeat(28)]
+        {
+            let mut sites = widths.iter().enumerate().map(|(y, &w)| (0, y as i32, w - 1, y as u32)).collect::<Vec<_>>();
+            let mut visited = 0;
+            hard_windows(&mut sites, WINDOW_LIMIT, false, |area, row| {
+                assert!(row.iter().all(|&(_, y, x, _)| area.contains(x, y) && area.x1 - (x + 1) <= area.height() as i32));
+                visited += row.len();
+            });
+            assert_eq!(visited, widths.len());
+        }
+    }
+
+    #[test]
+    fn successive_prefixes_share_edge_setup_without_filling_empty_rows() {
+        // A skewed warp walks a single source band with varying row ends.
+        let mut sites = Vec::new();
+        for x in 0..8 {
+            for y in 0..8 {
+                sites.push((0, x + 8 * y, x, sites.len() as u32));
+            }
+        }
+        let mut scanned = Vec::new();
+        let mut covered = 0;
+        hard_windows(&mut sites, 512, false, |r, active| {
+            assert!(active.iter().all(|&(_, y, x, _)| r.contains(x, y)));
+            assert_eq!(r.x0, 0);
+            assert!(r.size().area() <= 512);
+            covered += active.len();
+            scanned.push(r);
+        });
+        assert_eq!(covered, sites.len());
+        assert_eq!(scanned.len(), 1);
+        let mut sparse = [(0, 7, 12, 0), (0, 8, 511, 1), (0, 12, 511, 2)];
+        hard_windows(&mut sparse, 2048, false, |r, active| {
+            assert_eq!(r.height(), 1);
+            assert_eq!(r.x1, active[0].2 + 1);
+        });
+    }
+
+    #[test]
+    fn scattered_mask_samples_scan_each_source_prefix_once() {
+        // Interleaved source rows, two blocks, repeated sites and gaps.
+        let mut sites = Vec::new();
+        let mut expected = std::collections::BTreeMap::new();
+        for x in (0..24).rev() {
+            let left = x / 12 * 12;
+            for y in [0, 2, 3, 4, 0, 8] {
+                sites.push((left, y, x, sites.len() as u32));
+                expected.insert((left, y), x.max(*expected.get(&(left, y)).unwrap_or(&x)));
+            }
+        }
+        let original = sites.clone();
+        let mut restored = vec![None; sites.len()];
+        hard_windows(&mut sites, 24, false, |area, read| {
+            assert!(area.size().area() <= 24);
+            for y in area.y0..area.y1 {
+                assert_eq!(expected.remove(&(area.x0, y)), Some(area.x1 - 1));
+            }
+            for &site in read {
+                let (_, y, x, i) = site;
+                assert!(area.contains(x, y));
+                assert!(restored[i as usize].replace(site).is_none());
+            }
+        });
+        assert!(expected.is_empty());
+        assert!(restored.into_iter().eq(original.into_iter().map(Some)));
+    }
+
+    #[test]
     fn a_narrow_destination_keeps_diagonal_coverage_from_the_left() {
         let canvas = Rect::new(0, 0, 341, 311);
         let shown = Rect::new(278, 6, 303, 302);
@@ -1031,6 +1391,112 @@ mod mask_tests {
         super::super::preview::prepare_clip_masks(&mut layer, canvas);
         at_destination(&mut layer, shown, canvas, &|x, y| (x, y));
         assert!(layer.mask.unwrap().surface.read_region(shown) == expected.surface.read_region(shown));
+    }
+
+    #[test]
+    fn widening_bands_keep_a_recent_legal_join_without_restarting_narrow_rows() {
+        for widths in [[1, 4].repeat(16), [2, 5].repeat(16), [3, 8].repeat(16), [64, 69].repeat(16)] {
+            let mut sites = widths.iter().enumerate().map(|(y, &w)| (0, y as i32, w - 1, y as u32)).collect::<Vec<_>>();
+            let mut windows = Vec::new();
+            hard_windows(&mut sites, WINDOW_LIMIT, false, |area, rows| {
+                assert!(rows.iter().all(|&(_, y, x, _)| area.contains(x, y)));
+                windows.push(area);
+            });
+            assert_eq!(windows, vec![Rect::new(0, 0, widths.iter().copied().max().unwrap(), widths.len() as i32)]);
+        }
+    }
+
+    #[test]
+    fn a_wide_first_row_or_a_wide_tail_keeps_the_narrow_rows_in_one_window() {
+        // An illegal union can become legal again after more rows, and a
+        // legal prefix can be followed by its own long legal run of bands.
+        let alternating = [64, 67].repeat(50);
+        for (widths, expected) in [
+            (alternating.iter().copied().chain([170]).collect::<Vec<_>>(), vec![Rect::new(0, 0, 67, 100), Rect::new(0, 100, 170, 101)]),
+            (std::iter::once(195).chain(alternating.iter().copied()).collect(), vec![Rect::new(0, 0, 195, 1), Rect::new(0, 1, 67, 101)]),
+            (std::iter::once(312).chain(std::iter::repeat_n(104, 207)).collect(), vec![Rect::new(0, 0, 312, 1), Rect::new(0, 1, 104, 208)]),
+            (std::iter::once(1).chain(alternating.iter().copied()).collect(), vec![Rect::new(0, 0, 1, 1), Rect::new(0, 1, 67, 101)]),
+            (
+                std::iter::once(195).chain(alternating.iter().copied()).chain([205]).collect(),
+                vec![Rect::new(0, 0, 195, 1), Rect::new(0, 1, 67, 101), Rect::new(0, 101, 205, 102)],
+            ),
+            (
+                alternating.iter().copied().chain([195]).chain(alternating.iter().copied()).collect(),
+                vec![Rect::new(0, 0, 67, 100), Rect::new(0, 100, 195, 101), Rect::new(0, 101, 67, 201)],
+            ),
+        ] {
+            let mut sites = widths.iter().enumerate().map(|(y, &w)| (0, y as i32, w - 1, y as u32)).collect::<Vec<_>>();
+            let mut windows = Vec::new();
+            hard_windows(&mut sites, WINDOW_LIMIT, false, |area, rows| {
+                assert!(area.size().area() <= WINDOW_LIMIT);
+                assert!(rows.iter().all(|&(_, y, x, _)| area.contains(x, y)));
+                windows.push(area);
+            });
+            assert_eq!(windows, expected);
+        }
+    }
+
+    #[test]
+    fn a_peak_above_three_widths_still_splits_and_narrow_rows_stay_joined() {
+        // The narrow-row minimum joins 1/4 prefixes but must not let a
+        // 193-wide peak inherit a whole narrow run's window.
+        for (widths, windows, cells) in [
+            ([1, 4].repeat(16), vec![Rect::new(0, 0, 4, 32)], 128),
+            ([2, 5].repeat(16), vec![Rect::new(0, 0, 5, 32)], 160),
+            ([64, 67].repeat(65).into_iter().chain([193]).collect(), vec![Rect::new(0, 0, 67, 130), Rect::new(0, 130, 193, 131)], 8903),
+            (
+                [64, 67].repeat(50).into_iter().chain([193]).chain([64, 67].repeat(50)).collect(),
+                vec![Rect::new(0, 0, 67, 100), Rect::new(0, 100, 193, 101), Rect::new(0, 101, 67, 201)],
+                13593,
+            ),
+        ] {
+            let original: Vec<MaskSite> = widths.iter().enumerate().map(|(y, &w)| (0, y as i32, w - 1, y as u32)).collect();
+            let mut sites = original.clone();
+            let mut restored: Vec<Option<(i32, i32, i32)>> = vec![None; sites.len()];
+            let mut seen = Vec::new();
+            let mut total = 0u64;
+            hard_windows(&mut sites, WINDOW_LIMIT, false, |area, rows| {
+                assert!(area.size().area() <= WINDOW_LIMIT);
+                total += area.size().area();
+                for &(left, y, x, i) in rows {
+                    assert!(left == area.x0 && area.contains(x, y));
+                    assert!(restored[i as usize].replace((left, y, x)).is_none());
+                }
+                seen.push(area);
+            });
+            assert_eq!(seen, windows);
+            assert!(total <= cells);
+            assert!(restored.into_iter().eq(original.iter().map(|&(left, y, x, _)| Some((left, y, x)))));
+        }
+    }
+
+    #[test]
+    fn multiple_sites_on_one_row_and_a_late_wide_row_share_the_prefix() {
+        // Several samples of the same source row form one true prefix.
+        let widths = [1, 4].repeat(16).into_iter().chain([32]).collect::<Vec<_>>();
+        let original: Vec<MaskSite> = widths
+            .iter()
+            .enumerate()
+            .flat_map(|(y, &w)| (0..w).rev().map(move |x| (0, y as i32, x, 0)))
+            .enumerate()
+            .map(|(i, (left, y, x, _))| (left, y, x, i as u32))
+            .collect();
+        let mut sites = original.clone();
+        let mut restored: Vec<Option<(i32, i32, i32)>> = vec![None; sites.len()];
+        let mut total = 0u64;
+        let mut windows = Vec::new();
+        hard_windows(&mut sites, WINDOW_LIMIT, false, |area, rows| {
+            assert!(area.size().area() <= WINDOW_LIMIT);
+            total += area.size().area();
+            for &(left, y, x, i) in rows {
+                assert!(left == area.x0 && area.contains(x, y));
+                assert!(restored[i as usize].replace((left, y, x)).is_none());
+            }
+            windows.push(area);
+        });
+        assert_eq!(windows, vec![Rect::new(0, 0, 4, 32), Rect::new(0, 32, 32, 33)]);
+        assert!(total <= 160);
+        assert!(restored.into_iter().eq(original.iter().map(|&(left, y, x, _)| Some((left, y, x)))));
     }
 
     #[test]

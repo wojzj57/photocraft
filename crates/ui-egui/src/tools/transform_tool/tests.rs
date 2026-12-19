@@ -2865,6 +2865,58 @@ fn untouched_warp_respects_document_sampling_after_a_box_edit() {
 }
 
 #[test]
+fn a_faint_vector_exterior_can_still_reveal_painted_mask_tiles() {
+    use photocraft_doc::Layer;
+    for (f, density) in [(-1_000_000, 100), (-200_000, 100), (-1_000_000, 60)] {
+        let mut e = Layer::raster("empty", photocraft_color::PixelFormat::RGBA8);
+        let member = e.id;
+        e.clipped = true;
+        let (doc, red) = red_under(16, 16, vec![e]);
+        let mut app = select_red(doc, member);
+        app.run("select.rect", json!({"x":4,"y":4,"width":8,"height":8})).unwrap();
+        app.run("layer.newAdjustmentLayer.invert", json!({})).unwrap();
+        let id = app.session.active().unwrap().doc.layers[2].id;
+        // The shallow edge leaves positive coverage below half a U16 step
+        // at the exterior probe, far outside this small canvas.
+        let knots = [[f, f], [f + 131072, f + 1], [f + 131072, f + 2], [f, f + 2]];
+        app.run("layer.vectorMask.add", json!({"layer":id.0,"path":{"inverted":true,"subpaths":[{"closed":true,"knots":knots}]}})).unwrap();
+        if density != 100 {
+            app.run("layer.vectorMask.edit", json!({"layer":id.0,"density":density})).unwrap();
+        }
+        app.run("layer.select", json!({"layer":red.0})).unwrap();
+        let ctx = app.ctx().clone();
+        crate::menus::invoke(&mut app, &ctx, "edit.freeTransform", json!({})).unwrap();
+        for step in ["start", "half", "restore"] {
+            if step != "start" {
+                edit_above_red(&mut app, red, json!({"layer":id.0,"opacity":if step=="half"{0.5}else{1.}}));
+            }
+            let d = &app.session.active().unwrap().doc;
+            let adj = d.layer(id).unwrap();
+            let v = adj.vector_mask.as_ref().unwrap();
+            let m = adj.mask.as_ref().unwrap();
+            assert!(v.enabled && v.path.inverted && m.enabled && m.density == 1. && v.feather == 0.);
+            assert!((v.density - density as f32 / 100.).abs() < f32::EPSILON);
+            let sub = &v.path.subpaths[0];
+            assert!(sub.closed && sub.knots.len() == 4);
+            for (point, [x, y]) in sub.knots.iter().zip(knots) {
+                assert_eq!([point.anchor.x, point.anchor.y], [x as f64, y as f64]);
+            }
+            for y in 0..16 {
+                for x in 0..16 {
+                    assert_eq!(m.value(x, y), if (4..12).contains(&x) && (4..12).contains(&y) { 1. } else { 0. });
+                }
+            }
+            let direct = photocraft_compose::flatten(d).to_rgba8();
+            let expected = direct.pixels.as_chunks::<4>().0;
+            assert_ne!(expected[0], expected[8 * 16 + 8]);
+            for a in [&*app, &*transform_red((**d).clone(), red)] {
+                assert!(styled_on_canvas(a) == expected, "origin={f} density={density} {step}");
+            }
+        }
+    }
+}
+
+#[test]
 fn adjustment_group_follows_strength_while_the_raster_moves() {
     let canvas = |app: &PhotocraftApp| photocraft_compose::flatten(&app.session.active().unwrap().doc).to_rgba8().pixels;
     // The tiny opacity change switches mask coverage without visibly dimming the interior.

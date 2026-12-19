@@ -859,8 +859,7 @@ impl AdjustmentMasks {
 /// soft coverage once per edit. A hard vector can be evaluated just where
 /// the styled frame samples it, without retaining a canvas-sized result.
 pub(super) fn prepare_clip_masks(l: &mut photocraft_doc::Layer, canvas: photocraft_geom::Rect) {
-    let hard = l.vector_mask.as_ref().is_some_and(|m| m.enabled && m.feather == 0.) && l.mask.as_ref().is_none_or(|m| !m.enabled || m.feather == 0.);
-    if !hard {
+    if !super::clip::defer_hard_mask(l, canvas) {
         if let Some(surface) = photocraft_compose::masks::combined_mask(l, canvas) {
             l.mask = Some(photocraft_doc::LayerMask { surface, ..photocraft_doc::LayerMask::reveal_all() });
         }
