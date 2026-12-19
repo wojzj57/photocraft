@@ -261,6 +261,292 @@ fn a_paint_hint_preserves_nested_group_coverage_even_after_an_unbounded_step() {
     }
 }
 
+fn overlay_chain(width: u32) -> Document {
+    use photocraft_color::{BlendMode, ColorMode, SampleType};
+    use photocraft_geom::Size;
+
+    let mut chain = Document::new("chain", Size::new(width, 1), ColorMode::Rgb, SampleType::U8);
+    for (gray, alpha, opacity, mode) in [(51, 255, 255, BlendMode::Normal), (28, 255, 222, BlendMode::Normal), (255, 70, 255, BlendMode::Overlay)] {
+        let mut layer = Layer::raster("layer", PixelFormat::RGBA8);
+        let v = gray as f32 / 255.0;
+        layer.surface_mut().unwrap().fill_rect(chain.bounds(), &[v, v, v, alpha as f32 / 255.0]);
+        layer.opacity = opacity as f32 / 255.0;
+        layer.blend = mode;
+        chain.layers.push(layer);
+    }
+    chain
+}
+
+#[test]
+fn identity_shadow_keeps_unpainted_neighbors_through_undo_and_redo() {
+    use photocraft_color::{BlendMode, Color};
+    use photocraft_compose::{PrefixCache, render, render_cached};
+    use photocraft_doc::{Effect, FxCommon, LayerMask};
+
+    // The last split also rounds to zero dilation and a single blur tap.
+    for (size, spread) in [(0.0, 0.0), (1.0, 0.0), (1.25, 0.25)] {
+        let mut d = overlay_chain(1537);
+        let clear = render(&d, Rect::new(597, 0, 604, 1));
+        let mut mark = Layer::raster("shadow", PixelFormat::RGBA8);
+        let id = mark.id;
+        mark.surface_mut().unwrap().write_pixel(0, 0, &[1.0; 4]);
+        let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+        shadow.size = size;
+        shadow.spread = spread;
+        shadow.distance = 600.0;
+        shadow.use_global_light = false;
+        shadow.angle = 180.0;
+        mark.effects.items.push(Effect::ColorOverlay { common: FxCommon::new(BlendMode::Dissolve, 1.0), color: Color::WHITE });
+        mark.effects.items.push(Effect::DropShadow(shadow));
+        // Hide the only projected tap. Growing the map must leave the entire gap alone.
+        let mut mask = LayerMask::reveal_all();
+        mask.surface.write_pixel(600, 0, &[0.0]);
+        mark.mask = Some(mask);
+        mark.advanced.layer_mask_hides_effects = true;
+        d.layers.push(mark);
+        let mut s = crate::session();
+        s.add_document(d, None);
+        let cache = PrefixCache::default();
+        let mut prev = doc(&s);
+        let bounds = prev.bounds();
+        let mut displayed = render_cached(&prev, bounds, &cache);
+        assert_eq!(displayed, render(&prev, bounds));
+        assert_eq!(displayed.px[597..=603], clear.px);
+        let mut check = |s: &Session| {
+            let next = doc(s);
+            let dirty = step_damage(&prev, &next).unwrap();
+            assert_eq!(damage(s), Some(dirty));
+            // Growing or shrinking the shadow map invalidates its full span, even under the mask.
+            assert_eq!(dirty, bounds);
+            let full = render(&next, bounds);
+            assert_eq!(full.px[597..=603], clear.px, "size={size}, {dirty:?}");
+            for x in 597..=603 {
+                assert_eq!(full.px[x as usize], render(&next, Rect::new(x, 0, x + 1, 1)).px[0]);
+            }
+            let patch = render_cached(&next, dirty, &cache);
+            displayed.px[dirty.x0 as usize..dirty.x1 as usize].copy_from_slice(&patch.px);
+            assert_eq!(displayed, full);
+            assert_eq!(render_cached(&next, bounds, &cache), full);
+            // The full-row patch has already warmed the tiles around the projection.
+            let hits = cache.hits();
+            assert_eq!(render_cached(&next, bounds, &cache), full);
+            assert!(cache.hits() > hits);
+            prev = next;
+        };
+        paint(&mut s, id, Rect::new(1536, 0, 1537, 1), [1.0; 4]);
+        check(&s);
+        assert!(s.undo());
+        check(&s);
+        assert!(s.redo());
+        check(&s);
+    }
+}
+
+#[test]
+fn rgb8_local_edits_preserve_pixels_outside_step_damage() {
+    use photocraft_color::Color;
+    use photocraft_compose::{PrefixCache, render, render_cached, render_tiled};
+    use photocraft_doc::{Adjustment, BlendMode, Effect, FxCommon, SmartObject, SmartSource};
+    use photocraft_geom::{Affine, Size};
+
+    let chain = overlay_chain(520);
+    let invert = || Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert));
+    let check_at = |before: &Document, after: &Document, untouched: Option<i32>| {
+        let probe = if before.bounds().width() > 800 { 800 } else { 300 };
+        let cache = PrefixCache::default();
+        for (a, b) in [(before, after), (after, before)] {
+            let damage = step_damage(a, b).unwrap();
+            let full = render(b, b.bounds());
+            if let Some(x) = untouched {
+                assert!(!damage.contains(x, 0), "damage={damage:?}");
+                assert!(!damage.contains(probe, 0));
+            } else {
+                // A second distant dot changes the map domain, but not these two gap pixels.
+                assert_eq!(damage, b.bounds());
+                let old = render(a, a.bounds());
+                for x in [300, 800] {
+                    assert_eq!(old.px[x].map(f32::to_bits), full.px[x].map(f32::to_bits), "x={x}");
+                }
+            }
+            let mut displayed = render_cached(a, a.bounds(), &cache);
+            if !damage.is_empty() {
+                let patch = render_cached(b, damage, &cache);
+                displayed.px[damage.x0 as usize..damage.x1 as usize].copy_from_slice(&patch.px);
+            }
+            assert_eq!(full, render_tiled(b, b.bounds(), 520));
+            assert_eq!(full, render_cached(b, b.bounds(), &cache));
+            assert_eq!(full.px[300], render(b, Rect::new(300, 0, 301, 1)).px[0]);
+            if probe != 300 {
+                assert_eq!(full.px[probe as usize], render(b, Rect::new(probe, 0, probe + 1, 1)).px[0]);
+            }
+            for (x, (p, q)) in displayed.px.iter().zip(&full.px).enumerate() {
+                assert_eq!(p.map(f32::to_bits), q.map(f32::to_bits), "x={x}, damage={damage:?}");
+            }
+        }
+    };
+    let check = |a: &Document, b: &Document| check_at(a, b, Some(300));
+    let mut adjusted = chain.clone();
+    adjusted.layers.push(Layer::group("through", vec![invert()]));
+    let mut hidden = adjusted.clone();
+    let mut clip = Layer::raster("hidden", PixelFormat::RGBA8);
+    clip.visible = false;
+    clip.clipped = true;
+    hidden.layers.push(clip);
+    check(&adjusted, &hidden);
+    let mut wrapped = chain.clone();
+    let children = std::mem::take(&mut *wrapped.layers);
+    wrapped.layers.push(Layer::group("through", children));
+    let mut clipped = wrapped.clone();
+    clipped.layers.push(hidden.layers.pop().unwrap());
+    check(&wrapped, &clipped);
+    clipped.layers.last_mut().unwrap().visible = true;
+    check(&wrapped, &clipped);
+    clipped.layers.last_mut().unwrap().surface_mut().unwrap().write_pixel(519, 0, &[0.0, 0.0, 0.0, 1.0]);
+    check(&wrapped, &clipped);
+    let mut off = clipped.clone();
+    off.layers.last_mut().unwrap().visible = false;
+    check(&off, &clipped);
+
+    let visibility = |doc: &Document, index: usize| {
+        let mut off = doc.clone();
+        off.layers[index].visible = false;
+        let probe = if doc.bounds().width() > 800 { 800 } else { 300 };
+        check_at(&off, doc, Some(probe));
+    };
+
+    let mut sparse = chain.clone();
+    let mut dot = Layer::raster("dot", PixelFormat::RGBA8);
+    dot.surface_mut().unwrap().write_pixel(519, 0, &[1.0; 4]);
+    let mut group = Layer::group("masked", vec![dot]);
+    let mut mask = photocraft_doc::LayerMask::reveal_all();
+    for x in 0..256 {
+        mask.surface.write_pixel(x, 0, &[x as f32 / 255.0]);
+    }
+    mask.surface.write_pixel(300, 0, &[128.0 / 255.0]);
+    group.mask = Some(mask);
+    sparse.layers.insert(1, group);
+    visibility(&sparse, 1);
+    let effects = [
+        (BlendMode::Normal, false, false),
+        (BlendMode::Normal, true, false),
+        (BlendMode::Dissolve, false, false),
+        (BlendMode::Normal, false, true),
+        (BlendMode::Dissolve, false, true),
+    ];
+    for (mode, interior, grouped) in effects {
+        let mut styled = chain.clone();
+        let mut mark = Layer::raster("mark", PixelFormat::RGBA8);
+        mark.surface_mut().unwrap().write_pixel(0, 0, &[1.0; 4]);
+        let id = mark.id;
+        if grouped {
+            mark = Layer::group("styled", vec![mark]);
+            mark.blend = BlendMode::Normal;
+            if mode == BlendMode::Dissolve {
+                mark.children_mut().unwrap().push(invert());
+            }
+        }
+        mark.effects.items.push(Effect::ColorOverlay { common: FxCommon::new(mode, 1.0), color: Color::BLACK });
+        mark.advanced.blend_interior = interior;
+        styled.layers.push(mark);
+        let mut painted = styled.clone();
+        painted.layer_mut(id).unwrap().surface_mut().unwrap().write_pixel(519, 0, &[1.0; 4]);
+        check(&styled, &painted);
+    }
+
+    for (end, distance) in [(519, 0.0), (1536, 600.0)] {
+        let mut doc = chain.clone();
+        if end > 519 {
+            doc.size = Size::new(end as u32 + 1, 1);
+            let bounds = doc.bounds();
+            for l in doc.layers.iter_mut() {
+                let s = l.surface_mut().unwrap();
+                let v = s.rgba(0, 0);
+                s.fill_rect(bounds, &v);
+            }
+        }
+        let mut mark = Layer::raster("shadow", PixelFormat::RGBA8);
+        mark.surface_mut().unwrap().write_pixel(0, 0, &[1.0; 4]);
+        let mut shadow = Effect::default_drop_shadow();
+        if let Effect::DropShadow(s) = &mut shadow {
+            s.size = 0.0;
+            s.distance = distance;
+            s.use_global_light = false;
+            s.angle = 180.0;
+            if distance == 0.0 {
+                let points =
+                    [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)].into_iter().map(|(input, output)| photocraft_doc::adjust::CurvePoint { input, output }).collect();
+                s.contour = photocraft_doc::Contour::Custom { name: String::new(), points, corners: vec![true; 3] };
+            }
+        }
+        mark.effects.items.push(Effect::ColorOverlay { common: FxCommon::new(BlendMode::Dissolve, 1.0), color: Color::WHITE });
+        mark.effects.items.push(shadow);
+        if distance > 0.0 {
+            let mut shifted = doc.clone();
+            let mut lone = mark.clone();
+            lone.surface_mut().unwrap().write_pixel(0, 0, &[0.0; 4]);
+            lone.surface_mut().unwrap().write_pixel(200, 0, &[1.0; 4]);
+            shifted.layers.push(lone);
+            visibility(&shifted, 3);
+            // A projection beyond the map apron can itself appear when the
+            // map grows. Hide that ink to isolate the unchanged gap.
+            let mut mask = photocraft_doc::LayerMask::reveal_all();
+            mask.surface.write_pixel(distance as i32, 0, &[0.0]);
+            mark.mask = Some(mask);
+            mark.advanced.layer_mask_hides_effects = true;
+        }
+        doc.layers.push(mark);
+        let mut both = doc.clone();
+        both.layers.last_mut().unwrap().surface_mut().unwrap().write_pixel(end, 0, &[1.0; 4]);
+        check_at(&doc, &both, (distance == 0.0).then_some(300));
+    }
+    let clips = [(false, 1.0, PixelFormat::RGBA8), (false, 0.5, PixelFormat::RGBA8), (true, 0.5, PixelFormat::RGBA8), (false, 1.0, PixelFormat::RGBA16)];
+    for (smart, opacity, format) in clips {
+        let mut chain = chain.clone();
+        if smart {
+            let base = chain.layers.last_mut().unwrap();
+            base.content = LayerContent::Smart(SmartObject::new(SmartSource::Linked { path: "source".into() }, Affine::IDENTITY, base.surface().cloned()));
+        }
+        let mut clipped = chain.clone();
+        let mut empty = Layer::raster("empty", format);
+        empty.clipped = true;
+        empty.opacity = opacity;
+        clipped.layers.push(empty);
+        check(&chain, &clipped);
+        let mut painted = clipped.clone();
+        painted.layers.last_mut().unwrap().surface_mut().unwrap().write_pixel(519, 0, &[0.0, 0.0, 0.0, 1.0]);
+        assert_ne!(render(&clipped, clipped.bounds()).px[519], render(&painted, painted.bounds()).px[519]);
+        let mut hidden = painted.clone();
+        hidden.layers.last_mut().unwrap().visible = false;
+        check(&clipped, &painted);
+        check(&hidden, &painted);
+        if smart {
+            let mut child = painted.layers.pop().unwrap();
+            child.clipped = false;
+            child.opacity = 1.0;
+            let mut group = Layer::group("clip", vec![child]);
+            group.blend = BlendMode::Normal;
+            group.clipped = true;
+            painted.layers.push(group);
+            let mut hidden = painted.clone();
+            hidden.layers.last_mut().unwrap().visible = false;
+            check(&hidden, &painted);
+            assert_ne!(render(&hidden, hidden.bounds()).px[519], render(&painted, painted.bounds()).px[519]);
+            let mut interior = painted.clone();
+            interior.layers.last_mut().unwrap().advanced.blend_interior = true;
+            check(&painted, &interior);
+            let mut adjusted = painted.clone();
+            adjusted.layers.last_mut().unwrap().children_mut().unwrap().push(invert());
+            let mut off = adjusted.clone();
+            off.layers.last_mut().unwrap().children_mut().unwrap()[1].visible = false;
+            check(&off, &adjusted);
+            let mut both = painted.clone();
+            let child = &mut both.layers.last_mut().unwrap().children_mut().unwrap()[0];
+            child.surface_mut().unwrap().write_pixel(0, 0, &[0.0, 0.0, 0.0, 1.0]);
+            check(&painted, &both);
+        }
+    }
+}
+
 /// The tiles `r` overlaps, as one rect.
 fn tiles_of(r: Rect) -> Rect {
     let down = |v: i32| v.div_euclid(TILE_SIZE) * TILE_SIZE;

@@ -1,10 +1,32 @@
 //! Sampling at document coordinates, before any GPU upload conversions.
 
 use cache::FORMAT;
+use photocraft_doc::{Layer, LayerContent};
 use photocraft_geom::Rect;
 use photocraft_raster::Surface;
 
 pub mod cache;
+
+/// Masks applied after both the source and its effects have been drawn.
+pub fn hides_effects(layer: &Layer) -> bool {
+    let a = &layer.advanced;
+    crate::policy::has_effects(layer)
+        && ((a.layer_mask_hides_effects && layer.mask.as_ref().is_some_and(|m| m.enabled))
+            || (a.vector_mask_hides_effects && layer.vector_mask.as_ref().is_some_and(|m| m.enabled)))
+}
+
+/// Use the same mask inputs for the final mix and its support query.
+pub fn hiding(layer: &Layer) -> Option<Layer> {
+    if !hides_effects(layer) {
+        return None;
+    }
+    let a = &layer.advanced;
+    let mut only = Layer::new(layer.name.clone(), LayerContent::Raster(photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA32F)));
+    only.id = layer.id;
+    only.mask = layer.mask.clone().filter(|_| a.layer_mask_hides_effects);
+    only.vector_mask = layer.vector_mask.clone().filter(|_| a.vector_mask_hides_effects);
+    Some(only)
+}
 
 /// The effective pixel and vector mask, using a canvas-wide surface for feathered edges.
 pub fn sample(

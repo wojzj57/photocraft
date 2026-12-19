@@ -9,10 +9,13 @@ use photocraft_raster::Surface;
 
 /// Check the layer and its context. Path validation belongs in the geometry cache.
 pub fn candidate(layer: &Layer, native_rgb8: bool, clipped_above: bool) -> Option<&VectorMask> {
+    hard_group(layer, native_rgb8).filter(|_| !clipped_above)
+}
+
+fn hard_group(layer: &Layer, native_rgb8: bool) -> Option<&VectorMask> {
     let vm = layer.vector_mask.as_ref()?;
     let LayerContent::Group(group) = &layer.content else { return None };
     (native_rgb8
-        && !clipped_above
         && vm.enabled
         && vm.density == 1.0
         && vm.feather == 0.0
@@ -29,6 +32,29 @@ pub fn candidate(layer: &Layer, native_rgb8: bool, clipped_above: bool) -> Optio
         && layer.advanced.is_default()
         && layer.blend_if.is_default())
     .then_some(vm)
+}
+
+/// Keep the path proof separate from the sampler. A clipping base always
+/// uses general coverage, which may or may not equal an exact mask byte.
+pub struct GroupMask {
+    pub values: Option<Vec<f32>>,
+    pub hard_rectangle: bool,
+}
+
+pub fn sample_group<R: std::borrow::Borrow<Rectangles>>(
+    layer: &Layer,
+    native_rgb8: bool,
+    clipped_above: bool,
+    rect: Rect,
+    geometry: impl FnOnce(&VectorMask) -> Option<R>,
+    general: impl FnOnce() -> Option<Vec<f32>>,
+) -> GroupMask {
+    let geometry = hard_group(layer, native_rgb8).and_then(geometry);
+    let values = match &geometry {
+        Some(rs) if !clipped_above => Some(rs.borrow().render(rect)),
+        _ => general(),
+    };
+    GroupMask { values, hard_rectangle: geometry.is_some() }
 }
 
 /// Clipping runs follow the base in its own sibling list, even inside a group.

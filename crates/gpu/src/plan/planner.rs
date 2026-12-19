@@ -10,6 +10,7 @@ use photocraft_doc::Knockout;
 use super::{Adjustment, BlendMode, Effect, Fill, FxPaint, Glow, Layer, LayerContent, LayerId, Plan, Rect, Slot, Surface, bounds, has_effects};
 
 pub(super) struct Planner<'a> {
+    pub(super) steps: crate::rgb8::Steps,
     passes: Vec<Pass<'a>>,
     free: Vec<Slot>,
     refs: Vec<u32>,
@@ -294,6 +295,7 @@ fn check_effect_gradients(items: &[&Effect]) -> Result<(), Unsupported> {
 impl<'a> Planner<'a> {
     pub(super) fn new(cx: DocCtx<'a>) -> Self {
         Planner {
+            steps: Default::default(),
             passes: Vec::new(),
             free: Vec::new(),
             refs: Vec::new(),
@@ -425,7 +427,13 @@ impl<'a> Planner<'a> {
         }
         let doc = self.cx.doc;
         match doc.layers.first().filter(|l| l.visible && photocraft_compose::advanced::is_background(l)) {
-            Some(bg) => self.in_scope(Scope::ROOT, |s| s.layer(bg, &[], target, None)),
+            Some(bg) => {
+                // A knockout's background is a separate projection.
+                let saved = std::mem::take(&mut self.steps);
+                let result = self.in_scope(Scope::ROOT, |s| s.layer(bg, &[], target, None));
+                self.steps = saved;
+                result
+            }
             None => Ok(target),
         }
     }
@@ -832,15 +840,8 @@ impl<'a> Planner<'a> {
         // Below 100% fill a pass-through group renders isolated (as the CPU compositor does), and
         // so does one that is the base of a clipping group and holds an adjustment layer, or one
         // with Blend If (#9554).
-        let clip_base_adjusts = !visible_clipped.is_empty()
-            && matches!(&layer.content, LayerContent::Group(g) if g.children.iter().any(|c| c.visible && matches!(c.content, LayerContent::Adjustment(_))));
         if let LayerContent::Group(g) = &layer.content
-            && layer.frame.is_none()
-            && layer.blend == BlendMode::PassThrough
-            && layer.fill_opacity >= 1.0
-            && !has_effects(layer)
-            && !clip_base_adjusts
-            && !photocraft_compose::blend_if_active(layer, self.cx.mode)
+            && photocraft_rgb8::policy::passes_through(layer, clipped, photocraft_compose::blend_if_active(layer, self.cx.mode))
         {
             let before = self.retain(backdrop);
             let scope = self.scope.pass_through();
@@ -991,6 +992,9 @@ impl<'a> Planner<'a> {
         }
         p.extra[3] = photocraft_compose::text_gamma(layer);
         p.clip = clip;
+        if !self.scope.isolated && photocraft_rgb8::policy::qualifies_static(layer, self.cx.depth, self.cx.mode) {
+            self.steps.passes.insert(std::ptr::from_ref(layer), self.passes.len());
+        }
         let merged = self.emit(p);
         match clip {
             Some(clip) => Ok(self.write_back(backdrop, merged, clip)),

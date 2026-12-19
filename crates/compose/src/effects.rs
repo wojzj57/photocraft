@@ -65,7 +65,7 @@ use paint::{glow_map, lut_at, noise, offset, shadow_map};
 
 /// `true` if the layer has at least one enabled effect and the master switch is on.
 pub fn has_effects(layer: &Layer) -> bool {
-    layer.effects.enabled && layer.effects.items.iter().any(Effect::enabled)
+    photocraft_rgb8::policy::has_effects(layer)
 }
 
 /// Whether an enabled effect is laid out over the layer's frame ([`crate::effects_frame`]), so

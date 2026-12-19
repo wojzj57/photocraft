@@ -14,7 +14,7 @@ struct Op {
     mode: i32,
     kind: i32,
     flags: u32,
-    _pad0: u32,
+    rgb8: u32,
     opacity: f32,
     mask_density: f32,
     mask_default: f32,
@@ -967,8 +967,58 @@ fn fs_mask(in: VOut) -> @location(0) vec4<f32> {
     return c;
 }
 
+// One bit per actual blend in a run. The host proves the backdrop
+// independently of the precision of the accumulator texture.
+fn rgb8_enabled(d: vec2<i32>, index: u32) -> bool {
+    var bits = op.rgb8;
+    if ((bits & 16u) != 0u) {
+        let xy = d - op.map_origin;
+        if (!inside(xy, op.map_size)) { return false; }
+        let packed = textureLoad(pat_tex, vec2(xy.x / 2, xy.y), 0).r;
+        bits = u32(packed * 255.0 + 0.5) >> (4u * (u32(xy.x) & 1u));
+    }
+    return (bits & (1u << index)) != 0u;
+}
+
+fn rgb8_q(n: i32) -> i32 { return (2 * n + 255) / 510; }
+
+// Q(255 * D(b/255)). The cubic has denominator 255^2; for the
+// square root compare the integer radicand with the half-step.
+fn rgb8_curve(b: i32) -> i32 {
+    if (b < 64) {
+        return (((16 * b - 3060) * b + 260100) * b + 32512) / 65025;
+    }
+    let n = b * 255;
+    let r = i32(sqrt(f32(n)));
+    return r + select(0, 1, n > r * (r + 1));
+}
+
+fn rgb8_channel(mode: i32, b: i32, s: i32, c: i32) -> f32 {
+    var q = s;
+    if (mode == 13) { // Overlay
+        if (b < 128) { q = rgb8_q(2 * b * s); }
+        else { q = rgb8_q(65025 - 2 * (255 - b) * (255 - s)); }
+    } else if (mode == 14) { // Soft Light
+        if (s < 128) { q = rgb8_q(255 * b + (b - rgb8_q(b * b)) * (2 * s - 255)); }
+        else { q = rgb8_q(255 * b + (rgb8_curve(b) - b) * (2 * s - 256)); }
+    } else if (mode == 21) { // Exclusion
+        q = b + s - 2 * rgb8_q(b * s);
+    }
+    return f32(rgb8_q(b * (255 - c) + q * c)) / 255.0;
+}
+
+// Source alpha already includes its user mask, also for a clipping base.
+fn rgb8_blend(mode: i32, dst: vec4<f32>, src: vec4<f32>, opacity: f32) -> vec4<f32> {
+    let b = vec3<i32>(dst.rgb * 255.0 + vec3(0.5));
+    let s = vec4<i32>(src * 255.0 + vec4(0.5));
+    let c = rgb8_q(s.a * i32(opacity * 255.0 + 0.5));
+    return vec4(rgb8_channel(mode, b.r, s.r, c), rgb8_channel(mode, b.g, s.g, c),
+                rgb8_channel(mode, b.b, s.b, c), 1.0);
+}
+
 // blend_into(backdrop = b, src = s, mode, opacity) at chunk pixel p, including Dissolve.
 fn blend_px(p: vec2<i32>, b: vec4<f32>, src: vec4<f32>) -> vec4<f32> {
+    if (rgb8_enabled(doc_px(p), 0u)) { return rgb8_blend(op.mode, b, src, op.opacity); }
     var s = src;
     var fill = op.fill;
     if ((op.flags & F_SHAPELESS) != 0u) {
@@ -1027,6 +1077,7 @@ fn batch_texel(t: i32, d: vec2<i32>, geo: vec4<f32>, color: vec4<f32>, prm: vec4
 // One extra layer of fs_layerbatch (see batch_texel) blended onto b at document pixel d.
 fn batch_layer(t: i32, d: vec2<i32>, b: vec4<f32>, geo: vec4<f32>, color: vec4<f32>, prm: vec4<f32>) -> vec4<f32> {
     let s = batch_texel(t, d, geo, color, prm);
+    if (rgb8_enabled(d, u32(t + 1))) { return rgb8_blend(i32(prm.z), b, s, prm.x); }
     if (s.a <= 0.0) { return b; }
     return composite_fill(i32(prm.z), b, s, prm.x, prm.y, false);
 }
@@ -1034,6 +1085,7 @@ fn batch_layer(t: i32, d: vec2<i32>, b: vec4<f32>, geo: vec4<f32>, color: vec4<f
 // batch_layer of a Normal layer outside Lab documents.
 fn batch_layer_normal(t: i32, d: vec2<i32>, b: vec4<f32>, geo: vec4<f32>, color: vec4<f32>, prm: vec4<f32>) -> vec4<f32> {
     let s = batch_texel(t, d, geo, color, prm);
+    if (rgb8_enabled(d, u32(t + 1))) { return rgb8_blend(M_NORMAL, b, s, prm.x); }
     if (s.a <= 0.0) { return b; }
     return composite_normal_fill(b, s, prm.x, prm.y);
 }
@@ -1061,7 +1113,8 @@ fn fs_layerbatch_normal(in: VOut) -> @location(0) vec4<f32> {
     var s = layer_texel(d);
     s.a = s.a * mask_value(d);
     var b = textureLoad(tex_a, p, 0);
-    if (s.a > 0.0) { b = composite_normal_fill(b, s, op.opacity, op.fill); }
+    if (rgb8_enabled(d, 0u)) { b = rgb8_blend(M_NORMAL, b, s, op.opacity); }
+    else if (s.a > 0.0) { b = composite_normal_fill(b, s, op.opacity, op.fill); }
     if (op.kind >= 1) { b = batch_layer_normal(0, d, b, op.p0, op.p1, op.p2); }
     if (op.kind >= 2) { b = batch_layer_normal(1, d, b, op.p3, op.q0, op.q1); }
     if (op.kind >= 3) { b = batch_layer_normal(2, d, b, op.q2, op.q3, op.q4); }
@@ -1201,6 +1254,8 @@ fn fs_lerp(in: VOut) -> @location(0) vec4<f32> {
         if (alpha <= 0.0) { return vec4(0.0); }
         return vec4(clamp((a.rgb * a.a + (b.rgb * b.a - a.rgb * a.a) * k) / alpha, vec3(0.0), vec3(1.0)), alpha);
     }
+    // Keep the same identity as the CPU's full-strength masked group.
+    if ((op.flags & F_EIGHT_BIT) != 0u && op.opacity == 1.0 && a.a == 1.0 && all(a == b)) { return a; }
     let k = op.opacity * mask_value(doc_px(p));
     let wa = a.a * (1.0 - k);
     let wb = b.a * k;

@@ -47,7 +47,9 @@ pub(crate) fn render_content_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx:
     let mut buf = match &layer.content {
         LayerContent::Group(g) => {
             let mut b = alloc.filled(rect, [0.0; 4])?;
-            super::composite::composite_stack_at_with(&g.children, &mut b, cx, super::advanced::Scope::ISOLATED, alloc)?;
+            // An isolated group renders its children on transparency and blends the group result
+            // later: outside the RGB8 byte model.
+            super::rgb8::disabled(|| super::composite::composite_stack_at_with(&g.children, &mut b, cx, super::advanced::Scope::ISOLATED, alloc))?;
             b
         }
         LayerContent::Fill(original) => {

@@ -287,10 +287,7 @@ pub(crate) fn composite_clipped_individually_with<A: BufferAlloc>(
 /// Whether a mask of `layer` hides its effects instead of shaping them (Layer / Vector Mask
 /// Hides Effects on an enabled mask of a layer with effects).
 pub fn hides_effects(layer: &Layer) -> bool {
-    let a = &layer.advanced;
-    effects::has_effects(layer)
-        && ((a.layer_mask_hides_effects && layer.mask.as_ref().is_some_and(|m| m.enabled))
-            || (a.vector_mask_hides_effects && layer.vector_mask.as_ref().is_some_and(|m| m.enabled)))
+    photocraft_rgb8::masks::hides_effects(layer)
 }
 
 /// The layer whose content and effect maps are composited: `layer` itself, or (when a mask hides
@@ -312,14 +309,7 @@ pub fn effects_source(layer: &Layer) -> Cow<'_, Layer> {
 
 /// The masks that hide `layer`'s effects over `rect` (row-major; `None` when none do).
 pub(crate) fn hiding_mask(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Vec<f32>> {
-    if !hides_effects(layer) {
-        return None;
-    }
-    let a = &layer.advanced;
-    let mut only = Layer::new(layer.name.clone(), LayerContent::Raster(photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA32F)));
-    only.id = layer.id;
-    only.mask = layer.mask.clone().filter(|_| a.layer_mask_hides_effects);
-    only.vector_mask = layer.vector_mask.clone().filter(|_| a.vector_mask_hides_effects);
+    let only = photocraft_rgb8::masks::hiding(layer)?;
     mask_vals(&only, rect, cx)
 }
 

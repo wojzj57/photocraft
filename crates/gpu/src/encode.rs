@@ -133,7 +133,7 @@ impl Compositor {
     ) -> Result<Stats, Unsupported> {
         let canvas = doc.bounds();
         let region = region.intersect(&canvas);
-        let plan = plan(doc)?;
+        let (plan, steps) = plan::with_steps(doc)?;
         self.check_accumulation(&plan)?;
         self.check_fx(doc, &plan)?;
         self.pattern_space = photocraft_compose::pattern::PatternSpace::of(doc);
@@ -143,12 +143,18 @@ impl Compositor {
             return Ok(stats);
         }
         let page = self.page;
+        let side = steps.side(page);
         let mut cells = grid_rects(region, page);
         // Check every actual page cell before uploads, submissions or sink output. A later
         // cell can need more chunk records than the first; a failure must leave the device healthy.
         let buffer_limit = device.limits().max_buffer_size;
         for part in &cells {
             uniform_buffer_len(grid_rect_count(*part, self.chunk)?, plan.passes.len(), buffer_limit)?;
+        }
+        let mut runs = batch_runs(&plan);
+        if !flush {
+            let remaining = super::paging::after_uniforms(region, side, self.chunk, plan.passes.len(), FLUSH_BYTES)?;
+            super::rgb8::check_uploads(doc, &steps, &runs, region, side, remaining)?;
         }
         if self.frame == 0 {
             // The first submission after device creation is dropped on some drivers (RADV),
@@ -167,11 +173,14 @@ impl Compositor {
         // Runs of plain layers drawn as one pass each (`fs_layerbatch`). The grouping is the same
         // for every render of this plan, so a layer's bits don't depend on the cache: renders
         // capture and resume only where a run starts.
-        let mut runs = batch_runs(&plan);
         let (checkpoint, suffix) = if flush {
             // The stack above shares the lower-stack allowance: zero switches both off.
             let enabled = self.prefix.budget() > 0;
-            let suffix = self.suffix.prepare(doc, &plan, &plan.checkpoints, enabled);
+            let suffix = self.suffix.prepare(doc, &plan, &plan.checkpoints, enabled).filter(|u| {
+                // Never split the uncached run to try a suffix which can
+                // become non-affine when the edited layer turns opaque.
+                !steps.passes.values().any(|&i| i >= u.at.pass_end) || run_starts(&runs).get(u.at.pass_end) == Some(&true)
+            });
             // Hiding the edited layer removes its passes, which regroups the runs above it: end
             // any run that would cross the cached boundary, so the executor can stop there.
             if let Some(u) = suffix {
@@ -211,7 +220,7 @@ impl Compositor {
         let mut last_submit: Option<wgpu::SubmissionIndex> = None;
         // Work recorded and bytes evicted since the last submit.
         let (mut work, mut freed) = (0u64, 0u64);
-        for part in cells {
+        for part in cells.into_iter().flat_map(|page| super::paging::grid_windows(page, side)) {
             self.stamp += 1;
             let cell = (part.x0.div_euclid(page as i32), part.y0.div_euclid(page as i32));
             let cr = cell_rect(cell, page);
@@ -227,7 +236,7 @@ impl Compositor {
             stats.chunks += chunks.len();
             work += part.width() as u64 * part.height() as u64 * plan.passes.len() as u64;
             let mut batch = flush.then_some(&mut last_submit);
-            self.run_cell(device, queue, encoder, doc.id, &plan, &runs, &paged, cell, &fr, &chunks, checkpoint, suffix, &mut stats, sink, &mut batch)?;
+            self.run_cell(device, queue, encoder, doc, &steps, &plan, &runs, &paged, cell, &fr, &chunks, checkpoint, suffix, &mut stats, sink, &mut batch)?;
             // The device was lost in a submit inside the cell: issue no more work.
             if let Some(f) = self.fault() {
                 return Err(Unsupported(f.to_string()));
@@ -261,7 +270,7 @@ impl Compositor {
                     return Err(Unsupported(f.to_string()));
                 }
                 let mut batch = Some(&mut last_submit);
-                self.run_cell(device, queue, encoder, doc.id, &plan, &runs, &paged, cell, &fr, &chunks, checkpoint, suffix, &mut stats, sink, &mut batch)?;
+                self.run_cell(device, queue, encoder, doc, &steps, &plan, &runs, &paged, cell, &fr, &chunks, checkpoint, suffix, &mut stats, sink, &mut batch)?;
                 if let Some(f) = self.fault() {
                     return Err(Unsupported(f.to_string()));
                 }

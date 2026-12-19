@@ -42,6 +42,10 @@ pub(crate) struct Prefix {
     /// Where renders capture: the highest useful checkpoint below the latest edit.
     checkpoint: Option<Checkpoint>,
     chunks: HashMap<Rect, Chunk>,
+    /// Optional first-layer snapshots share the same budget. A single
+    /// ordinary layer over transparency cannot round against a byte base.
+    floor: Option<Checkpoint>,
+    lower: HashMap<Rect, Chunk>,
     bytes: u64,
     budget: u64,
     step: i32,
@@ -49,7 +53,17 @@ pub(crate) struct Prefix {
 
 impl Default for Prefix {
     fn default() -> Self {
-        Self { context: None, layers: Vec::new(), checkpoint: None, chunks: HashMap::new(), bytes: 0, budget: MAX_BYTES, step: 512 }
+        Self {
+            context: None,
+            layers: Vec::new(),
+            checkpoint: None,
+            chunks: HashMap::new(),
+            floor: None,
+            lower: HashMap::new(),
+            bytes: 0,
+            budget: MAX_BYTES,
+            step: 512,
+        }
     }
 }
 
@@ -66,6 +80,8 @@ impl Prefix {
         self.layers.clear();
         self.checkpoint = None;
         self.chunks.clear();
+        self.lower.clear();
+        self.floor = None;
         self.bytes = 0;
     }
 
@@ -126,8 +142,24 @@ impl Prefix {
             .or_else(|| (layers.len() != self.layers.len()).then_some(layers.len().min(self.layers.len())));
         if same_context {
             let mut freed = 0u64;
+            // Keep a lower checkpoint for changes to the suffix alone.
+            // Editing the cached prefix itself follows the normal miss path.
+            self.lower.retain(|cell, c| {
+                let keep =
+                    checkpoints.contains(&c.checkpoint) && self.chunks.get(cell).is_some_and(|top| changed.is_none_or(|ch| top.checkpoint.layer_end <= ch));
+                if !keep {
+                    freed = freed.saturating_add(c.bytes);
+                }
+                keep
+            });
             self.chunks.retain(|_, c| {
-                let keep = changed.is_none_or(|ch| c.checkpoint.layer_end <= ch) && checkpoints.contains(&c.checkpoint);
+                let mut keep = changed.is_none_or(|ch| c.checkpoint.layer_end <= ch) && checkpoints.contains(&c.checkpoint);
+                if keep && changed.is_some() {
+                    // Validate before binding from this checkpoint. Discard
+                    // stale coverage also outside the current damage region.
+                    c.covered.retain(|&r| crate::rgb8::same_prefix(doc, &self.layers, c.checkpoint.layer_end, r));
+                    keep = !c.covered.is_empty();
+                }
                 if !keep {
                     freed = freed.saturating_add(c.bytes);
                 }
@@ -152,7 +184,21 @@ impl Prefix {
         self.context = Some(context);
         self.layers = layers;
         self.checkpoint = checkpoint;
+        self.floor = checkpoint.and_then(|cp| {
+            let first = checkpoints.first()?;
+            (doc.depth == photocraft_color::SampleType::U8
+                && doc.mode == photocraft_color::ColorMode::Rgb
+                && first.layer_end == 1
+                && first.pass_end < cp.pass_end
+                && !self.layers.first()?.is_group()
+                && self.layers[1..cp.layer_end].iter().any(|l| l.is_group() || photocraft_rgb8::policy::qualifies_static(l, doc.depth, doc.mode)))
+            .then_some(*first)
+        });
         checkpoint
+    }
+
+    pub(crate) fn floor(&self) -> Option<Checkpoint> {
+        self.floor
     }
 
     /// The checkpoint the cached pixels of `rect` hold, when every one of them is cached in its
@@ -164,9 +210,12 @@ impl Prefix {
     /// The whole chunk and the source offset that serve `rect`, when it is fully covered.
     fn covered_by(&self, rect: Rect) -> Option<(&Chunk, (i32, i32))> {
         let cell = cell_of(rect, self.step);
-        let chunk = self.chunks.get(&cell)?;
         let offset = (rect.x0 - cell.x0, rect.y0 - cell.y0);
-        chunk.covered.iter().any(|c| c.contains_rect(&rect)).then_some((chunk, offset))
+        [self.chunks.get(&cell), self.lower.get(&cell)]
+            .into_iter()
+            .flatten()
+            .find(|chunk| chunk.covered.iter().any(|c| c.contains_rect(&rect)))
+            .map(|chunk| (chunk, offset))
     }
 
     /// Copies the cached pixels of `rect` into `dst` (its accumulator slot). Only whole-chunk
@@ -206,8 +255,12 @@ impl Prefix {
         let cell = cell_of(rect, self.step);
         let bpp = if src.format() == wgpu::TextureFormat::Rgba32Float { 16 } else { 8 };
         let cell_bytes = u64::from(cell.width()).saturating_mul(u64::from(cell.height())).saturating_mul(bpp);
-        if !self.chunks.contains_key(&cell) {
-            if cell_bytes == 0 || cell_bytes > self.budget.saturating_sub(self.bytes).saturating_sub(reserved) {
+        let lower = self.floor == Some(checkpoint);
+        let reserve_main = lower && !self.chunks.contains_key(&cell);
+        let chunks = if lower { &mut self.lower } else { &mut self.chunks };
+        if !chunks.contains_key(&cell) {
+            let required = if reserve_main { cell_bytes.saturating_mul(2) } else { cell_bytes };
+            if cell_bytes == 0 || required > self.budget.saturating_sub(self.bytes).saturating_sub(reserved) {
                 return;
             }
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -221,9 +274,9 @@ impl Prefix {
                 view_formats: &[],
             });
             self.bytes = self.bytes.saturating_add(cell_bytes);
-            self.chunks.insert(cell, Chunk { tex, covered: Vec::new(), checkpoint, bytes: cell_bytes });
+            chunks.insert(cell, Chunk { tex, covered: Vec::new(), checkpoint, bytes: cell_bytes });
         }
-        let Some(chunk) = self.chunks.get_mut(&cell) else { return };
+        let Some(chunk) = chunks.get_mut(&cell) else { return };
         if chunk.checkpoint != checkpoint {
             // The render restored this chunk's old pixels earlier in the same encoder, so
             // overwriting them in place is ordered after that copy.

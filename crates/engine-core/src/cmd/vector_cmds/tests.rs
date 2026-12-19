@@ -1092,6 +1092,159 @@ fn rasterizing_a_nested_group_uses_its_own_clipping_run() {
     assert_ne!(corners[0], corners[1]);
 }
 
+fn rgb8_rectangle_stack(inside: bool, at: usize) -> (Document, LayerId, LayerId) {
+    use photocraft_color::{ColorMode, SampleType};
+    use photocraft_geom::Size;
+
+    let mut d = Document::new("edges", Size::new(9, 11), ColorMode::Rgb, SampleType::U8);
+    let bounds = d.bounds();
+    let layer = |gray: u8, alpha: u8| {
+        let mut l = Layer::raster("ink", d.pixel_format());
+        let c = f32::from(gray) / 255.0;
+        l.surface_mut().unwrap().fill_rect(bounds, &[c, c, c, f32::from(alpha) / 255.0]);
+        l
+    };
+    let mut normal = layer(28, 255);
+    normal.opacity = 222.0 / 255.0;
+    let mut overlay = layer(255, 70);
+    overlay.blend = BlendMode::Overlay;
+    let mut stack = vec![layer(51, 255), normal, overlay];
+    let mut group = Layer::group("window", if inside { stack.split_off(1) } else { vec![layer(255, 255)] });
+    let id = group.id;
+    group.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(3.99, 7.6), (9.0, 7.6), (9.0, 11.0), (3.99, 11.0)])])));
+    let mut hidden = layer(0, 0);
+    hidden.visible = false;
+    let sibling = hidden.id;
+    stack.insert(at, Layer::group("parent", vec![group, hidden]));
+    d.layers = stack.into();
+    (d, id, sibling)
+}
+
+#[test]
+fn rgb8_rectangle_clip_visibility_repaints_only_the_intersection() {
+    use crate::damage::step_damage;
+    use photocraft_compose::{PrefixCache, render, render_cached};
+
+    let point = Rect::new(5, 7, 6, 8);
+    let mut checks = Vec::new();
+    for dot in [None, Some(8), Some(5)] {
+        let (mut d, group, sibling) = rgb8_rectangle_stack(true, 1);
+        let bounds = d.bounds();
+        let clip = d.layer_mut(sibling).unwrap();
+        clip.clipped = true;
+        if let Some(x) = dot {
+            clip.surface_mut().unwrap().write_pixel(x, 7, &[0.0, 0.0, 0.0, 1.0]);
+        }
+        let mut s = crate::session();
+        s.add_document(d, None);
+        let cache = PrefixCache::default();
+        for visible in [true, false] {
+            let old = doc(&s).clone();
+            let mut displayed = render_cached(&old, bounds, &cache);
+            assert_eq!(displayed, render(&old, bounds));
+            let cmd = if visible { "layer.showLayers" } else { "layer.hideLayers" };
+            s.execute(cmd, json!({"layer": sibling.0})).unwrap();
+            let current = doc(&s);
+            assert_eq!(current.layer(sibling).unwrap().visible, visible);
+            let dirty = step_damage(&old, current).unwrap();
+            assert_eq!(s.active().unwrap().last_damage, Some(dirty));
+            let full = render(current, bounds);
+            let probe = full.get(5, 7);
+            assert_eq!(render(current, point).px[0], probe);
+            if !dirty.is_empty() {
+                let part = render_cached(current, dirty, &cache);
+                for y in dirty.y0..dirty.y1 {
+                    for x in dirty.x0..dirty.x1 {
+                        displayed.px[y as usize * bounds.width() as usize + x as usize] = part.get(x, y);
+                    }
+                }
+            }
+            assert_eq!(render_cached(current, bounds, &cache), full);
+            let vm = current.layer(group).unwrap().vector_mask.as_ref().unwrap();
+            assert_eq!(vector::vector_mask_values(vm, point), [102.0 / 255.0]);
+            s.execute("layer.rasterize.vectorMask", json!({"layer": group.0})).unwrap();
+            assert_eq!(doc(&s).layer(group).unwrap().mask.as_ref().unwrap().surface.sample_channel(5, 7, 0), 102.0 / 255.0);
+            let baked = render(doc(&s), point).px[0];
+            assert!(s.undo());
+            assert_eq!(render(doc(&s), point).px[0], probe);
+            let red = [displayed.get(5, 7), probe, baked].map(|p| (p[0] * 255.0).round() as u8);
+            let stale = displayed.px.iter().zip(&full.px).filter(|(p, q)| p != q).count();
+            eprintln!("dot={dot:?} visible={visible} dirty={dirty:?} patched/cold/baked={red:?} stale={stale}");
+            checks.push((dot, visible, dirty, red, stale));
+        }
+    }
+    for (dot, visible, dirty, [patched, cold, baked], stale) in checks {
+        assert_eq!(dirty, dot.map_or(Rect::EMPTY, |x| Rect::new(x, 7, x + 1, 8)));
+        assert_eq!(stale, 0, "dot={dot:?}, visible={visible}");
+        assert_eq!([patched, cold], [baked; 2]);
+        assert_eq!(cold, if visible && dot == Some(5) { 30 } else { 47 });
+    }
+}
+
+#[test]
+fn rgb8_rectangle_edges_survive_rasterization_and_undo() {
+    use photocraft_compose::{PrefixCache, render, render_cached, render_layer_in};
+
+    // The fractional edge tests rounding inside the group. A zero edge must both
+    // let the chain below it round and preserve the solid base for a chain above.
+    let mut results = Vec::new();
+    for (inside, at) in [(true, 1), (false, 3), (false, 1)] {
+        let (d, id, sibling) = rgb8_rectangle_stack(inside, at);
+        let bounds = d.bounds();
+        let mut s = crate::session();
+        s.add_document(d, None);
+        let cache = PrefixCache::default();
+        let (x, y) = if inside { (5, 7) } else { (3, 8) };
+        let point = Rect::new(x, y, x + 1, y + 1);
+        let sample = |d: &Document| {
+            let full = render(d, bounds);
+            assert_eq!(render(d, point).px[0], full.get(x, y));
+            assert_eq!(render_cached(d, bounds, &cache), full);
+            let hits = cache.hits();
+            assert_eq!(render_cached(d, bounds, &cache), full);
+            assert!(cache.hits() > hits);
+            (full.get(x, y)[0] * 255.0).round() as u8
+        };
+        for clipped in [false, true, false] {
+            s.edit("clip", |d, _| {
+                d.layer_mut(sibling).unwrap().clipped = clipped;
+                Ok(())
+            })
+            .unwrap();
+            let original = doc(&s);
+            let window = original.layer(id).unwrap();
+            let coverage = if clipped {
+                vector::vector_mask_values(window.vector_mask.as_ref().unwrap(), point)[0]
+            } else if inside {
+                102.0 / 255.0
+            } else {
+                0.0
+            };
+            if inside {
+                assert_eq!(coverage, 102.0 / 255.0);
+            } else {
+                assert_eq!(render_layer_in(original, window, point).px[0][3], coverage);
+                assert_eq!(coverage > 0.0, clipped);
+            }
+            let before = sample(original);
+            s.execute("layer.rasterize.vectorMask", json!({"layer": id.0})).unwrap();
+            let baked = doc(&s).layer(id).unwrap().mask.as_ref().unwrap().surface.sample_channel(x, y, 0);
+            assert_eq!(baked, (coverage * 255.0).round() / 255.0);
+            let after = sample(doc(&s));
+            assert!(s.undo());
+            assert!(doc(&s).layer(id).unwrap().vector_mask.is_some());
+            assert_eq!(sample(doc(&s)), before);
+            eprintln!("inside={inside}, at={at}, clipped={clipped}, coverage={coverage} -> {baked}, red={before} -> {after}");
+            if coverage == baked {
+                results.push(([before, after], if inside { 47 } else { 40 }));
+            }
+        }
+    }
+    for (pair, expected) in results {
+        assert_eq!(pair, [expected; 2]);
+    }
+}
+
 /// Hard rasterization preserves raw mask samples, settings and off-canvas pixels through undo.
 #[test]
 fn hard_vector_mask_rasterization_preserves_the_pixel_mask() {

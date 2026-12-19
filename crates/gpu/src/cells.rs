@@ -126,7 +126,8 @@ impl Compositor {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        doc: DocId,
+        doc: &super::Document,
+        steps: &super::rgb8::Steps,
         plan: &Plan<'_>,
         runs: &[usize],
         paged: &[bool],
@@ -152,7 +153,7 @@ impl Compositor {
         // considered at all.
         stats.pass_bindings += plan.passes.len().saturating_sub(first_pass);
         stats.passes_culled += live.iter().skip(first_pass).filter(|l| !**l).count();
-        let bound = self.bind_cell(device, queue, encoder, doc, plan, paged, cell, fr, first_pass, &live, stats);
+        let bound = self.bind_cell(device, queue, encoder, doc.id, plan, paged, cell, fr, first_pass, &live, stats);
         // A page couldn't be created: draw nothing with the pages missing (the caller ends the refresh).
         if self.layer_alloc.is_some() {
             return Ok(());
@@ -179,6 +180,10 @@ impl Compositor {
 
         // Uniforms: chunk records, then one record per pass. encode_scoped preflight checked
         // the length, device capacity and dynamic offsets before any GPU work for this frame.
+        let region = chunks.iter().copied().reduce(|a, b| a.union(&b)).unwrap_or(Rect::EMPTY);
+        let rounding = super::rgb8::Window::build(device, queue, doc, steps, runs, region, first_pass);
+        self.staged = self.staged.saturating_add(rounding.staged);
+        stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(rounding.bytes as usize);
         let op_base = chunks.len() as u64 * STRIDE;
         let mut data = vec![0u8; (op_base + plan.passes.len() as u64 * STRIDE) as usize];
         for (i, c) in chunks.iter().enumerate() {
@@ -192,12 +197,15 @@ impl Compositor {
             let (tex, mask) = bound.views[i];
             let map = bound.maps[i].as_ref().map(|(_, r)| *r);
             let run = runs.get(i).copied().unwrap_or(1);
-            let w = if run > 1 {
+            let mut w = if run > 1 {
                 let extras: Vec<_> = (i + 1..i + run).filter_map(|j| Some((plan.passes.get(j)?, bound.views.get(j).and_then(|v| v.0).map(|t| t.1)))).collect();
                 batch_op_words(p, tex.map(|t| t.1), mask.map(|m| m.1), &extras)
             } else {
                 op_words(p, tex.map(|t| t.1), mask.map(|m| m.1), map)
             };
+            if let Some(bits) = rounding.active.get(&i) {
+                bits.write(&mut w);
+            }
             let off = (op_base + i as u64 * STRIDE) as usize;
             data[off..][..w.len()].copy_from_slice(&w);
         }
@@ -208,6 +216,7 @@ impl Compositor {
             mapped_at_creation: false,
         });
         queue.write_buffer(&ubuf, 0, &data);
+        self.staged = self.staged.saturating_add(data.len() as u64);
         let bg0 = uniform_group(device, &self.kit.bgl0, &ubuf);
 
         // Per-pass texture bind groups (chunk-independent: pool slots are reused per chunk).
@@ -225,7 +234,7 @@ impl Compositor {
             let mv = mask.map_or(dummy, |(k, _)| resident_views[k]);
             let lv = fr.luts.get(i).and_then(Option::as_ref).map_or(dummy, |(_, v)| v);
             let map = bound.maps[i].as_ref().map_or(dummy, |(v, _)| v);
-            let pat = fr.patterns.get(i).and_then(Option::as_ref).unwrap_or(dummy);
+            let pat = rounding.active.get(&i).and_then(|r| r.view.as_ref()).or_else(|| fr.patterns.get(i).and_then(Option::as_ref)).unwrap_or(dummy);
             let run = runs.get(i).copied().unwrap_or(1);
             if run > 1 {
                 // The extra layers' pixels in tex_b, tex_c and map_tex (`batch_layer`).
@@ -248,7 +257,13 @@ impl Compositor {
                 stats.prefix_passes_skipped = stats.prefix_passes_skipped.saturating_add(resume);
             }
             // The cached stack above the edit (`suffix`): whole chunks only, its entries are per chunk.
-            let su = suffix.filter(|s| *c == prefix::cell_of(*c, self.chunk as i32).intersect(&s.canvas) && s.at.pass_end >= resume);
+            // A cached affine table is valid only for pure float evaluation.
+            // Recheck after every edit, including edits below the suffix.
+            let su = suffix.filter(|s| {
+                *c == prefix::cell_of(*c, self.chunk as i32).intersect(&s.canvas)
+                    && s.at.pass_end >= resume
+                    && !rounding.active.keys().any(|&i| i >= s.at.pass_end)
+            });
             let mut applied = false;
             if let Some(s) = su
                 && (s.build || self.suffix.entry(*c).is_some())
@@ -426,7 +441,7 @@ impl Compositor {
             }
             // Also after resuming from a lower checkpoint: the chunk moves up to this one.
             if resume < i
-                && let Some(cp) = checkpoint.filter(|cp| cp.pass_end == i)
+                && let Some(cp) = checkpoint.and_then(|top| if top.pass_end == i { Some(top) } else { self.prefix.floor().filter(|cp| cp.pass_end == i) })
                 && let Some((src, _)) = self.pool.get(cp.slot as usize)
             {
                 self.prefix.capture(device, encoder, *c, src, cp, self.suffix.bytes());

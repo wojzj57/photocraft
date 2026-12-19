@@ -72,7 +72,7 @@ pub fn render_to_vec_stats(
     let stats = comp.render(device, queue, doc, rect, |enc, out| {
         // Bytes per pixel of the accumulation format (Rgba32Float = 16, Rgba16Float = 8).
         bpp = if out.texture.format() == wgpu::TextureFormat::Rgba32Float { 16 } else { 8 };
-        let row = (out.rect.width() * bpp).div_ceil(256) * 256;
+        let row = aligned_row(out.rect.width(), u64::from(bpp)) as u32;
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pc_readback"),
             size: (row * out.rect.height()) as u64,
@@ -146,6 +146,13 @@ fn poll_wait_cancellable<E>(device: &wgpu::Device, timeout: std::time::Duration,
     }
 }
 
+/// One texture-to-buffer copy has its own row alignment, even when
+/// neighbouring windows belong to the same accumulator chunk.
+#[cfg(not(target_arch = "wasm32"))]
+fn aligned_row(width: u32, bpp: u64) -> u64 {
+    (u64::from(width) * bpp).next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+}
+
 /// Readback of a composite in bounded horizontal bands.
 ///
 /// Binds staging buffer memory to at most `max_staging_bytes`, mapping and transferring
@@ -186,27 +193,19 @@ where
         return Err(ReadbackError::AllocationFailed(format!("staging budget {max_staging} bytes is smaller than device minimum row alignment (256 bytes)")));
     }
 
-    // Account for actual aligned chunks staging across the horizontal span.
-    let chunk_size = comp.chunk_size() as i32;
-    if chunk_size <= 0 {
-        return Err(ReadbackError::AllocationFailed("invalid compositor chunk size".into()));
-    }
-    let mut row_staging_bytes: u64 = 0;
-    let mut x =
-        rect.x0.div_euclid(chunk_size).checked_mul(chunk_size).ok_or_else(|| ReadbackError::AllocationFailed("coordinate calculation overflow".into()))?;
-    while x < rect.x1 {
-        let next_x = x.checked_add(chunk_size).ok_or_else(|| ReadbackError::AllocationFailed("coordinate overflow".into()))?;
-        let chunk_right = next_x.min(rect.x1);
-        let chunk_left = x.max(rect.x0);
-        let chunk_w = chunk_right.checked_sub(chunk_left).ok_or_else(|| ReadbackError::AllocationFailed("chunk width underflow".into()))? as u64;
-        let chunk_row = (chunk_w.checked_mul(bpp).ok_or_else(|| ReadbackError::AllocationFailed("dimension overflow".into()))?)
-            .checked_add(255)
-            .ok_or_else(|| ReadbackError::AllocationFailed("dimension overflow".into()))?
-            / 256
-            * 256;
-        row_staging_bytes = row_staging_bytes.checked_add(chunk_row).ok_or_else(|| ReadbackError::AllocationFailed("staging bytes overflow".into()))?;
-        x = next_x;
-    }
+    let page = comp.page_size();
+    let chunk = comp.chunk_size();
+    // Only a deep RGB8 plan can split a chunk. Use its exact window grid
+    // before choosing the band height, including for a narrow crop.
+    let side = if super::rgb8::window_side(page, doc.layers.len()) >= chunk && !doc.layers.iter().any(|l| l.is_group()) {
+        chunk
+    } else {
+        super::plan::with_steps(doc)?.1.side(page).min(chunk)
+    };
+    let row = Rect::from_xywh(rect.x0, rect.y0, rect.width(), 1);
+    let row_staging_bytes = super::paging::grid_windows(row, side)
+        .try_fold(0u64, |bytes, part| bytes.checked_add(aligned_row(part.width(), bpp)))
+        .ok_or_else(|| ReadbackError::AllocationFailed("staging bytes overflow".into()))?;
 
     if row_staging_bytes > max_staging as u64 {
         return Err(ReadbackError::Unsupported(format!("staging budget {max_staging} bytes cannot fit a full output row ({row_staging_bytes} bytes)")));
@@ -240,11 +239,10 @@ where
                 return;
             }
             let chunk_bpp = if out.texture.format() == wgpu::TextureFormat::Rgba32Float { 16u64 } else { 8u64 };
-            let chunk_w = out.rect.width() as u64;
             let chunk_h = out.rect.height() as u64;
-            let chunk_row = match (chunk_w.checked_mul(chunk_bpp)).and_then(|v| v.checked_add(255)) {
-                Some(v) => (v / 256 * 256) as u32,
-                None => {
+            let chunk_row = match u32::try_from(aligned_row(out.rect.width(), chunk_bpp)) {
+                Ok(v) => v,
+                Err(_) => {
                     alloc_err = Some(ReadbackError::AllocationFailed("row byte calculation overflow".into()));
                     return;
                 }
