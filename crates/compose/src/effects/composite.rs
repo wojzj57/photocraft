@@ -613,7 +613,7 @@ impl<'a> EffectPass<'a> {
         for (i, e) in self.rev() {
             if let Effect::Satin(s) = e {
                 let m = relative_to_shape(self.fx(i, 0), shape);
-                paint_color(lay, &m, rgb(&s.color), s.common.blend, s.common.opacity);
+                self.paint_satin(lay, shape, &m, s);
             }
         }
         for (i, e) in self.rev() {
@@ -632,6 +632,49 @@ impl<'a> EffectPass<'a> {
             if let Effect::InnerShadow(s) = e {
                 let m = relative_to_shape(self.fx(i, 0), shape);
                 paint_color(lay, &m, rgb(&s.color), s.common.blend, s.common.opacity);
+            }
+        }
+    }
+
+    fn paint_satin(&self, lay: &mut Buffer, shape: &Map, m: &Map, satin: &photocraft_doc::Satin) {
+        let color = rgb(&satin.color);
+        let (blend, opacity) = (satin.common.blend, satin.common.opacity);
+        let layer = self.layer;
+        // Use the maps' document context even when a GPU worker renders a group shape.
+        // Only byte coverage survives GPU upload and half-float storage with a reliable
+        // distinction between full and nearly full. Clipping and hiding masks apply later.
+        let add = blend == BlendMode::LinearDodge
+            && self.maps.fx_rgb8
+            && layer.blend == BlendMode::Normal
+            && !layer.advanced.blend_interior
+            && layer.fill_opacity == 1.0
+            && layer.opacity == 1.0
+            && !self.relative()
+            && !layer.clipped
+            && !layer.advanced.layer_mask_hides_effects
+            && !layer.advanced.vector_mask_hides_effects
+            && layer.surface().is_some_and(|s| s.format().sample == photocraft_color::SampleType::U8)
+            && layer.vector_mask.as_ref().is_none_or(|m| !m.enabled)
+            && layer
+                .mask
+                .as_ref()
+                .is_none_or(|m| !m.enabled || (m.surface.format() == photocraft_color::PixelFormat::GRAY8 && m.density == 1.0 && m.feather == 0.0));
+        if !add {
+            paint_color(lay, m, color, blend, opacity);
+            return;
+        }
+        for ((p, &a), &coverage) in lay.px.iter_mut().zip(&shape.v).zip(&m.v) {
+            let strength = coverage * opacity;
+            if strength <= 0.0 {
+                continue;
+            }
+            if a == 1.0 && p[3] == 1.0 {
+                // Scale the light before clipping. Applying strength as alpha here would
+                // interpolate towards an already clipped sum.
+                let sum = psblend::blend_rgb_fill(blend, [p[0], p[1], p[2]], color, strength);
+                p[..3].copy_from_slice(&sum);
+            } else {
+                *p = psblend::composite(blend, *p, [color[0], color[1], color[2], strength], 1.0);
             }
         }
     }

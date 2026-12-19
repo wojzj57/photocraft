@@ -51,6 +51,7 @@ const F_VECTOR: u32 = 64u;       // effect paint: shape layer (outside stroke ne
 const F_ATOP: u32 = 128u;        // effect merge: clipped layer over an opaque base
 const F_GATE: u32 = 256u;        // effect paint: coverage only inside the layer's shape
 const F_REL: u32 = 512u;         // effect paint: coverage relative to the layer's alpha
+const F_SATIN_ADD: u32 = 67108864u; // effect paint: Linear Dodge Satin on a full-strength layer
 const F_STROKE_OUT: u32 = 1024u; // effect paint: outside stroke band
 const F_FIRST: u32 = 2048u;      // outside strokes: nothing accumulated yet
 const F_CHANNELS: u32 = 4096u;   // lerp: per-channel weights in p0 (channel restrictions)
@@ -1451,6 +1452,10 @@ fn fs_fxpaint(in: VOut) -> @location(0) vec4<f32> {
     let k = m * op.opacity;
     if (k <= 0.0) { return dst; }
     let c = fx_color(d);
+    if ((op.flags & (F_SATIN_ADD | F_EIGHT_BIT)) == (F_SATIN_ADD | F_EIGHT_BIT) && a == 1.0 && dst.a == 1.0) {
+        // EffectPass::paint_satin: scale the light once, before clipping the sum.
+        return vec4(min(dst.rgb + c.rgb * min(k, 1.0), vec3(1.0)), dst.a);
+    }
     if ((op.flags & F_REPLACE) != 0u) {
         // effects.rs: a Normal inside stroke knocks the layer out by its coverage and adds the
         // stroke (`layer × (1 − coverage) + stroke × opacity × coverage`, premultiplied), also on

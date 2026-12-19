@@ -1611,6 +1611,130 @@ use photocraft_doc::{
     StrokePosition,
 };
 
+// A synthetic square whose green channel reaches white only when the Satin
+// contribution is scaled before clipping.
+fn satin_square(rect: Rect) -> Layer {
+    let mut l = Layer::raster("square", PixelFormat::RGBA8);
+    l.surface_mut().unwrap().fill_rect(rect, &[0.0, 0.8, 0.4, 1.0]);
+    l.effects.items.push(Effect::Satin(Satin {
+        common: FxCommon::new(BlendMode::LinearDodge, 0.5),
+        color: Color::rgb(1.0, 1.0, 0.0),
+        angle: 0.0,
+        distance: 5.0,
+        size: 4.0,
+        contour: Contour::Linear,
+        anti_alias: false,
+        invert: true,
+    }));
+    l
+}
+
+#[test]
+fn satin_linear_dodge_mask_precision() {
+    use photocraft_doc::vector::{Path, Subpath, VectorMask};
+    let Some(mut g) = gpu() else { return };
+    let rect = Rect::new(4, 4, 28, 28);
+    let mut compare = |l, green: f32, what: &str| {
+        let mut d = Document::new("mask", Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
+        d.layers.push(l);
+        let p = check_full(&mut g, &d, what).whole[16 * 32 + 16];
+        assert!((p[1] - green).abs() <= TOL, "{what}: {p:?}");
+    };
+    // Both U16 values round to 1 on a half-float upload. Keep the ordinary
+    // source-over blend for both, but still add on a fully covered byte mask.
+    for (sample, value, green) in [(SampleType::U16, 65534.0 / 65535.0, 0.9), (SampleType::U16, 1.0, 0.9), (SampleType::U8, 1.0, 1.0)] {
+        let mut l = satin_square(rect);
+        let mut mask = LayerMask::reveal_all();
+        mask.surface = photocraft_raster::Surface::new(PixelFormat::new(ColorMode::Grayscale, sample, false));
+        mask.surface.fill_rect(rect, &[value]);
+        assert!(mask.surface.tile_count() > 0);
+        l.mask = Some(mask);
+        compare(l, green, &format!("Satin mask {sample:?} {value}"));
+    }
+    let mut feathered = satin_square(rect);
+    feathered.mask = Some(LayerMask { feather: 1.0, ..LayerMask::hide_all() });
+    feathered.mask.as_mut().unwrap().surface.fill_rect(rect, &[1.0]);
+    compare(feathered, 0.9, "Satin feathered mask");
+    let mut combined = satin_square(rect);
+    combined.mask = Some(LayerMask::reveal_all());
+    combined.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(4.0, 4.0), (28.0, 4.0), (28.0, 28.0), (4.0, 28.0)])])));
+    compare(combined, 0.9, "Satin combined masks");
+    let mut deep = satin_square(rect);
+    *deep.surface_mut().unwrap() = deep.surface().unwrap().convert(PixelFormat::RGBA16);
+    compare(deep, 0.9, "Satin high-precision source");
+}
+
+#[test]
+fn satin_linear_dodge_respects_coverage_applied_after_effects() {
+    let Some(mut g) = gpu() else { return };
+    let rect = Rect::new(4, 4, 28, 28);
+    for clipped in [false, true] {
+        let mut d = Document::new("coverage", Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
+        let mut l = satin_square(rect);
+        if clipped {
+            let mut base = Layer::raster("base", PixelFormat::RGBA8);
+            base.surface_mut().unwrap().fill_rect(rect, &[0.0, 0.0, 0.0, 0.5]);
+            d.layers.push(base);
+            l.clipped = true;
+        } else {
+            l.mask = Some(LayerMask { density: 0.5, ..LayerMask::hide_all() });
+            l.advanced.layer_mask_hides_effects = true;
+        }
+        d.layers.push(l);
+        let p = check_full(&mut g, &d, &format!("Satin clipped {clipped}")).whole[16 * 32 + 16];
+        assert!((p[1] - 0.9).abs() <= TOL && (p[3] - 0.5).abs() <= TOL, "clipped {clipped}: {p:?}");
+    }
+}
+
+#[test]
+fn satin_linear_dodge_group_shape() {
+    use photocraft_doc::BlendRange;
+    let Some(mut g) = gpu() else { return };
+    let mut d = Document::new("shadow", Size::new(320, 256), ColorMode::Rgb, SampleType::U8);
+    let mut inner = Layer::group("inner", vec![satin_square(Rect::new(244, 116, 268, 140))]);
+    inner.blend = BlendMode::Normal;
+    inner.blend_if.set(2, [BlendRange { black: [240, 240], white: [255, 255] }, BlendRange::FULL]);
+    let mut outer = Layer::group("outer", vec![inner]);
+    outer.blend = BlendMode::Normal;
+    outer.effects.items.push(Effect::DropShadow(shadow(BlendMode::Normal, 1.0, 90.0, 64.0, 0.0, 0.0)));
+    d.layers.push(outer);
+    // Keep layer IDs and pixels unchanged across cache hits and a change of document
+    // depth. The inner group's green threshold admits only the RGB8 Satin result.
+    for depth in [SampleType::U8, SampleType::U8, SampleType::U16, SampleType::U8] {
+        d.depth = depth;
+        let shape = photocraft_compose::layer_shape(&d, &d.layers[0], d.bounds());
+        let cpu = photocraft_compose::render(&d, d.bounds());
+        assert_eq!(shape[128 * 320 + 256], cpu.get(256, 128)[3]);
+        assert_eq!(cpu.get(256, 192)[3] > 0.0, depth == SampleType::U8);
+        check(&mut g, &d, &format!("Satin group shadow {depth:?}"));
+    }
+}
+
+#[test]
+fn satin_linear_dodge_matches_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    for (depth, fill) in [(SampleType::U8, 1.0), (SampleType::U8, 0.5), (SampleType::U16, 1.0)] {
+        let mut d = Document::with_background("satin", Size::new(280, 32), ColorMode::Rgb, depth, Color::BLACK);
+        let mut l = Layer::raster("bands", d.pixel_format());
+        for (y, alpha) in [(4, 1.0), (16, 0.5)] {
+            l.surface_mut().unwrap().fill_rect(Rect::new(4, y, 276, y + 12), &[0.8, 0.2, 0.6, alpha]);
+        }
+        l.fill_opacity = fill;
+        l.effects.items.push(Effect::Satin(Satin {
+            common: FxCommon::new(BlendMode::LinearDodge, 0.4),
+            color: Color::rgb(0.9, 0.6, 0.0),
+            angle: 90.0,
+            distance: 4.0,
+            size: 3.0,
+            contour: Contour::Linear,
+            anti_alias: false,
+            invert: false,
+        }));
+        d.layers.push(l);
+        check(&mut g, &d, &format!("Satin Linear Dodge {depth:?} fill {fill}"));
+    }
+}
+
 /// #14983: the Size 1 Satin transition agrees with the CPU across whole textures and pages.
 #[test]
 fn satin_size_one_gpu_matches_cpu() {

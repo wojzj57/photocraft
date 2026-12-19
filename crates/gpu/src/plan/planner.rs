@@ -112,6 +112,9 @@ pub const F_GATE: u32 = 256;
 
 pub const F_REL: u32 = 512;
 
+/// Satin on an ordinary full-strength layer. The shader also checks RGB8 and both alphas.
+const F_SATIN_ADD: u32 = 67_108_864;
+
 pub const F_STROKE_OUT: u32 = 1024;
 
 /// First outside stroke (no accumulated share yet).
@@ -1600,7 +1603,26 @@ impl<'a> Planner<'a> {
         }
         for &(i, e) in &rev {
             if let Effect::Satin(s) = e {
-                l = self.paint(l, content, Cov::Map(map(i, 0), 0.0), &Paint::Color(s.color.to_rgb()), s.common.blend, s.common.opacity, F_REL, clip, sb);
+                // Match EffectPass::paint_satin. A half-float upload or accumulator can
+                // round high-precision content and combined or feathered masks to opaque.
+                let layer = work.layer;
+                let add = s.common.blend == BlendMode::LinearDodge
+                    && layer.blend == BlendMode::Normal
+                    && !layer.advanced.blend_interior
+                    && layer.fill_opacity == 1.0
+                    && layer.opacity == 1.0
+                    && !work.relative
+                    && !layer.clipped
+                    && !layer.advanced.layer_mask_hides_effects
+                    && !layer.advanced.vector_mask_hides_effects
+                    && layer.surface().is_some_and(|s| s.format().sample == photocraft_color::SampleType::U8)
+                    && layer.vector_mask.as_ref().is_none_or(|m| !m.enabled)
+                    && layer
+                        .mask
+                        .as_ref()
+                        .is_none_or(|m| !m.enabled || (m.surface.format() == photocraft_color::PixelFormat::GRAY8 && m.density == 1.0 && m.feather == 0.0));
+                let flags = if add { F_REL | F_SATIN_ADD } else { F_REL };
+                l = self.paint(l, content, Cov::Map(map(i, 0), 0.0), &Paint::Color(s.color.to_rgb()), s.common.blend, s.common.opacity, flags, clip, sb);
             }
         }
         for &(i, e) in &rev {
