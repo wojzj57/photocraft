@@ -145,8 +145,12 @@ impl Prefix {
             // Keep a lower checkpoint for changes to the suffix alone.
             // Editing the cached prefix itself follows the normal miss path.
             self.lower.retain(|cell, c| {
-                let keep =
-                    checkpoints.contains(&c.checkpoint) && self.chunks.get(cell).is_some_and(|top| changed.is_none_or(|ch| top.checkpoint.layer_end <= ch));
+                // With no edit, a lower snapshot whose main chunk a suffix-permission change
+                // discarded is still a valid first-layer resume: keep it without a top. An edit
+                // keeps the strict guard on the top and on the changed layer, so a bottom-layer
+                // edit cannot hit the populated lower snapshots.
+                let keep = checkpoints.contains(&c.checkpoint)
+                    && (changed.is_none() || self.chunks.get(cell).is_some_and(|top| changed.is_some_and(|ch| top.checkpoint.layer_end <= ch)));
                 if !keep {
                     freed = freed.saturating_add(c.bytes);
                 }
@@ -256,6 +260,22 @@ impl Prefix {
         let bpp = if src.format() == wgpu::TextureFormat::Rgba32Float { 16 } else { 8 };
         let cell_bytes = u64::from(cell.width()).saturating_mul(u64::from(cell.height())).saturating_mul(bpp);
         let lower = self.floor == Some(checkpoint);
+        // Promoting a main chunk to a higher checkpoint is the frame the floor's first-layer
+        // composite would be overwritten. Keep that texture as a fallback only when it really
+        // holds the floor, its coverage includes this rect, no lower entry exists yet, and the
+        // shared budget can still admit the new main chunk. Only this rect stays valid in lower:
+        // a partial promotion must not let a whole old chunk mask uncovered pixels on the next
+        // full refresh. No copy is added, and the texture keeps its single byte charge.
+        if !lower
+            && let Some(floor) = self.floor
+            && !self.lower.contains_key(&cell)
+            && self.chunks.get(&cell).is_some_and(|c| c.checkpoint == floor && c.covered.iter().any(|r| r.contains_rect(&rect)))
+            && cell_bytes <= self.budget.saturating_sub(self.bytes).saturating_sub(reserved)
+            && let Some(mut old) = self.chunks.remove(&cell)
+        {
+            old.covered = vec![rect];
+            self.lower.insert(cell, old);
+        }
         let reserve_main = lower && !self.chunks.contains_key(&cell);
         let chunks = if lower { &mut self.lower } else { &mut self.chunks };
         if !chunks.contains_key(&cell) {
