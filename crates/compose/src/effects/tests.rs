@@ -358,6 +358,107 @@ fn emboss_width_rounds_up_and_shades_past_the_blur() {
     assert_eq!(m[1].v[(row + 1) * 60 + 30], 0.0);
 }
 
+fn emboss_maps(shape: &Map, b: &Bevel, rgb8: bool) -> Vec<Map> {
+    let mut layer = Layer::raster("Emboss", photocraft_color::PixelFormat::RGBA8);
+    layer.effects.items.push(Effect::BevelEmboss(b.clone()));
+    let rect = Rect::new(0, 0, shape.w as i32, shape.h as i32);
+    let light = GlobalLight::default();
+    let maps = if rgb8 {
+        let patterns = PreparedPatterns::new(&[], PREPARED_PATTERN_BYTES);
+        build_maps_prepared(&layer, shape.v.clone(), rect, &light, &no_tex(), &patterns, true)
+    } else {
+        // No document: this entry point retains the original lighting even for an RGBA8 layer.
+        build_maps(&layer, shape.v.clone(), rect, &light, &no_tex())
+    };
+    maps.per[0].clone()
+}
+
+#[test]
+fn smooth_emboss_preserves_the_shading_of_faint_source_pixels() {
+    let mut shape = square(48, 12, 36);
+    let b = Bevel { size: 8.0, depth: 2.0, ..bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth) };
+    let g = bevel_geom(&b);
+    let row = 12 - g.width as usize;
+    let alpha = 1.0 / 255.0;
+    shape.v[row * shape.w + 12..row * shape.w + 36].fill(alpha);
+    let maps = emboss_maps(&shape, &b, true);
+    // The extra row is symmetric around the sample, so it contributes no normal of its own.
+    let mut h = shape.clone();
+    tent(&mut h, g.width);
+    let y = row as i64;
+    let slope = (h.get(24, y + 1) - h.get(24, y - 1)) * 0.5 * g.depth;
+    let (se, ce) = b.altitude.to_radians().sin_cos();
+    let highlight = ((slope * ce + se) / (1.0 + slope * slope).sqrt() - se) / (1.0 - se);
+    assert_eq!(maps[0].get(24, y), highlight * alpha + highlight * (1.0 - alpha));
+
+    // Replace the row with one faint pixel at the corner of the support square.
+    // Even coverage too small to affect the normal must prevent clipping.
+    shape.v[row * shape.w + 12..row * shape.w + 36].fill(0.0);
+    let r = g.width as usize - 1;
+    shape.v[(row - r) * shape.w + 24 - r] = f32::from_bits(1);
+    let original = emboss_maps(&shape, &b, false);
+    assert!(original[0].get(24, y) > 0.0);
+    let clipped = emboss_maps(&shape, &b, true);
+    assert_eq!(clipped[0].get(24, y).to_bits(), original[0].get(24, y).to_bits());
+    assert_eq!(clipped[0].get(25, y), 0.0);
+}
+
+#[test]
+fn smooth_emboss_requires_a_real_rgb8_document() {
+    use photocraft_color::{ColorMode, SampleType};
+    use photocraft_doc::Document;
+    use photocraft_geom::Size;
+
+    let b = Bevel { size: 8.0, ..bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth) };
+    let rect = Rect::new(12, 12, 36, 36);
+    let sample = 8 * 48 + 24;
+    let doc = |mode, pixel: &[f32]| {
+        let mut d = Document::new("Emboss", Size::new(48, 48), mode, SampleType::U8);
+        let mut layer = Layer::raster("Square", d.pixel_format());
+        layer.surface_mut().unwrap().fill_rect(rect, pixel);
+        layer.effects.items.push(Effect::BevelEmboss(b.clone()));
+        d.layers.push(layer);
+        d
+    };
+    let rgb = doc(ColorMode::Rgb, &[0.3, 0.6, 0.2, 1.0]);
+    assert_eq!(crate::render(&rgb, rgb.bounds()).px[sample][3], 0.0);
+    assert!(crate::render_layer(&rgb.layers[0], rgb.bounds()).px[sample][3] > 0.0);
+    let cmyk = doc(ColorMode::Cmyk, &[0.3, 0.6, 0.2, 0.1, 1.0]);
+    let inks = crate::cmyk::render_cmyk(&cmyk, cmyk.bounds()).expect("channel-wise emboss");
+    assert!(inks.px[sample][4] > 0.0);
+}
+
+#[test]
+fn smooth_emboss_limits_both_outer_slopes_to_the_unsoftened_shape() {
+    let shape = square(56, 16, 40);
+    let maps = |b: &Bevel| emboss_maps(&shape, b, true);
+    for (size, soften, depth, up) in [(7.0, 3.0, 0.5, true), (12.0, 0.0, 2.0, false), (15.0, 2.0, 1.0, false)] {
+        let b = Bevel { size, soften, depth, up, ..bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth) };
+        let m = maps(&b);
+        let pillow = maps(&Bevel { style: BevelStyle::PillowEmboss, ..b.clone() });
+        let original = emboss_maps(&shape, &b, false);
+        let g = bevel_geom(&b);
+        // At the last covered row only the tip of the triangular profile overlaps the square.
+        let reach = g.width as i64 - 1;
+        for (edge, step, colour) in [(16, -1, usize::from(!up)), (39, 1, usize::from(up))] {
+            let at = |d| m[colour].get(28, edge + d * step);
+            assert_eq!(at(0), pillow[colour].get(28, edge));
+            assert!(at(reach) > 0.0);
+            assert_eq!(at(reach).to_bits(), original[colour].get(28, edge + reach * step).to_bits());
+            assert_eq!(at(reach + 1), 0.0);
+            assert!(original[colour].get(28, edge + (reach + 1) * step) > 0.0);
+            assert!(pillow[1 - colour].get(28, edge + (reach + 1) * step) > 0.0);
+        }
+    }
+    // Small or odd boxes, fractional settings and anti-aliased gloss retain their outer slope.
+    for (size, soften) in [(4.0, 0.0), (9.0, 0.0), (7.5, 2.0), (8.0, 1.5)] {
+        let b = Bevel { size, soften, ..bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth) };
+        assert!(maps(&b)[1].get(28, 39 + bevel_geom(&b).width as i64) > 0.0);
+    }
+    let aa = Bevel { size: 8.0, gloss_anti_alias: true, ..bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth) };
+    assert!(maps(&aa)[1].get(28, 39 + bevel_geom(&aa).width as i64) > 0.0);
+}
+
 /// A `len` x `wid` bar through the middle of a `w` x `h` map at `deg` degrees, anti-aliased by
 /// 16 x 16 supersampling (the coverage a scanline rasteriser gives).
 fn aa_bar(w: usize, h: usize, deg: f32, len: f32, wid: f32) -> Map {

@@ -103,7 +103,10 @@ pub(crate) fn build_maps_prepared(
                 }
             }
             Effect::BevelEmboss(b) => {
-                let (maps, paint) = bevel_maps(&shape, b, light, tex, patterns);
+                let (mut maps, paint) = bevel_maps(&shape, b, light, tex, patterns);
+                if fx_rgb8 {
+                    super::bevel::clip_emboss_exterior(&shape, b, &mut maps);
+                }
                 bevel_paint[i] = paint;
                 maps
             }

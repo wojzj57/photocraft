@@ -1,7 +1,7 @@
 use super::blur::tent;
 use super::distance::{INSIDE_EPS, bevel_dists, par_fill, par_units};
 use super::paint::{apply_lut, bevel_contour_lut, contour_lut, lut_at, offset, satin_lut};
-use super::{Bevel, BevelStyle, BevelTechnique, GlobalLight, Map, Pattern, Placement, PreparedPatterns, Rect};
+use super::{Bevel, BevelStyle, BevelTechnique, GlobalLight, MAX_REACH, Map, Pattern, Placement, PreparedPatterns, Rect};
 
 /// Where a bevel's maps paint: inside the shape (with the layer), outside it (onto the
 /// backdrop), or both (emboss styles: maps 0–1 inside, 2–3 outside).
@@ -171,6 +171,69 @@ pub fn bevel_chisel_h(paint: BevelPaint, size: f32, din: f32, dout: f32, soft: b
             }
         }
     }
+}
+
+/// An unsoftened, whole-window tent has positive taps exactly at |i| < width on each
+/// axis. Its height is zero exactly when that square contains no source coverage.
+/// Inside that support the original lighting determines the intensity.
+/// Keep the eligibility and support in sync with the GPU's `bevel_shading`.
+pub(super) fn clip_emboss_exterior(shape: &Map, b: &Bevel, maps: &mut [Map]) {
+    let width = bevel_geom(b).width;
+    if shape.v.is_empty()
+        || b.style != BevelStyle::Emboss
+        || b.technique != BevelTechnique::Smooth
+        || !matches!(b.gloss_contour, super::Contour::Linear)
+        || b.gloss_anti_alias
+        || b.contour.is_some()
+        || b.texture.is_some()
+        || width <= 2.0
+        || width % 2.0 != 0.0
+        || b.size.fract() != 0.0
+        || b.soften.fract() != 0.0
+        || b.soften < 0.0
+        || b.size + b.soften > MAX_REACH
+        || !(0.0..=10.0).contains(&b.depth)
+    {
+        return;
+    }
+
+    // Visit the right edge of each window. Track when the last covered sample
+    // leaves the left edge, avoiding sums, cancellation residue and thresholds.
+    fn support(n: usize, r: usize, covered: impl Fn(usize) -> bool) -> impl Iterator<Item = bool> {
+        let mut end = 0;
+        (0..n + r)
+            .map(move |i| {
+                if i < n && covered(i) {
+                    end = i + 2 * r + 1;
+                }
+                i < end
+            })
+            .skip(r)
+    }
+
+    let [hi, sh] = maps else { return };
+    let (w, h, r) = (shape.w, shape.h, width as usize - 1);
+    let columns = par_fill(h, w, false, |x, column| {
+        for (v, hit) in column.iter_mut().zip(support(h, r, |y| shape.v[y * w + x] != 0.0)) {
+            *v = hit;
+        }
+    });
+    par_units(
+        shape.v.len(),
+        &mut hi.v,
+        w,
+        &mut sh.v,
+        w,
+        || (),
+        |_, y, hi, sh| {
+            for (x, hit) in support(w, r, |x| columns[x * h + y]).enumerate() {
+                if !hit && shape.v[y * w + x] == 0.0 {
+                    hi[x] = 0.0;
+                    sh[x] = 0.0;
+                }
+            }
+        },
+    );
 }
 
 /// Bevel highlight and shadow maps: `[hi, sh]` (inner or outer) or `[hi, sh, hi_out, sh_out]`

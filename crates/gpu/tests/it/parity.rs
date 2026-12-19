@@ -2342,6 +2342,52 @@ fn fx_check(g: &mut Gpu, doc: &Document, what: &str) -> photocraft_gpu::Stats {
 }
 
 #[test]
+fn smooth_emboss_outer_height_matches_the_cpu_after_an_edge_edit() {
+    let Some(mut g) = gpu() else { return };
+    let mut doc = fx_doc(640, 96, SampleType::U8);
+    let mut layer = Layer::raster("Frame", doc.pixel_format());
+    let surface = layer.surface_mut().unwrap();
+    surface.fill_rect(Rect::new(16, 16, 624, 80), &[0.3, 0.6, 0.2, 1.0]);
+    surface.fill_rect(Rect::new(232, 32, 280, 64), &[0.0; 4]);
+    layer.effects.items.push(Effect::BevelEmboss(bevel(BevelStyle::Emboss, false, 12.0, 2.0)));
+    doc.layers.push(layer);
+    let full = check_full(&mut g, &doc, "emboss around a hole across a page boundary");
+    doc.layers[1].surface_mut().unwrap().fill_rect(Rect::new(244, 32, 256, 64), &[0.4, 0.2, 0.7, 0.5]);
+    let edit = check_full(&mut g, &doc, "emboss after a partial fill at the boundary");
+    assert!(full.paged_stats.cells > 1 && full.paged_stats.fx_programs > 1);
+    for (full, edit) in [(full.whole_stats, edit.whole_stats), (full.paged_stats, edit.paged_stats)] {
+        assert!(edit.fx_programs > 0 && edit.fx_pixels > 0 && edit.fx_pixels < full.fx_pixels, "edit {edit:?}, full {full:?}");
+    }
+}
+
+#[test]
+fn smooth_emboss_clips_only_empty_rgb8_exteriors() {
+    let Some(mut g) = gpu() else { return };
+    for depth in [SampleType::U8, SampleType::U16] {
+        let mut doc = Document::new("Emboss", Size::new(80, 48), ColorMode::Rgb, depth);
+        let mut layer = Layer::raster("Faint edge", doc.pixel_format());
+        let surface = layer.surface_mut().unwrap();
+        surface.fill_rect(Rect::new(12, 12, 68, 36), &[0.3, 0.6, 0.2, 1.0]);
+        surface.fill_rect(Rect::new(18, 8, 30, 9), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
+        let mut b = Bevel { depth: 2.0, angle: 90.0, altitude: 30.0, use_global_light: false, ..bevel(BevelStyle::Emboss, true, 8.0, 0.0) };
+        layer.effects.items.push(Effect::BevelEmboss(b.clone()));
+        doc.layers.push(layer);
+        let plain = check_full(&mut g, &doc, "smooth emboss on faint and empty edge pixels");
+        b.gloss_anti_alias = true;
+        doc.layers[0].effects.items[0] = Effect::BevelEmboss(b.clone());
+        let aa = check_full(&mut g, &doc, "anti-aliased gloss keeps the original slopes");
+        let (faint, empty) = (8 * 80 + 24, 8 * 80 + 56);
+        assert_eq!(plain.whole[faint], aa.whole[faint]);
+        assert!(aa.whole[empty][3] > 0.0);
+        assert_eq!(plain.whole[empty][3] == 0.0, depth == SampleType::U8);
+        b.technique = BevelTechnique::ChiselHard;
+        b.gloss_anti_alias = false;
+        doc.layers[0].effects.items[0] = Effect::BevelEmboss(b);
+        check(&mut g, &doc, "chiselled emboss keeps the distance ramp");
+    }
+}
+
+#[test]
 fn precise_outer_glow_matches_the_cpu_on_translucent_interiors_and_edges() {
     let Some(mut g) = gpu() else { return };
     let mut doc = Document::with_background("Glow", Size::new(320, 80), ColorMode::Rgb, SampleType::U8, Color::WHITE);

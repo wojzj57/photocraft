@@ -1717,11 +1717,25 @@ fn fs_mfinish(in: VOut) -> @location(0) vec4<f32> {
     return mout(v);
 }
 
-// Chiselled bevel height from A = dist_inside, B = dist_outside (`effects::bevel_chisel_h`):
+// Preserve even the faintest coverage in the R32 shape, treating both signs of zero alike.
+fn bevel_covered(a: f32) -> bool {
+    return (bitcast<u32>(a) & 0x7fffffffu) != 0u;
+}
+
+// Positive p0.w: one axis of the unsoftened emboss support, p0.xy = step, p0.w = radius.
+// Otherwise chiselled bevel height from A = dist_inside, B = dist_outside (`effects::bevel_chisel_h`):
 // p0 = (paint (0 outer, 1 both / emboss, 2 inner), size, Chisel Soft).
 @fragment
 fn fs_mbevelh(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
+    if (op.p0.w > 0.0) {
+        let r = i32(op.p0.w);
+        let step = vec2<i32>(op.p0.xy);
+        for (var i = -r; i <= r; i++) {
+            if (bevel_covered(ra(p + i * step))) { return mout(1.0); }
+        }
+        return mout(0.0);
+    }
     let din = textureLoad(tex_a, p, 0).r;
     let dout = textureLoad(tex_b, p, 0).r;
     let size = op.p0.y;
@@ -1775,6 +1789,8 @@ fn fs_mbevelshade(in: VOut) -> @location(0) vec4<f32> {
     // emboss (inside where the shape is, plus the outside half, flipped for pillow, × 1 − alpha).
     if (op.p1.y < 0.5) { return mout(bevel_part(p, op.p1.x, s)); }
     if (op.p1.y < 1.5) { return mout(bevel_part(p, op.p1.x, outside)); }
+    // p3.y: plain RGB8 smooth emboss. Leave every covered pixel's shading intact.
+    if (op.p3.y > 0.5 && !bevel_covered(s) && textureLoad(tex_b, p, 0).r == 0.0) { return mout(0.0); }
     var inner = 0.0;
     if (s > INSIDE_EPS) { inner = bevel_part(p, op.p1.x, s); }
     let od = select(op.p1.x, -op.p1.x, op.p1.y > 2.5);

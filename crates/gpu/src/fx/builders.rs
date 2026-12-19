@@ -230,10 +230,33 @@ impl B {
             BevelPaint::Both => 2.0,
         };
         let outer_chisel = g.paint == BevelPaint::Outer && bv.technique != BevelTechnique::Smooth;
+        // Mirror effects::bevel::clip_emboss_exterior. Both colours read the same binary
+        // support from B. A still supplies the original lighting gradients.
+        let support = if self.rgb8
+            && bv.style == photocraft_doc::BevelStyle::Emboss
+            && bv.technique == BevelTechnique::Smooth
+            && lut.is_none()
+            && !bv.gloss_anti_alias
+            && bv.contour.is_none()
+            && bv.texture.is_none()
+            && g.width > 2.0
+            && g.width % 2.0 == 0.0
+            && bv.size.fract() == 0.0
+            && bv.soften.fract() == 0.0
+            && bv.soften >= 0.0
+            && bv.size + bv.soften <= fx::MAX_REACH
+            && (0.0..=10.0).contains(&bv.depth)
+        {
+            let r = g.width as i32 - 1;
+            let column = self.push(stage(Kernel::MBevelH, Some(In::Shape), None, [0.0, 1.0, 0.0, r as f32], r));
+            Some(self.push(stage(Kernel::MBevelH, Some(column), None, [1.0, 0.0, 0.0, r as f32], r)))
+        } else {
+            None
+        };
         for (out, which) in [0.0, 1.0].into_iter().enumerate() {
-            let mut s = stage(Kernel::MBevelShade, Some(h), None, [ca * ce, -sa * ce, se, se], 1);
+            let mut s = stage(Kernel::MBevelShade, Some(h), support, [ca * ce, -sa * ce, se, se], 1);
             s.p1 = [g.depth, region, which, flag(lut.is_some())];
-            s.p3 = [flag(outer_chisel), 0.0, 0.0, 0.0];
+            s.p3 = [flag(outer_chisel), flag(support.is_some()), 0.0, 0.0];
             s.lut = lut.clone();
             s.s = Some(In::Shape);
             s.out = Some(out);
