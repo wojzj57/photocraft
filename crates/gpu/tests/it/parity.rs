@@ -509,6 +509,158 @@ fn rgb8_plain_shape_replacement_tracks_the_cached_alpha_on_pages() {
 }
 
 #[test]
+fn rgb8_feathered_shape_matches_its_cached_raster_across_pages() {
+    use photocraft_doc::vector::{Path, ShapeLayer, Subpath};
+    use photocraft_raster::Surface;
+
+    let Some(mut g) = gpu() else { return };
+    let mut d = Document::new("feather", Size::new(320, 48), ColorMode::Rgb, SampleType::U8);
+    let area = d.bounds();
+    let ink = [1.0 / 255.0, 1.0 / 255.0, 2.0 / 255.0, 1.0];
+    let mut shape = ShapeLayer {
+        path: Path::new(vec![Subpath::polygon(&[(236.0, 10.0), (276.0, 10.0), (276.0, 38.0), (236.0, 38.0)])]),
+        fill: Some(Fill::Solid(Color::rgb(ink[0], ink[1], ink[2]))),
+        feather: 2.3,
+        ..ShapeLayer::default()
+    };
+    let pixels = photocraft_vector::render_shape(&shape, PixelFormat::RGBA8, area);
+    let mut row = [[0; 4]; 320];
+    pixels.read_rgba8_into(Rect::new(0, 24, 320, 25), &mut row);
+    let indices = [0..=0, 1..=253, 254..=254, 255..=255].map(|a| row.iter().position(|p| a.contains(&p[3])).unwrap());
+    assert!(row[255..257].iter().all(|p| p[3] == 255));
+    shape.cache = Some(pixels.clone());
+    let mut top = Layer::raster("exclude", PixelFormat::RGBA8);
+    top.surface_mut().unwrap().fill_rect(area, &[32.0 / 255.0, 37.0 / 255.0, 38.0 / 255.0, 4.0 / 255.0]);
+    top.blend = BlendMode::Exclusion;
+    d.layers.push(Layer::new("under", LayerContent::Raster(Surface::with_default(PixelFormat::RGBA32F, &ink))));
+    d.layers.push(Layer::new("shape", LayerContent::Shape(shape)));
+    d.layers.push(top);
+    let mut raster = d.clone();
+    raster.layers[1].content = LayerContent::Raster(pixels);
+    let bytes = |p: &[f32; 4]| p.map(|v| (v * 255.0).round() as u8);
+    let sample = |px: &[[f32; 4]]| indices.map(|x| bytes(&px[24 * 320 + x]));
+    let reference = sample(&photocraft_compose::flatten(&raster).px);
+    assert_ne!(reference[2], reference[3]);
+    let cpu = photocraft_compose::flatten(&d);
+    for (comp, paged) in [(&mut g.comp, false), (&mut g.paged, true)] {
+        let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &d, area).unwrap();
+        assert!(!paged || stats.cells > 1);
+        assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
+        let control = render_to_vec(comp, &g.device, &g.queue, &raster, area).unwrap();
+        let crop = render_to_vec(comp, &g.device, &g.queue, &d, Rect::new(255, 24, 257, 25)).unwrap();
+        assert_eq!(crop, gpu[24 * 320 + 255..24 * 320 + 257]);
+        eprintln!("{} cells, alpha={:?}, shape={:?}, raster={:?}", stats.cells, indices.map(|x| row[x][3]), sample(&gpu), sample(&control));
+        assert_eq!(sample(&control), reference);
+        assert!(gpu.iter().map(bytes).eq(control.iter().map(bytes)));
+    }
+}
+
+#[test]
+fn rgb8_split_shape_clip_preserves_unpainted_pixels_on_pages() {
+    let Some(mut g) = gpu() else { return };
+    use photocraft_doc::FillCache;
+    use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
+    use photocraft_raster::Surface;
+
+    let mut d = Document::new("split", Size::new(320, 48), ColorMode::Rgb, SampleType::U8);
+    let area = d.bounds();
+    let ink = [1.0 / 255.0, 1.0 / 255.0, 2.0 / 255.0, 1.0];
+    let paint = Fill::Solid(Color::rgb(ink[0], ink[1], ink[2]));
+    let mut base = ShapeLayer {
+        path: Path::new(vec![Subpath::polygon(&[(236.0, 10.0), (276.0, 10.0), (276.0, 38.0), (236.0, 38.0)])]),
+        feather: 2.3,
+        fill: Some(paint.clone()),
+        ..ShapeLayer::default()
+    };
+    base.cache = Some(photocraft_vector::render_shape(&base, PixelFormat::RGBA8, area));
+    let mut pen = ShapeLayer {
+        path: Path::new(vec![Subpath::polygon(&[(253.0, 14.0), (273.0, 14.0), (273.0, 34.0), (253.0, 34.0)])]),
+        fill: Some(Fill::Solid(Color::WHITE)),
+        stroke: Some(ShapeStroke { width: 4.0, align: StrokeAlign::Inside, ..ShapeStroke::default() }),
+        ..ShapeLayer::default()
+    };
+    let mut clip = Layer::new("stroke", LayerContent::Shape(pen.clone()));
+    clip.clipped = true;
+    clip.fill_opacity = 0.0;
+    clip.opacity = 0.25;
+    let mut top = Layer::raster("exclude", PixelFormat::RGBA8);
+    top.surface_mut().unwrap().fill_rect(area, &[32.0 / 255.0, 37.0 / 255.0, 38.0 / 255.0, 4.0 / 255.0]);
+    top.blend = BlendMode::Exclusion;
+    d.layers.extend([
+        Layer::new("under", LayerContent::Raster(Surface::with_default(PixelFormat::RGBA32F, &ink))),
+        Layer::new("base", LayerContent::Shape(base.clone())),
+        clip,
+        top,
+    ]);
+    let red = |px: &[[f32; 4]]| [246, 255, 256, 263].map(|x| (px[24 * 320 + x][0] * 255.0).round() as u8);
+    let mut cached = pen.clone();
+    cached.cache = Some(photocraft_vector::render_shape(&cached, PixelFormat::RGBA8, area));
+    let outline = pen.clone();
+    pen.stroke = None;
+    // The faint stroke straddles a byte boundary if the scan restarts at x=256.
+    let mut edge = d.clone();
+    let point = Rect::new(256, 24, 257, 25);
+    for cached in [true, false] {
+        let mut faint = outline.clone();
+        faint.path = Path::new(vec![Subpath::polygon(&[(251.5, 14.0), (260.98, 14.0), (260.98, 34.0), (251.5, 34.0)])]);
+        faint.stroke.as_mut().unwrap().opacity = 0.0980392;
+        if cached {
+            faint.cache = Some(photocraft_vector::render_shape(&faint, PixelFormat::RGBA8, area));
+        }
+        edge.layers[2].content = LayerContent::Shape(faint);
+        for paged in [false, true] {
+            let mut comp = g.comp.sibling();
+            if paged {
+                comp.set_texture_limit(PAGED_LIMIT);
+            }
+            let single = render_to_vec(&mut comp, &g.device, &g.queue, &edge, point).unwrap();
+            for visible in [true, false, true] {
+                edge.layers[2].visible = visible;
+                let cpu = photocraft_compose::flatten(&edge);
+                let (gpu, stats) = photocraft_gpu::render_to_vec_stats(&mut comp, &g.device, &g.queue, &edge, area).unwrap();
+                let crop = render_to_vec(&mut comp, &g.device, &g.queue, &edge, point).unwrap();
+                assert!(!paged || stats.cells > 1);
+                assert_eq!(red(&gpu), red(&cpu.px), "cached={cached} visible={visible} paged={paged}");
+                assert_eq!(gpu[24 * 320 + 256], crop[0]);
+                if visible {
+                    assert_eq!(single, crop);
+                }
+            }
+        }
+    }
+    let mut check = |d: &Document| {
+        let cpu = photocraft_compose::flatten(d);
+        for (comp, paged) in [(&mut g.comp, false), (&mut g.paged, true)] {
+            let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, d, area).unwrap();
+            assert!(!paged || stats.cells > 1);
+            eprintln!("{} cells, cpu={:?}, gpu={:?}", stats.cells, red(&cpu.px), red(&gpu));
+            assert_eq!(red(&gpu), red(&cpu.px));
+            assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
+            let part = render_to_vec(comp, &g.device, &g.queue, d, Rect::new(255, 24, 257, 25)).unwrap();
+            assert_eq!(part, gpu[24 * 320 + 255..24 * 320 + 257]);
+        }
+    };
+    for source in [&outline, &cached, &pen] {
+        d.layers[2].content = LayerContent::Shape(source.clone());
+        for visible in [false, true] {
+            d.layers[2].visible = visible;
+            check(&d);
+        }
+    }
+    base.feather = 0.0;
+    base.cache = Some(photocraft_vector::render_shape(&base, PixelFormat::RGBA8, area));
+    let mut solid = Layer::new("solid", LayerContent::Fill(paint.clone()));
+    solid.fill_cache = Some(FillCache { fill: paint, surface: Surface::with_default(PixelFormat::RGBA8, &ink) });
+    for replacement in [Layer::new("plain", LayerContent::Shape(base)), solid] {
+        d.layers[1] = replacement;
+        for source in [&outline, &cached] {
+            d.layers[2].content = LayerContent::Shape(source.clone());
+            check(&d);
+        }
+    }
+}
+
+#[test]
 fn rgb8_identity_shadow_preserves_clear_neighbors_on_pages() {
     let Some(mut g) = gpu() else { return };
     let mut doc = Document::new("chain", Size::new(1537, 1), ColorMode::Rgb, SampleType::U8);

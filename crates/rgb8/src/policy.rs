@@ -17,6 +17,7 @@ pub struct Inputs<'a> {
     pub curve: fn(&[photocraft_doc::adjust::CurvePoint], &[bool]) -> Vec<f32>,
     pub mask: &'a dyn Fn(&Layer, Rect) -> Option<Vec<f32>>,
     pub group_mask: &'a dyn Fn(&Layer, Rect, bool) -> GroupMask,
+    /// Effect shape, or the unmasked stroke of a direct zero-Fill clip without effects.
     pub shape: &'a dyn Fn(&Layer, Rect) -> Vec<f32>,
     pub reach: &'a dyn Fn(&Layer) -> Option<Rect>,
     pub margin: fn(&Layer) -> i32,
@@ -553,6 +554,75 @@ fn effect_active(base: &Layer, rect: Rect, cx: &Work) -> Active {
     Active::Mask(out)
 }
 
+/// Cold query (including historical prefixes) for a hard, unaligned solid
+/// shape. A rasterizer sums f32 cell deltas from its leftmost column. Preserve
+/// each part's own clipped origin, even for a one-pixel request on a later page.
+pub fn split_ink<F: Fn(Rect) -> Vec<[f32; 4]>>(
+    sh: &photocraft_doc::vector::ShapeLayer,
+    canvas: Rect,
+    rect: Rect,
+    compile: impl Fn(&photocraft_doc::vector::ShapeLayer) -> (Option<Rect>, F),
+) -> Vec<f32> {
+    let alpha = |fill, stroke| {
+        let (bounds, render) = compile(&photocraft_doc::vector::ShapeLayer { path: sh.path.clone(), fill, stroke, ..Default::default() });
+        let mut bytes = vec![0; rect.width() as usize * rect.height() as usize];
+        let bounds = bounds.unwrap_or(Rect::EMPTY).intersect(&canvas);
+        let part = bounds.intersect(&rect);
+        if !part.is_empty() {
+            // At most one tile of scratch, or one source row if wider.
+            let width = (part.x1 - bounds.x0) as usize;
+            let rows = ((photocraft_geom::TILE_SIZE as usize).pow(2) / width).max(1);
+            for y in (part.y0..part.y1).step_by(rows) {
+                let band = Rect::new(bounds.x0, y, part.x1, part.y1.min(y.saturating_add(rows as i32)));
+                for (dy, row) in render(band).chunks_exact(width).enumerate() {
+                    let offset = ((y - rect.y0) as usize + dy) * rect.width() as usize + (part.x0 - rect.x0) as usize;
+                    for (x, p) in row[(part.x0 - bounds.x0) as usize..].iter().enumerate() {
+                        photocraft_color::write_sample(&mut bytes, SampleType::U8, offset + x, p[3]);
+                    }
+                }
+            }
+        }
+        bytes
+    };
+    let mut stroke = alpha(None, sh.stroke.clone());
+    if let Some(cache) = &sh.cache {
+        let fill = alpha(sh.fill.clone(), None);
+        let mut pixels = vec![[0; 4]; fill.len()];
+        cache.read_rgba8_into(rect, &mut pixels);
+        // Exact support of shape_split::fit_sample for RGBA8. An opaque fill
+        // keeps the path stroke. Otherwise any positive byte difference
+        // divided by the uncovered fraction is at least one output level.
+        for ((s, f), p) in stroke.iter_mut().zip(fill).zip(pixels) {
+            if f < 255 {
+                *s = p[3].saturating_sub(f);
+            }
+        }
+    }
+    stroke.into_iter().map(|s| f32::from(s != 0)).collect()
+}
+
+/// With zero Fill the split stroke alone paints. Its fitted alpha can differ
+/// from the combined cache, and the path can draw even without a cache.
+fn split_clip_active(layer: &Layer, rect: Rect, reach: Rect, cx: &Work) -> Active {
+    let area = rect.intersect(&cx.canvas).intersect(&reach);
+    if area.is_empty() || layer.opacity == 0.0 {
+        return Active::None;
+    }
+    let mut covered = vec![false; rect.width() as usize * rect.height() as usize];
+    for tile in area.tiles() {
+        let part = tile.rect().intersect(&area);
+        let alpha = (cx.shape)(layer, part);
+        for y in part.y0..part.y1 {
+            let src = (y - part.y0) as usize * part.width() as usize;
+            let dst = (y - rect.y0) as usize * rect.width() as usize + (part.x0 - rect.x0) as usize;
+            for x in 0..part.width() as usize {
+                covered[dst + x] = alpha[src + x] > 0.0;
+            }
+        }
+    }
+    if covered.contains(&true) { mask_active(layer, rect, cx, Active::Mask(covered)) } else { Active::None }
+}
+
 /// Where `base` (with its clipped layers) may alter the backdrop in a way outside the byte model.
 fn group_active(base: &Layer, clipped: &[Layer], rect: Rect, cx: &Work, need: Need) -> Active {
     if need == Need::Shape && matches!(base.content, LayerContent::Adjustment(_)) {
@@ -604,6 +674,25 @@ fn group_active(base: &Layer, clipped: &[Layer], rect: Rect, cx: &Work, need: Ne
         // Shape, effect and isolated projections keep ordinary coverage.
         let mask = if plain { (cx.group_mask)(base, rect, !clipped.is_empty()).values } else { (cx.mask)(base, rect) };
         return masked_content(children, mask);
+    }
+    // A closed inside stroke stays within the path. Require a finite reach:
+    // a nontransparent cache default can affect the fit across distant tiles.
+    if need == Need::ReplacementClip
+        && base.clipped
+        && base.fill_opacity == 0.0
+        && (0.0..=1.0).contains(&base.opacity)
+        && let LayerContent::Shape(sh) = &base.content
+        && plain_normal(base)
+        && !sh.has_soft_mask()
+        && !sh.use_aligned_rendering
+        && !sh.path.inverted
+        && matches!(sh.fill, Some(Fill::Solid(_)))
+        && sh.stroke.as_ref().is_some_and(|s| s.align == photocraft_doc::vector::StrokeAlign::Inside && matches!(s.paint, Fill::Solid(_)))
+        && sh.path.subpaths.iter().all(|p| p.closed)
+        && sh.cache.as_ref().is_none_or(|s| s.format() == PixelFormat::RGBA8)
+        && let Some(reach) = (cx.reach)(base)
+    {
+        return split_clip_active(base, rect, reach, cx);
     }
     // Plain direct clips draw atop the replacement at Opacity × Fill.
     // Stroke splits and special blending options cannot use this shortcut.
@@ -803,15 +892,18 @@ fn empty_rgba8_window(s: &Surface, rect: Rect) -> bool {
     !s.has_tiles_in(rect) && s.default_pixel().last() == Some(&0.0)
 }
 
+fn plain_normal(l: &Layer) -> bool {
+    l.blend == BlendMode::Normal
+        && l.advanced.is_default()
+        && l.blend_if.is_default()
+        && l.excluded_channels == 0
+        && !has_effects(l)
+        && l.frame.is_none()
+        && l.video.is_none()
+}
+
 fn plain_byte_source(l: &Layer) -> Option<ByteBase<'_>> {
-    if l.blend != BlendMode::Normal
-        || !l.advanced.is_default()
-        || !l.blend_if.is_default()
-        || l.excluded_channels != 0
-        || has_effects(l)
-        || l.frame.is_some()
-        || l.video.is_some()
-    {
+    if !plain_normal(l) {
         return None;
     }
     let surface = match &l.content {
@@ -827,6 +919,20 @@ fn plain_byte_source(l: &Layer) -> Option<ByteBase<'_>> {
         // Plain shapes use the original cache on both backends. A vector
         // stroke can instead split the layer into separately rendered parts.
         LayerContent::Shape(sh) if sh.stroke.is_none() && !sh.has_soft_mask() => sh.cache.as_ref()?,
+        // The path feather is already in the cached alpha. Only the forward
+        // replacement scan may use its opaque interior, never a direct clip.
+        LayerContent::Shape(sh)
+            if !l.clipped
+                && sh.fill.is_some()
+                && sh.stroke.is_none()
+                && sh.density == 1.0
+                && sh.feather.is_finite()
+                && sh.feather > 0.0
+                && l.mask.is_none()
+                && l.vector_mask.is_none() =>
+        {
+            sh.cache.as_ref()?
+        }
         _ => return None,
     };
     (surface.format() == PixelFormat::RGBA8).then_some(ByteBase::Pixels(surface))

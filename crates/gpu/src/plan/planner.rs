@@ -1050,8 +1050,15 @@ impl<'a> Planner<'a> {
     fn shape_part(&mut self, layer: &'a Layer, role: Role, surface: Surface) -> Slot {
         let mut p = Pass::new(Kernel::Content, 0);
         p.color = photocraft_raster::to_rgba(&surface.format(), &surface.default_pixel());
-        if surface.tile_count() > 0 {
-            p.tex = Some(TexUse { layer: layer.id, role, surface: SurfaceRef::Derived(std::sync::Arc::new(surface)) });
+        let track = role == Role::Stroke && layer.clipped && layer.fill_opacity == 0.0 && surface.format() == photocraft_color::PixelFormat::RGBA8;
+        if track || surface.tile_count() > 0 {
+            let surface = std::sync::Arc::new(surface);
+            if track {
+                self.steps.strokes.insert(std::ptr::from_ref(layer), surface.clone());
+            }
+            if surface.tile_count() > 0 {
+                p.tex = Some(TexUse { layer: layer.id, role, surface: SurfaceRef::Derived(surface) });
+            }
         }
         self.emit(p)
     }

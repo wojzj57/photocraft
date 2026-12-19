@@ -833,6 +833,222 @@ fn plain_shape_cache_replaces_the_byte_backdrop_only_under_opaque_ink() {
 }
 
 #[test]
+fn feathered_shape_replaces_only_under_opaque_cached_ink() {
+    use photocraft_color::Color;
+    use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, Subpath, VectorMask};
+    use photocraft_doc::{Effect, FxCommon};
+
+    let mut d = rgb8_doc(320, 48);
+    let area = d.bounds();
+    let ink = rgba8([1, 1, 2, 255]);
+    let color = Color::rgb(ink[0], ink[1], ink[2]);
+    let mut shape = ShapeLayer {
+        path: Path::new(vec![Subpath::polygon(&[(236.0, 10.0), (276.0, 10.0), (276.0, 38.0), (236.0, 38.0)])]),
+        fill: Some(Fill::Solid(color)),
+        feather: 2.3,
+        ..ShapeLayer::default()
+    };
+    let pixels = photocraft_vector::render_shape(&shape, PixelFormat::RGBA8, area);
+    let mut samples = vec![[0; 4]; 320 * 48];
+    pixels.read_rgba8_into(area, &mut samples);
+    let counts = [0..=0, 1..=253, 254..=254, 255..=255].map(|a| samples.iter().filter(|p| a.contains(&p[3])).count());
+    eprintln!("cached alpha 0/1..253/254/255: {counts:?}");
+    assert!(counts.iter().all(|&n| n > 0));
+    shape.cache = Some(pixels.clone());
+    let mut top = Layer::raster("exclude", PixelFormat::RGBA8);
+    top.surface_mut().unwrap().fill_rect(area, &rgba8([32, 37, 38, 4]));
+    top.blend = BlendMode::Exclusion;
+    d.layers.extend([Layer::new("under", LayerContent::Raster(Surface::with_default(PixelFormat::RGBA32F, &ink))), top]);
+    let point = Rect::new(255, 24, 256, 25);
+    let probe = |doc: &Document| out_bytes(&render(doc, point))[0];
+    let float = probe(&d);
+    d.layers.insert(1, Layer::new("cached", LayerContent::Raster(pixels)));
+    let expected = render(&d, area);
+    let byte = probe(&d);
+    assert_ne!(byte, float);
+    d.layers[1].content = LayerContent::Shape(shape.clone());
+    let cache = PrefixCache::default();
+    let whole = render(&d, area);
+    eprintln!("opaque shape={:?}, raster={byte:?}, float={float:?}", probe(&d));
+    assert_eq!(probe(&d), byte);
+    assert!(whole == expected);
+    assert!(whole == render_tiled(&d, area, 256));
+    for _ in 0..2 {
+        assert!(whole == render_cached(&d, area, &cache));
+    }
+
+    // Transparent samples preserve an earlier byte base, partial coverage consumes it.
+    let mut known = d.clone();
+    known.layers[0].content = LayerContent::Raster(Surface::with_default(PixelFormat::RGBA8, &ink));
+    for (p, src) in out_bytes(&render(&known, area)).iter().zip(&samples) {
+        assert_eq!(*p, if matches!(src[3], 0 | 255) { byte } else { float });
+    }
+    let mut clip = Layer::raster("clip", PixelFormat::RGBA8);
+    clip.clipped = true;
+    clip.surface_mut().unwrap().fill_rect(point, &ink);
+    let mut clipped = d.clone();
+    clipped.layers.insert(2, clip);
+    assert_eq!(out_bytes(&render(&clipped, Rect::new(255, 24, 257, 25))), [float, byte]);
+
+    // Keep the identical opaque cache while varying the guards independently.
+    let mut guarded = d.clone();
+    guarded.layers[1].mask = Some(LayerMask::reveal_all());
+    assert_eq!(probe(&guarded), float);
+    guarded.layers[1].mask = None;
+    guarded.layers[1].vector_mask = Some(VectorMask::new(Path::default()));
+    assert_eq!(probe(&guarded), float);
+    guarded.layers[1].vector_mask = None;
+    guarded.layers[1].effects.items.push(Effect::ColorOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), color });
+    assert_eq!(probe(&guarded), float);
+    for variant in [
+        ShapeLayer { stroke: Some(ShapeStroke::default()), ..shape.clone() },
+        ShapeLayer { density: 0.5, ..shape.clone() },
+        ShapeLayer { fill: None, ..shape.clone() },
+    ] {
+        let mut guarded = d.clone();
+        guarded.layers[1].content = LayerContent::Shape(variant);
+        assert_eq!(probe(&guarded), float);
+    }
+    // The new base rule must not admit a soft shape as a zero-Fill direct clip.
+    let mut soft_clip = Layer::new("soft clip", LayerContent::Shape(shape.clone()));
+    soft_clip.clipped = true;
+    soft_clip.fill_opacity = 0.0;
+    clipped.layers[2] = soft_clip;
+    assert_eq!(probe(&clipped), float);
+
+    shape.path = shape.path.transform(&photocraft_geom::Affine::translate(20.0, 0.0));
+    shape.cache = Some(photocraft_vector::render_shape(&shape, PixelFormat::RGBA8, area));
+    d.layers[1].content = LayerContent::Shape(shape);
+    let moved = render(&d, area);
+    assert_eq!(probe(&d), float);
+    assert!(moved == render_cached(&d, area, &cache));
+    assert_eq!(render_cached(&d, point, &cache).px, render(&d, point).px);
+    assert!(cache.hits() > 0);
+}
+
+#[test]
+fn split_shape_clip_tracks_the_stroke_over_cached_replacements() {
+    use photocraft_color::Color;
+    use photocraft_doc::FillCache;
+    use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
+    use photocraft_raster::Surface;
+
+    let mut d = Document::new("split", Size::new(320, 48), ColorMode::Rgb, SampleType::U8);
+    let area = d.bounds();
+    let ink = [1.0 / 255.0, 1.0 / 255.0, 2.0 / 255.0, 1.0];
+    let paint = Fill::Solid(Color::rgb(ink[0], ink[1], ink[2]));
+    let mut base = ShapeLayer {
+        path: Path::new(vec![Subpath::polygon(&[(236.0, 10.0), (276.0, 10.0), (276.0, 38.0), (236.0, 38.0)])]),
+        feather: 2.3,
+        fill: Some(paint.clone()),
+        ..ShapeLayer::default()
+    };
+    base.cache = Some(photocraft_vector::render_shape(&base, PixelFormat::RGBA8, area));
+    let mut pen = ShapeLayer {
+        path: Path::new(vec![Subpath::polygon(&[(253.0, 14.0), (273.0, 14.0), (273.0, 34.0), (253.0, 34.0)])]),
+        fill: Some(Fill::Solid(Color::WHITE)),
+        stroke: Some(ShapeStroke { width: 4.0, align: StrokeAlign::Inside, ..ShapeStroke::default() }),
+        ..ShapeLayer::default()
+    };
+    let mut clip = Layer::new("stroke", LayerContent::Shape(pen.clone()));
+    clip.clipped = true;
+    clip.fill_opacity = 0.0;
+    clip.opacity = 0.25;
+    let mut top = Layer::raster("exclude", PixelFormat::RGBA8);
+    top.surface_mut().unwrap().fill_rect(area, &[32.0 / 255.0, 37.0 / 255.0, 38.0 / 255.0, 4.0 / 255.0]);
+    top.blend = BlendMode::Exclusion;
+    d.layers.extend([
+        Layer::new("under", LayerContent::Raster(Surface::with_default(PixelFormat::RGBA32F, &ink))),
+        Layer::new("base", LayerContent::Shape(base.clone())),
+        clip,
+        top,
+    ]);
+    let red = |px: &[[f32; 4]]| [246, 255, 256, 263].map(|x| (px[24 * 320 + x][0] * 255.0).round() as u8);
+    let cache = PrefixCache::default();
+    let mut plain = base.clone();
+    plain.feather = 0.0;
+    plain.cache = Some(photocraft_vector::render_shape(&plain, PixelFormat::RGBA8, area));
+    let mut solid = Layer::new("solid", LayerContent::Fill(paint.clone()));
+    solid.fill_cache = Some(FillCache { fill: paint, surface: Surface::with_default(PixelFormat::RGBA8, &ink) });
+    let mut cached = pen.clone();
+    cached.cache = Some(photocraft_vector::render_shape(&cached, PixelFormat::RGBA8, area));
+    let outline = pen.clone();
+    pen.stroke = None;
+    // The faint stroke straddles a byte boundary if the scan restarts at x=256.
+    let mut edge = d.clone();
+    let point = Rect::new(256, 24, 257, 25);
+    for cached in [true, false] {
+        let mut faint = outline.clone();
+        faint.path = Path::new(vec![Subpath::polygon(&[(251.5, 14.0), (260.98, 14.0), (260.98, 34.0), (251.5, 34.0)])]);
+        faint.stroke.as_mut().unwrap().opacity = 0.0980392;
+        if cached {
+            faint.cache = Some(photocraft_vector::render_shape(&faint, PixelFormat::RGBA8, area));
+        }
+        edge.layers[2].content = LayerContent::Shape(faint.clone());
+        let patterns = pattern::PreparedPatterns::new(&[], pattern::PREPARED_PATTERN_BYTES);
+        let row = Rect::new(250, 24, 263, 25);
+        let permissions = |r| {
+            let _tail = crate::rgb8::TailGuard::set(crate::rgb8::ByteTail::Safe);
+            let cx = Ctx::for_doc(&edge, &patterns);
+            crate::rgb8::stack_tails(&edge.layers, r, &cx, None).last().unwrap().clone()
+        };
+        // Query before the first draw so even a cold prefix has to agree with the fitted stroke.
+        let cold = permissions(row);
+        let single = permissions(point);
+        let (_, stroke) = crate::shape_split::split(&faint, area, d.depth).unwrap();
+        let warm = permissions(row);
+        assert!(stroke.pixel(256, 24)[3] > 0.0);
+        assert!(!single.permits(0));
+        for (i, x) in (row.x0..row.x1).enumerate() {
+            let clear = stroke.pixel(x, 24)[3] == 0.0;
+            assert_eq!((cold.permits(i), warm.permits(i)), (clear, clear), "cached={cached} x={x}");
+        }
+        for visible in [true, false, true] {
+            edge.layers[2].visible = visible;
+            let full = render(&edge, area);
+            assert_eq!(full.px[24 * 320 + 256], render(&edge, point).px[0]);
+            assert!(full == render_cached(&edge, area, &cache));
+        }
+    }
+    let mut rows = Vec::new();
+    for replacement in [d.layers[1].clone(), Layer::new("plain", LayerContent::Shape(plain)), solid] {
+        d.layers[1] = replacement;
+        for clip in [&outline, &cached, &pen] {
+            d.layers[2].content = LayerContent::Shape(clip.clone());
+            d.layers[2].visible = false;
+            let off = render_cached(&d, area, &cache);
+            d.layers[2].visible = true;
+            let on = render(&d, area);
+            assert!(on == render_tiled(&d, area, 320));
+            for _ in 0..2 {
+                assert!(on == render_cached(&d, area, &cache));
+            }
+            let damage = change_bounds(&d.layers[2], area).unwrap();
+            assert!(!damage.contains(246, 24));
+            assert!(off.px.iter().zip(&on.px).enumerate().all(|(i, (a, b))| a == b || damage.contains(i as i32 % 320, i as i32 / 320)));
+            for x in [246, 255, 256, 263] {
+                assert_eq!(render(&d, Rect::new(x, 24, x + 1, 25)).px[0], on.px[24 * 320 + x as usize]);
+            }
+            d.layers[2].mask = Some(LayerMask::hide_all());
+            assert!(off == render_cached(&d, area, &cache));
+            d.layers[2].mask = None;
+            d.layers[2].visible = false;
+            assert!(off == render_cached(&d, area, &cache));
+            rows.push((red(&off.px), red(&on.px)));
+        }
+    }
+    for r in rows.chunks_exact(3) {
+        assert_eq!(r[0], r[1]);
+        assert_eq!(r[2].0, r[2].1);
+        let (off, on) = r[0];
+        assert_eq!([on[0], on[3]], [off[0], off[3]]);
+        assert_ne!(off[1], on[1]);
+        assert_eq!(on[1], on[2]);
+    }
+    assert!(cache.hits() > 0);
+}
+
+#[test]
 fn a_float_consumer_cannot_restart_rounding_without_a_new_byte_base() {
     let mut d = overlay_chain(3);
     let plain = render(&d, d.bounds());

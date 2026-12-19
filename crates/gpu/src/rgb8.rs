@@ -17,6 +17,8 @@ pub(crate) struct Steps {
     /// Group mix to all its mask reads in the same clipping unit.
     /// Checkpoints cannot split this unit. Only the original mix owns an upload.
     pub clip_masks: HashMap<usize, Vec<usize>>,
+    /// Share the plan's fitted stroke, including a completely empty one.
+    pub strokes: HashMap<*const Layer, std::sync::Arc<photocraft_raster::Surface>>,
     uniform: bool,
 }
 
@@ -96,7 +98,22 @@ fn analyze(doc: &Document, layers: &[Layer], rect: Rect, groups: Option<(&Steps,
             }
             group
         },
-        shape: &|l, r| compose::layer_shape(doc, l, r),
+        shape: &|l, r| {
+            if l.clipped
+                && !policy::has_effects(l)
+                && compose::split_layer_fill(l)
+                && let photocraft_doc::LayerContent::Shape(sh) = &l.content
+            {
+                if let Some(stroke) = groups.and_then(|(steps, _)| steps.strokes.get(&std::ptr::from_ref(l))) {
+                    return stroke.read_region(r).chunks_exact(4).map(|p| p[3]).collect();
+                }
+                return policy::split_ink(sh, canvas, r, |part| {
+                    let c = photocraft_vector::CompiledShape::new(part, photocraft_vector::DEFAULT_TOLERANCE, canvas);
+                    (c.bounds(), move |r| c.render_rgba(r))
+                });
+            }
+            compose::layer_shape(doc, l, r)
+        },
         source: advanced::effects_source,
         shapeless: advanced::shapeless,
         stroke: &|l| compose::shape_split::frame_stroke(l, canvas, doc.depth),

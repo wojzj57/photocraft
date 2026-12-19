@@ -71,7 +71,22 @@ pub(crate) fn stack_tails(layers: &[Layer], rect: Rect, cx: &Ctx, render_mode: O
                 curve: crate::adjust::contour_curve_lut,
                 mask: &|l, r| crate::mask_vals(l, r, cx),
                 group_mask: &|l, r, clipped| group_mask(l, r, clipped, cx),
-                shape: &|l, r| crate::extents::effect_shape(l, r, cx),
+                shape: &|l, r| {
+                    if l.clipped
+                        && !policy::has_effects(l)
+                        && crate::split_layer_fill(l)
+                        && let photocraft_doc::LayerContent::Shape(sh) = &l.content
+                    {
+                        if let Some(stroke) = crate::shape_split::cached_stroke(sh, cx.canvas, r) {
+                            return stroke.read_region(r).chunks_exact(4).map(|p| p[3]).collect();
+                        }
+                        return policy::split_ink(sh, cx.canvas, r, |part| {
+                            let c = photocraft_vector::CompiledShape::new(part, photocraft_vector::DEFAULT_TOLERANCE, cx.canvas);
+                            (c.bounds(), move |r| c.render_rgba(r))
+                        });
+                    }
+                    crate::extents::effect_shape(l, r, cx)
+                },
                 reach: &crate::effects_reach,
                 margin: crate::effects::margin,
                 source: crate::advanced::effects_source,
