@@ -2975,7 +2975,7 @@ fn remove_hint_keeps_the_clipping_base_when_damage_is_unknown() {
             let surface = base.surface_mut().unwrap();
             surface.fill_rect(Rect::new(12, 8, 172, 88), &[0.2, 0.5, 0.6, 1.0]);
             surface.fill_rect(Rect::new(55, 47, 57, 49), &[0.1, 0.1, 0.1, 1.0]);
-            let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+            let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { panic!("a drop shadow") };
             shadow.use_global_light = false;
             shadow.angle = 0.0;
             shadow.distance = 4.0;

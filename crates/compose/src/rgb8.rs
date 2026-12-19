@@ -78,7 +78,7 @@ pub(crate) fn stack_tails(layers: &[Layer], rect: Rect, cx: &Ctx, render_mode: O
                         && let photocraft_doc::LayerContent::Shape(sh) = &l.content
                     {
                         if let Some(stroke) = crate::shape_split::cached_stroke(sh, cx.canvas, r) {
-                            return stroke.read_region(r).chunks_exact(4).map(|p| p[3]).collect();
+                            return stroke.read_region(r).as_chunks::<4>().0.iter().map(|p| p[3]).collect();
                         }
                         return policy::split_ink(sh, cx.canvas, r, |part| {
                             let c = photocraft_vector::CompiledShape::new(part, photocraft_vector::DEFAULT_TOLERANCE, cx.canvas);

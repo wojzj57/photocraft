@@ -27,7 +27,7 @@ fn shadow_base() -> Document {
     for y in 12..36 {
         base.surface_mut().unwrap().fill_rect(Rect::new(17 + (y - 12) / 2, y, 44, y + 1), &[0.2, 0.5, 0.6, 1.0]);
     }
-    let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+    let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { panic!("a drop shadow") };
     shadow.color = Color::BLACK;
     shadow.use_global_light = false;
     shadow.angle = 0.0;
@@ -290,7 +290,7 @@ fn identity_shadow_keeps_unpainted_neighbors_through_undo_and_redo() {
         let mut mark = Layer::raster("shadow", PixelFormat::RGBA8);
         let id = mark.id;
         mark.surface_mut().unwrap().write_pixel(0, 0, &[1.0; 4]);
-        let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+        let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { panic!("a drop shadow") };
         shadow.size = size;
         shadow.spread = spread;
         shadow.distance = 600.0;
@@ -593,7 +593,7 @@ fn shadow_row(width: u32, distance: f32, contour: &str) -> (Document, LayerId) {
     let mut dots = Layer::raster("dots", d.pixel_format());
     dots.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 1, 1), &[1.0; 4]);
     let id = dots.id;
-    let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+    let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { panic!("a drop shadow") };
     shadow.use_global_light = false;
     shadow.angle = 180.0;
     shadow.distance = distance;
@@ -668,7 +668,7 @@ fn a_group_shadow_keeps_its_ancestors_reach_even_after_an_unbounded_step() {
         let mut group = Layer::group("shadow", vec![child]);
         group.effects = effects;
         let mut parent = Layer::group("outer", vec![group]);
-        let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+        let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { panic!("a drop shadow") };
         shadow.use_global_light = false;
         shadow.angle = 180.0;
         shadow.distance = 10.0;

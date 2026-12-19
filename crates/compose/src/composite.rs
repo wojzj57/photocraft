@@ -401,7 +401,7 @@ pub(crate) fn composite_pixel_layer(layer: &Layer, surf: &Surface, backdrop: &mu
             }
         }
         match (plan, &view) {
-            (Some(plan), Some(view)) => crate::rgb8::blend_row(dst, &row, mask_row, plan, &view, ry * w),
+            (Some(plan), Some(view)) => crate::rgb8::blend_row(dst, &row, mask_row, plan, view, ry * w),
             _ => blend_span_fill(dst, &row, rect.x0, y, layer.blend, layer.opacity, layer.fill_opacity, gamma),
         }
     }

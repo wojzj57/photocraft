@@ -112,7 +112,7 @@ fn analyze(doc: &Document, layers: &[Layer], rect: Rect, groups: Option<(&Steps,
                 && let photocraft_doc::LayerContent::Shape(sh) = &l.content
             {
                 if let Some(stroke) = groups.and_then(|(steps, _)| steps.strokes.get(&std::ptr::from_ref(l))) {
-                    return stroke.read_region(r).chunks_exact(4).map(|p| p[3]).collect();
+                    return stroke.read_region(r).as_chunks::<4>().0.iter().map(|p| p[3]).collect();
                 }
                 return policy::split_ink(sh, canvas, r, |part| {
                     let c = photocraft_vector::CompiledShape::new(part, photocraft_vector::DEFAULT_TOLERANCE, canvas);
@@ -283,7 +283,7 @@ impl Run {
         record[12..16].copy_from_slice(&self.bits.to_le_bytes());
         if self.view.is_some() {
             let r = self.region;
-            for (slot, n) in record[144..160].chunks_exact_mut(4).zip([r.x0, r.y0, r.width() as i32, r.height() as i32]) {
+            for (slot, n) in record[144..160].as_chunks_mut::<4>().0.iter_mut().zip([r.x0, r.y0, r.width() as i32, r.height() as i32]) {
                 slot.copy_from_slice(&n.to_le_bytes());
             }
         }

@@ -14,7 +14,7 @@ mod rgb8_exterior {
             layer.surface_mut().unwrap().fill_rect(Rect::new(17 + (y - 12) / 2, y, 44, y + 1), &[0.2, 0.5, 0.6, 1.0]);
         }
         doc.layers.push(layer);
-        let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+        let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { panic!("a drop shadow") };
         shadow.color = Color::BLACK;
         shadow.use_global_light = false;
         shadow.angle = 0.0;

@@ -278,7 +278,7 @@ impl Prefix {
         }
         let reserve_main = lower && !self.chunks.contains_key(&cell);
         let chunks = if lower { &mut self.lower } else { &mut self.chunks };
-        if !chunks.contains_key(&cell) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = chunks.entry(cell) {
             let required = if reserve_main { cell_bytes.saturating_mul(2) } else { cell_bytes };
             if cell_bytes == 0 || required > self.budget.saturating_sub(self.bytes).saturating_sub(reserved) {
                 return;
@@ -294,7 +294,7 @@ impl Prefix {
                 view_formats: &[],
             });
             self.bytes = self.bytes.saturating_add(cell_bytes);
-            chunks.insert(cell, Chunk { tex, covered: Vec::new(), checkpoint, bytes: cell_bytes });
+            slot.insert(Chunk { tex, covered: Vec::new(), checkpoint, bytes: cell_bytes });
         }
         let Some(chunk) = chunks.get_mut(&cell) else { return };
         if chunk.checkpoint != checkpoint {

@@ -3014,7 +3014,6 @@ fn a_soft_group_opened_at_fractional_strength_tracks_further_edits() {
 
 #[test]
 fn translated_soft_adjustments_use_the_document_grid_and_restore_the_held_image() {
-    use crate::app::framework::BuildApp as _;
     for threshold in [true, false] {
         let (mut app, red, _) = fractional_window(threshold);
         app.ui.tool = Tool::Move;
@@ -3329,7 +3328,6 @@ fn a_reduced_warp_filters_the_final_document_colours_after_translation() {
 
 #[test]
 fn linked_mask_edits_survive_entering_and_leaving_an_integer_translation() {
-    use crate::app::framework::BuildApp as _;
     use photocraft_doc::{Path, Subpath, VectorMask};
 
     for threshold in [false, true] {

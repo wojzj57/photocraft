@@ -788,7 +788,7 @@ fn plain_shape_cache_replaces_the_byte_backdrop_only_under_opaque_ink() {
     // The same underlying float colour cannot prove a byte replacement.
     let red = |d: &Document| out_bytes(&check_tiles(d, &cache))[0][0];
     let mut absent = d.clone();
-    let LayerContent::Shape(sh) = &mut absent.layers[1].content else { unreachable!() };
+    let LayerContent::Shape(sh) = &mut absent.layers[1].content else { panic!("a shape") };
     sh.cache = None;
     let float = red(&absent);
     assert_ne!(float, red(&d));
@@ -813,7 +813,7 @@ fn plain_shape_cache_replaces_the_byte_backdrop_only_under_opaque_ink() {
         assert_eq!(red(&faded), float);
     }
 
-    let LayerContent::Shape(sh) = &mut d.layers[1].content else { unreachable!() };
+    let LayerContent::Shape(sh) = &mut d.layers[1].content else { panic!("a shape") };
     pixels.write_pixel(250, 0, &[0.0; 4]);
     pixels.write_pixel(251, 0, &[ink[0], ink[1], ink[2], 0.5]);
     sh.cache = Some(pixels);
@@ -1037,7 +1037,7 @@ fn split_shape_clip_tracks_the_stroke_over_cached_replacements() {
             rows.push((red(&off.px), red(&on.px)));
         }
     }
-    for r in rows.chunks_exact(3) {
+    for r in rows.as_chunks::<3>().0 {
         assert_eq!(r[0], r[1]);
         assert_eq!(r[2].0, r[2].1);
         let (off, on) = r[0];
