@@ -647,18 +647,49 @@ fn outer_softer_glow_spread_limits_whole_windows_to_byte_masks() {
             .map(|st| (st.radius, st.lut.clone().map(|l| (*l).clone()).unwrap_or_default()))
             .collect::<Vec<_>>()
     };
-    let check_width = |e: &Effect, width: f32, what: &str| {
+    let check_width = |e: &Effect, width: f32, byte: Option<f32>, what: &str| {
         let (r, w) = photocraft_compose::effects::tent_kernel(width);
-        let got = blurs(e, true);
+        let p = program_with(e, &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+        // The continuous program is the two separable passes with the exact LUT; a byte
+        // projection (builders.rs's rgb8 shadow arm) adds two LUT-free MBlur stages alongside it.
+        let continuous: Vec<_> = p.stages.iter().filter(|st| st.kernel == Kernel::MBlur && st.lut.is_some()).collect();
         if r <= 0 {
-            assert!(got.is_empty(), "{what}: width {width} is the identity blur, expected no MBlur pass, got {got:?}");
+            assert!(continuous.is_empty(), "{what}: width {width} is the identity blur, expected no MBlur pass, got {:?}", blurs(e, true));
+        } else {
+            assert_eq!(continuous.len(), 2, "{what}: two separable passes");
+            assert_eq!(continuous[0].p0, [0.0, r as f32, 0.0, 0.0], "{what}: horizontal axis");
+            assert_eq!(continuous[1].p0, [1.0, r as f32, 0.0, 0.0], "{what}: vertical axis");
+            for st in &continuous {
+                assert_eq!(st.radius, r, "{what}: kernel radius for width {width}");
+                let lut = st.lut.as_ref().map(|l| (**l).clone()).unwrap_or_default();
+                assert_eq!(lut.as_slice(), w.as_slice(), "{what}: taps for width {width}");
+            }
+        }
+        let byte_passes: Vec<_> = p.stages.iter().enumerate().filter(|(_, st)| st.kernel == Kernel::MBlur && st.lut.is_none()).collect();
+        let Some(n) = byte else {
+            assert!(byte_passes.is_empty(), "{what}: no byte projection expected, got {byte_passes:?}");
             return;
+        };
+        assert_eq!(byte_passes.len(), 2, "{what}: two byte-mask axes");
+        let (xi, x) = byte_passes[0];
+        let (_, y) = byte_passes[1];
+        let radius = (n - 1.0) as i32;
+        assert_eq!(x.p0, [0.0, n - 1.0, 1.0, 0.0], "{what}: horizontal byte window");
+        assert_eq!(y.p0, [1.0, n - 1.0, 1.0, 0.0], "{what}: vertical byte window");
+        for st in [x, y] {
+            assert_eq!(st.radius, radius, "{what}: byte window radius");
+            assert!(st.lut.is_none(), "{what}: byte windows carry no LUT");
         }
-        assert_eq!(got.len(), 2, "{what}: two separable passes");
-        for (radius, lut) in &got {
-            assert_eq!(*radius, r, "{what}: kernel radius for width {width}");
-            assert_eq!(lut.as_slice(), w.as_slice(), "{what}: taps for width {width}");
-        }
+        assert_eq!(x.out, None, "{what}: the horizontal byte pass is a temporary");
+        assert_eq!(y.a, Some(In::Val(xi)), "{what}: the vertical byte pass reads the horizontal one");
+        assert_eq!(y.out, Some(1), "{what}: the vertical byte pass writes the byte mask");
+        let spread = match x.a {
+            Some(In::Val(k)) => p.stages.get(k),
+            _ => None,
+        };
+        assert!(spread.is_some_and(|st| st.kernel == Kernel::MDilate), "{what}: both projections start at the same dilated spread");
+        assert!(p.stages.iter().any(|st| st.kernel == Kernel::MFinish && st.out == Some(0)), "{what}: the continuous map is still written");
+        assert_eq!(p.maps, 2, "{what}: continuous and byte maps are both kept");
     };
     let shared = |size: f32, spread: f32| photocraft_compose::effects::spread_split(size, spread).1;
     for (spread, width) in [(0.25, 13_i32), (0.24, 14)] {
@@ -670,20 +701,20 @@ fn outer_softer_glow_spread_limits_whole_windows_to_byte_masks() {
         assert_eq!(blurs(&effect, true), vec![(radius, taps); 2]);
     }
     // Guards: width stays spread_split's.
-    check_width(&Effect::OuterGlow(softer(10.0, 0.6, Contour::Linear)), shared(10.0, 0.6), "whole product with subtraction roundoff");
-    check_width(&Effect::OuterGlow(softer(10.0, 0.2, Contour::Linear)), shared(10.0, 0.2), "Size 10 Spread 20 % (whole product)");
-    check_width(&Effect::OuterGlow(softer(18.0, 0.0, Contour::Linear)), shared(18.0, 0.0), "Size 18 Spread 0");
-    check_width(&Effect::OuterGlow(softer(18.5, 0.25, Contour::Linear)), shared(18.5, 0.25), "fractional Size 18.5");
-    check_width(&Effect::OuterGlow(softer(10.0, 0.04, Contour::Linear)), shared(10.0, 0.04), "Size 10 Spread 4 % (radius 0)");
-    check_width(&Effect::OuterGlow(softer(3.0, 0.5, Contour::Linear)), shared(3.0, 0.5), "Size 3 Spread 50 % (degenerate width)");
-    check_width(&Effect::OuterGlow(softer(1.0, 0.5, Contour::Linear)), shared(1.0, 0.5), "Size 1 Spread 50 %");
-    check_width(&Effect::InnerGlow(softer(18.0, 0.25, Contour::Linear)), shared(18.0, 0.25), "inner glow Size 18 Spread 25 %");
+    check_width(&Effect::OuterGlow(softer(10.0, 0.6, Contour::Linear)), shared(10.0, 0.6), None, "whole product with subtraction roundoff");
+    check_width(&Effect::OuterGlow(softer(10.0, 0.2, Contour::Linear)), shared(10.0, 0.2), None, "Size 10 Spread 20 % (whole product)");
+    check_width(&Effect::OuterGlow(softer(18.0, 0.0, Contour::Linear)), shared(18.0, 0.0), None, "Size 18 Spread 0");
+    check_width(&Effect::OuterGlow(softer(18.5, 0.25, Contour::Linear)), shared(18.5, 0.25), None, "fractional Size 18.5");
+    check_width(&Effect::OuterGlow(softer(10.0, 0.04, Contour::Linear)), shared(10.0, 0.04), None, "Size 10 Spread 4 % (radius 0)");
+    check_width(&Effect::OuterGlow(softer(3.0, 0.5, Contour::Linear)), shared(3.0, 0.5), None, "Size 3 Spread 50 % (degenerate width)");
+    check_width(&Effect::OuterGlow(softer(1.0, 0.5, Contour::Linear)), shared(1.0, 0.5), None, "Size 1 Spread 50 %");
+    check_width(&Effect::InnerGlow(softer(18.0, 0.25, Contour::Linear)), shared(18.0, 0.25), None, "inner glow Size 18 Spread 25 %");
     let cone = Contour::Custom {
         name: "Cone".into(),
         points: [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)].iter().map(|&(input, output)| photocraft_doc::adjust::CurvePoint { input, output }).collect(),
         corners: vec![],
     };
-    check_width(&Effect::OuterGlow(softer(18.0, 0.25, cone)), shared(18.0, 0.25), "custom contour Size 18 Spread 25 %");
+    check_width(&Effect::OuterGlow(softer(18.0, 0.25, cone)), shared(18.0, 0.25), None, "custom contour Size 18 Spread 25 %");
     // A shadow with the same Size and Spread keeps the shared width.
     let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
     shadow.distance = 0.0;
@@ -691,7 +722,7 @@ fn outer_softer_glow_spread_limits_whole_windows_to_byte_masks() {
     shadow.spread = 0.25;
     shadow.contour = Contour::Linear;
     shadow.anti_alias = false;
-    check_width(&Effect::DropShadow(shadow), shared(18.0, 0.25), "drop shadow Size 18 Spread 25 %");
+    check_width(&Effect::DropShadow(shadow), shared(18.0, 0.25), Some(14.0), "drop shadow Size 18 Spread 25 %");
 }
 
 /// The second review thread on this PR asks what the Size 1 branch does to semi-transparent and
