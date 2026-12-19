@@ -41,6 +41,14 @@ pub(crate) struct ClipPreview {
     base_masks: MovingMasks,
     /// Adjustments to apply to the sampled and clipped result, in stack order.
     after: Option<StyledStack>,
+    /// A whole native raster whose soft adjustments can be sampled
+    /// independently at translated document positions.
+    can_translate: bool,
+    /// An empty run whose adjustments are deferred to the styled pass.
+    deferred_empty: bool,
+    /// Leave the original adjusted texture in place while the style
+    /// pass reads native texels directly from the held raster.
+    direct: bool,
     mesh_base: Option<Box<MeshBase>>,
     max_side: usize,
     /// The rectangle the moving texels cover, to prepare them again ([`Self::frame`]).
@@ -100,6 +108,9 @@ impl ClipPreview {
             base_ranges: None,
             base_masks: MovingMasks::default(),
             after: None,
+            can_translate: false,
+            deferred_empty: false,
+            direct: false,
             mesh_base: None,
             max_side,
             frame,
@@ -121,13 +132,14 @@ impl ClipPreview {
         (self.frame, self.max_side)
     }
 
-    /// Whether the moving layer is in a clipping group: the preview composites it.
+    /// A standalone base can need the destination mask pass even when
+    /// its adjustments must stay on the moving texture.
     pub(super) fn grouped(&self) -> bool {
-        self.group.is_some()
+        self.group.is_some() || self.after.is_some() || self.separate_masks()
     }
 
     pub(super) fn carries_adjustments(&self) -> bool {
-        self.after.is_none() && self.adjustments.active()
+        (self.after.is_none() || self.direct) && self.adjustments.active()
     }
 
     pub(super) fn separate_masks(&self) -> bool {
@@ -161,6 +173,10 @@ impl ClipPreview {
         // in compose_group. The base can still carry its adjustments, even
         // when one temporarily stops contributing and then returns.
         let empty = self.group.as_ref().is_some_and(|group| group.empty_over_base(doc));
+        // A transparent member can be skipped by the mesh without
+        // changing where the styled group evaluates its adjustments.
+        let bake = empty && self.group.as_ref().is_some_and(|g| g.plain_run(doc));
+        self.deferred_empty = empty && !bake;
         // Rebuilding linked coverage must not strip adjustments from the
         // held raster. An empty run still leaves those to the moving image
         // when a covering layer prevents an independent composite.
@@ -177,26 +193,47 @@ impl ClipPreview {
                     && l.excluded_channels == 0
                     && l.blend_if.ranges.iter().all(|[_, under]| under.is_full())
             });
-        let bare = (self.grouped() && !keep) || layer.is_some_and(effects::has_effects);
+        let bare = (self.group.is_some() && !keep) || layer.is_some_and(effects::has_effects);
         let adjustments_changed = self.adjustments.follow(doc, id, bare);
         // This Layer must see the sampled base colour. A visible member
         // must also receive the adjustments over the entire clipping run.
         let was_after = self.after.is_some();
         let stationary =
             layer.is_some_and(|l| l.mask.as_ref().is_some_and(|m| m.enabled && !m.linked) || l.vector_mask.as_ref().is_some_and(|m| m.enabled && !m.linked));
-        let after = independent && (stationary || self.adjustments.masked_adjustment() || (self.adjustments.tracking() && (!empty || ranges.is_some())));
+        let translating = self.can_translate && was_after;
+        // Enabling a linked mask leaves the translation sampler. Keep
+        // following what was baked into the base until the mask is gone.
+        // A held raster keeps its linked coverage when a live edit
+        // suspends the destination pass (for example, a change of
+        // opacity). Keep comparing that input independently of the pass.
+        let held_base = self.group.is_none()
+            && self.adjustments.tracking()
+            && self.frame == doc.bounds()
+            && self.frame.width().max(self.frame.height()) as usize <= self.max_side
+            && SOLO.plain_base(doc, id);
+        let standalone = held_base
+            && self.adjustments.active()
+            && layer.is_some_and(|l| l.visible && l.blend_if.is_default() && l.opacity == 1. && l.fill_opacity == 1.)
+            && doc.layers.iter().skip(1).any(|l| l.visible && super::preview::soft_group(l))
+            && SOLO.independent(doc);
+        self.can_translate = standalone && layer.is_some_and(|l| !is_masked(l));
+        let after = (self.can_translate && translating)
+            || (standalone && stationary)
+            || (independent && (stationary || self.adjustments.masked_adjustment() || (self.adjustments.tracking() && (!bake || ranges.is_some()))));
         if !after {
             self.after = None;
         } else if !was_after || adjustments_changed {
             self.after = Some(StyledStack::new(doc, id));
         }
+        let was_direct = self.direct;
+        self.direct &= self.can_translate && after;
         let conditioned = ranges.filter(|_| self.carries_adjustments());
         // A covering layer can change which adjustments we draw here. It
         // cannot change which masks move with the base. Keep tracking the
         // linked subset even after the last stationary mask rejoins it.
         let masks = layer
-            .filter(|_| plain.is_some() || conditioned.is_some())
-            .map(|l| MovingMasks::of(l, plain.is_some() && stationary && conditioned.is_none()))
+            .filter(|_| plain.is_some() || conditioned.is_some() || held_base)
+            .map(|l| MovingMasks::of(l, (plain.is_some() || (held_base && l.blend_if.is_default())) && stationary && conditioned.is_none()))
             .unwrap_or_default();
         let masks_changed = self.base_masks != masks;
         self.base_masks = masks;
@@ -205,7 +242,7 @@ impl ClipPreview {
         if ranges_changed {
             self.base_ranges = applied.cloned();
         }
-        was_after != after || (!after && adjustments_changed) || ranges_changed || masks_changed
+        was_after != after || was_direct != self.direct || ((!after || self.direct) && adjustments_changed) || ranges_changed || masks_changed
     }
 
     /// The pixels preparing this preview renders for the layer `id` of `doc`, so a large group
@@ -392,6 +429,18 @@ impl Group {
         doc.mode == ColorMode::Rgb && doc.depth == photocraft_color::SampleType::U8 && doc.layers.first().is_some_and(|l| l.id == id && Self::plain(l))
     }
 
+    // A transparent default with no stored tiles proves this
+    // ordinary raster contributes no covering pixels. A clipped
+    // member still goes through the compositor with its own blend.
+    fn transparent(l: &Layer) -> bool {
+        l.frame.is_none()
+            && l.advanced.is_default()
+            && l.excluded_channels == 0
+            && l.blend_if.is_default()
+            && !effects::has_effects(l)
+            && matches!(&l.content,LayerContent::Raster(s) if s.format()==PixelFormat::RGBA8 && s.tile_count()==0 && s.default_pixel().get(3)==Some(&0.))
+    }
+
     /// A plain clipping group can include the upper adjustments in its
     /// own composite only when nothing else draws over the group.
     fn independent(&self, doc: &Document) -> bool {
@@ -414,7 +463,18 @@ impl Group {
                     })
         }
         let Self::Base { clipped } = self else { return false };
-        clipped.iter().all(|(id, _)| doc.layer(*id).is_some_and(|l| !l.visible || Self::plain(l))) && doc.layers.iter().skip(1 + clipped.len()).all(adjustment)
+        clipped.iter().all(|(id, px)| {
+            doc.layer(*id).is_some_and(|l| !l.visible || Self::plain(l) || (px.as_ref().is_some_and(|r| r.rect.is_empty()) && Self::transparent(l)))
+        }) && doc
+            .layers
+            .iter()
+            .skip(1 + clipped.len())
+            .all(|l| adjustment(l) || (!clipped.is_empty() && !l.clipped && l.blend == BlendMode::Normal && Self::transparent(l)))
+    }
+
+    fn plain_run(&self, doc: &Document) -> bool {
+        let Self::Base { clipped } = self else { return false };
+        clipped.iter().all(|(id, _)| doc.layer(*id).is_some_and(|l| !l.visible || l.blend == BlendMode::Normal))
     }
 
     fn empty_over_base(&self, doc: &Document) -> bool {
@@ -423,7 +483,7 @@ impl Group {
             doc.layer(*id).is_some_and(|l| {
                 !l.visible
                     || (matches!(l.content, LayerContent::Raster(_))
-                        && l.blend == BlendMode::Normal
+                        && (l.blend == BlendMode::Normal || Self::transparent(l))
                         && !effects::has_effects(l)
                         && pixels.as_ref().is_some_and(|p| p.rect.is_empty()))
             })
@@ -569,6 +629,9 @@ impl StyledStack {
     }
 }
 
+// A standalone base uses the same destination sampler with no members.
+static SOLO: Group = Group::Base { clipped: Vec::new() };
+
 /// The open session's moving layer in its clipping group, as the framework's styled preview
 /// composites it.
 pub struct ClipSource<'a> {
@@ -579,6 +642,8 @@ pub struct ClipSource<'a> {
     clip: &'a Group,
     base_tested: bool,
     in_place: bool,
+    translated: bool,
+    held: Option<(&'a Surface, i32, i32)>,
     stationary: bool,
     after: Option<&'a StyledStack>,
     revision: u64,
@@ -590,15 +655,33 @@ impl<'a> ClipSource<'a> {
     pub fn new(app: &'a PhotocraftApp) -> Option<Self> {
         let (t, pv) = (app.ui.transform.as_ref()?, app.transform_preview.as_ref()?);
         let preview = pv.clip.as_ref()?;
-        let clip = preview.group.as_ref()?;
+        let clip = preview.grouped().then(|| preview.group.as_ref().unwrap_or(&SOLO))?;
         let st = app.session.active().filter(|st| st.doc.id == pv.doc.id)?;
         let layer = st.doc.layer(LayerId(t.layer)).filter(|l| l.visible)?;
+        // A deferred group mask already addresses the document. A
+        // full-size native raster on an integer translation can sample
+        // those tiles directly, including the identity transform.
+        let native = preview.deferred_empty
+            && preview.after.is_some()
+            && preview.frame == st.doc.bounds()
+            && t.placed.is_none()
+            && t.content_aware.is_none()
+            && pv.texture_frame.is_none()
+            && pv.texture_rect.is_none()
+            && native_grid(t, pv);
         Some(Self {
             doc: &st.doc,
             layer,
             clip,
             base_tested: preview.base_ranges.is_some(),
             in_place: t.untouched() && preview.frame == st.doc.bounds(),
+            translated: preview.can_translate || native,
+            held: if preview.direct {
+                let at = t.session.quad()[0];
+                Some((pv.doc.layer(layer.id)?.surface()?, at.x as i32, at.y as i32))
+            } else {
+                None
+            },
             stationary: preview.separate_masks(),
             after: preview.after.as_ref(),
             revision: transform_fx::revision_of(st.revision, layer),
@@ -658,8 +741,25 @@ impl ClipSource<'_> {
         if content.texels.len() != area.width() as usize * area.height() as usize {
             return None;
         }
-        let flat: Vec<f32> = content.texels.iter().flat_map(|p| *p).collect();
-        if let Some(s) = work.surface_mut() {
+        if let Some((held, dx, dy)) = self.held {
+            // At exact integer pixel centres the sampler only does the
+            // Color32 round trip. Outside the held frame keep transparent
+            // pixels, even when the layer extends beyond the document.
+            let dest = area.intersect(&self.doc.bounds().translate(dx, dy));
+            let s = work.surface_mut()?;
+            let mut row = vec![[0; 4]; dest.width() as usize];
+            let mut flat = Vec::with_capacity(row.len() * 4);
+            for y in dest.y0..dest.y1 {
+                let band = Rect::new(dest.x0, y, dest.x1, y + 1);
+                held.read_rgba8_into(band.translate(dx.saturating_neg(), dy.saturating_neg()), &mut row);
+                flat.clear();
+                flat.extend(
+                    row.iter().flat_map(|&[r, g, b, a]| egui::Color32::from_rgba_unmultiplied(r, g, b, a).to_srgba_unmultiplied().map(|v| f32::from(v) / 255.)),
+                );
+                s.write_region(band, &flat);
+            }
+        } else if let Some(s) = work.surface_mut() {
+            let flat: Vec<f32> = content.texels.iter().flat_map(|p| *p).collect();
             s.write_region(area, &flat);
         }
         let shown = Rect::new(plan.shown.x0, plan.shown.y0, plan.shown.x1, plan.shown.y1);
@@ -707,7 +807,8 @@ impl ClipSource<'_> {
             c.effects.reference = c.effects.reference.map(|(x, y)| (x * s, y * s));
             layers.push(c);
         }
-        let same_grid = self.in_place && mesh.is_none() && s == 1. && shown == self.doc.bounds();
+        let same_grid =
+            mesh.is_none() && s == 1. && ((self.in_place && shown == self.doc.bounds()) || (self.translated && self.doc.bounds().contains_rect(&shown)));
         for (mut adjustment, original) in self.after.into_iter().flat_map(|a| a.layers.iter().cloned().zip(&a.original)) {
             if same_grid && *original {
                 // The group's U16 tiles already address this grid. Child
@@ -730,6 +831,106 @@ impl ClipSource<'_> {
     }
 }
 
+fn native_grid(t: &super::FreeTransform, pv: &super::OpenPreview) -> bool {
+    let [[x, y], b, c, d] = t.quad_array();
+    let (w, h) = (pv.doc.size.width, pv.doc.size.height);
+    let (r, bottom) = (x + f64::from(w), y + f64::from(h));
+    t.rect_array() == [0., 0., f64::from(w), f64::from(h)]
+        && x.fract() == 0.
+        && y.fract() == 0.
+        && b == [r, y]
+        && c == [r, bottom]
+        && d == [x, bottom]
+        && pv.textures.level_image(0).is_some_and(|(image, uv)| uv == [1., 1.] && image.size == [w as usize, h as usize])
+}
+
+/// Use the same source, effect reach and live budget as the styled
+/// draw. Even a layer without effects needs the sampler's border.
+fn native_translation(app: &PhotocraftApp, zoom: f32) -> bool {
+    let (Some(t), Some(pv), Some(source)) = (&app.ui.transform, &app.transform_preview, ClipSource::new(app)) else { return false };
+    let frame = StyledFrame::new(&pv.textures, super::draw::texture_quad(t, pv), [pv.doc.size.width, pv.doc.size.height], zoom);
+    let pixels = frame.budget.pixels(source.pixel_cost_ns(), t.session.dragging());
+    let nearest = t.session.interpolation() == super::Interpolation::NearestNeighbor;
+    let Some(plan) = StylePlan::new(frame.quad, frame.canvas, frame.zoom, pixels, |scale| source.reach(scale)) else { return false };
+    plan.scale == 1.
+        && PreviewTextures::choose(plan.scale as f32, frame.quad_scale, nearest).level == 0
+        && pv.texture_frame.is_none()
+        && pv.texture_rect.is_none()
+        && t.placed.is_none()
+        && pv.doc.layer(source.layer.id).and_then(|l| l.surface()).is_some_and(|s| s.format() == PixelFormat::RGBA8)
+        && pv.textures.level_image(0).is_some_and(|(image, uv)| uv == [1., 1.] && image.size == [pv.doc.size.width as usize, pv.doc.size.height as usize])
+}
+
+/// Keep the adjusted source at rest and during native integer moves.
+/// Reduced plans still use the framework's original mip and interpolation.
+pub(super) fn prepare_translation(app: &mut PhotocraftApp, zoom: f32) {
+    use craft::imaging::ui::transform_preview::{StyledBudget, StyledPreview};
+    let (Some(t), Some(pv)) = (&app.ui.transform, app.transform_preview.as_mut()) else { return };
+    let Some(clip) = pv.clip.as_mut().filter(|c| c.can_translate) else { return };
+    let quad = t.session.quad();
+    let initial = craft::behavior::geometry::BoxState::from_rect(t.session.rect()).quad;
+    let offset = quad[0] - initial[0];
+    let translated = t.session.warp().is_none()
+        && t.content_aware.is_none()
+        && !t.selection
+        && t.target.is_none()
+        && (offset.x != 0. || offset.y != 0.)
+        && offset.x.fract() == 0.
+        && offset.y.fract() == 0.
+        && initial.map(|p| p + offset) == quad;
+    let was_translated = clip.after.is_some();
+    if !translated && !was_translated {
+        return;
+    }
+    let Some(st) = app.session.active().filter(|s| s.doc.id == pv.doc.id) else { return };
+    let id = LayerId(t.layer);
+    if translated && !was_translated {
+        clip.after = Some(StyledStack::new(&st.doc, id));
+    }
+    // Keeping the adjusted texture current can re-render the entire
+    // original frame on a mask edit or a mip switch. Limit that work
+    // to the smallest styled budget, regardless of the visible crop.
+    // Larger frames stay bare throughout the translation.
+    let direct = translated && clip.frame.size().area() <= StyledBudget::MIN_PIXELS as u64 && native_translation(app, zoom);
+    let Some(pv) = app.transform_preview.as_mut() else { return };
+    let Some(clip) = pv.clip.as_mut() else { return };
+    if translated == was_translated && direct == clip.direct {
+        return;
+    }
+    let Some(moving) = pv.doc.layer(id) else { return };
+    let bare = translated && !direct;
+    if bare != (was_translated && !clip.direct) {
+        // Leaving a bare translation, level zero came from this session's
+        // held raster. Reapply the current adjustments to those exact
+        // texels without first allocating and filling a second input.
+        let reused = if !bare
+            && pv.texture_rect.is_none()
+            && pv.texture_frame.is_none()
+            && pv.other_texels.is_none()
+            && moving.mask.is_none()
+            && moving.vector_mask.is_none()
+            && moving.surface().is_some_and(|s| s.format() == PixelFormat::RGBA8)
+            && let Some((image, uv)) = pv.textures.level_image(0)
+            && uv == [1., 1.]
+            && image.size == [clip.frame.width() as usize, clip.frame.height() as usize]
+        {
+            super::preview::adjusted(&st.doc, id, clip.frame, &image, None).map(|pixels| (pixels, uv))
+        } else {
+            None
+        };
+        let (image, uv) = reused.unwrap_or_else(|| {
+            let source = super::preview::MovingSource::Held(&moving.content, None);
+            super::preview::moving_preview_image(&st.doc, id, None, clip.frame, clip.max_side, bare, source)
+        });
+        pv.textures = PreviewTextures::new(&mut app.texture_serials, format!("transform-{}", pv.session), PreviewPixels::new(image, uv));
+    }
+    clip.direct = direct;
+    if !translated {
+        clip.after = None;
+    }
+    pv.styled = translated.then(|| StyledPreview::new(format!("transform-{}-styled", pv.session)));
+}
+
 /// A mesh has no styled pass. Compose the held base for its UVs, sampling
 /// stationary masks at the document positions those UVs map to. Keep the
 /// box's unconditioned texture intact across mode changes and undo.
@@ -737,6 +938,7 @@ struct MeshBase {
     revision: u64,
     warp: Warp,
     dragging: bool,
+    reduced: bool,
     // None reuses the box's destination sampler while the mesh is
     // still the exact translation or scale that opened Warp.
     texture: Option<PreviewTextures>,
@@ -754,7 +956,27 @@ fn follows_box(t: &super::FreeTransform, warp: &Warp) -> bool {
         && *warp == super::begin::box_warp(t.rect_array(), [a, b, c, d])
 }
 
-pub(super) fn prepare_mesh(app: &mut PhotocraftApp) {
+// Below actual size the styled pass can reduce the adjustment before
+// it sees document coordinates. An unchanged integer translation has
+// one native texel per target pixel. Keep that grid if it still fits
+// the mesh budget and let the canvas filter the final colours.
+fn translated_grid(app: &PhotocraftApp, source: &ClipSource<'_>, warp: &Warp) -> Option<Rect> {
+    let (t, pv) = (app.ui.transform.as_ref()?, app.transform_preview.as_ref()?);
+    let [[x, y], _, [r, b], _] = t.quad_array();
+    if x.fract() != 0. || y.fract() != 0. || r - x != warp.bounds[2] - warp.bounds[0] || b - y != warp.bounds[3] - warp.bounds[1] {
+        return None;
+    }
+    let area = Rect::new(x as i32, y as i32, r as i32, b as i32);
+    if area.intersect(&source.doc.bounds()).is_empty() {
+        return None;
+    }
+    let (image, uv) = pv.textures.level_image(0)?;
+    let frame = StyledFrame::new(&pv.textures, super::draw::texture_quad(t, pv), [pv.doc.size.width, pv.doc.size.height], 1.);
+    let budget = frame.budget.pixels(source.pixel_cost_ns(), t.session.dragging()) as usize;
+    (uv == [1., 1.] && image.size == [area.width() as usize, area.height() as usize] && image.pixels.len() <= budget).then_some(area)
+}
+
+pub(super) fn prepare_mesh(app: &mut PhotocraftApp, zoom: f64) {
     let Some(pv) = app.transform_preview.as_ref() else { return };
     let Some(clip) = pv.clip.as_ref() else { return };
     let dragging = app.ui.transform.as_ref().is_some_and(|t| t.session.dragging());
@@ -763,19 +985,30 @@ pub(super) fn prepare_mesh(app: &mut PhotocraftApp) {
         return;
     }
     let pixels = if let Some((warp, source)) = warp.zip(ClipSource::new(app)).filter(|(_, s)| s.after.is_some() || s.stationary) {
-        if clip.mesh_base.as_ref().is_some_and(|old| old.revision == source.revision && old.warp == *warp && old.dragging == dragging) {
+        let reduced = zoom < 1.;
+        if clip.mesh_base.as_ref().is_some_and(|old| old.revision == source.revision && old.warp == *warp && old.dragging == dragging && old.reduced == reduced)
+        {
             return;
         }
+        let boxed = pv.styled.is_some() && app.ui.transform.as_ref().is_some_and(|t| follows_box(t, warp));
+        // The native mesh of an offset frame still starts at UV zero.
+        // Preserve the document origin of the styled run without
+        // replacing its mesh or moving an edited control point.
+        let on_grid = (warp.bounds[0] != 0. || warp.bounds[1] != 0. || source.translated)
+            && warp.is_identity()
+            && !source.clip.plain_run(source.doc)
+            && app.ui.transform.as_ref().is_some_and(|t| *warp == super::begin::box_warp(t.rect_array(), t.quad_array()));
+        let grid = if (boxed && reduced) || on_grid { translated_grid(app, &source, warp) } else { None };
         // A visible clipping member has its own sampling map.
         if !source.clip.empty_over_base(source.doc) {
             None
-        } else if pv.styled.is_some() && app.ui.transform.as_ref().is_some_and(|t| follows_box(t, warp)) {
+        } else if boxed && grid.is_none() {
             // A document mask can split an enlarged texel. A position-
             // dependent blend also needs the document's origin. Use the
             // very same budgeted draw as the box until the mesh changes.
             Some((source.revision, warp.clone(), None))
         } else {
-            source.mesh_pixels(app, warp).map(|p| (source.revision, warp.clone(), Some(p)))
+            source.mesh_pixels(app, warp, grid).map(|p| (source.revision, warp.clone(), Some(p)))
         }
     } else {
         None
@@ -784,13 +1017,13 @@ pub(super) fn prepare_mesh(app: &mut PhotocraftApp) {
     if let Some(clip) = app.transform_preview.as_mut().and_then(|pv| pv.clip.as_mut()) {
         clip.mesh_base = pixels.map(|(revision, warp, p)| {
             let texture = p.map(|p| PreviewTextures::new(&mut app.texture_serials, format!("transform-{session}-mesh"), p));
-            Box::new(MeshBase { revision, warp, dragging, texture })
+            Box::new(MeshBase { revision, warp, dragging, reduced: zoom < 1., texture })
         });
     }
 }
 
 impl ClipSource<'_> {
-    fn mesh_pixels(&self, app: &PhotocraftApp, warp: &Warp) -> Option<PreviewPixels> {
+    fn mesh_pixels(&self, app: &PhotocraftApp, warp: &Warp, grid: Option<Rect>) -> Option<PreviewPixels> {
         let pv = app.transform_preview.as_ref()?;
         let t = app.ui.transform.as_ref()?;
         let frame = StyledFrame::new(&pv.textures, super::draw::texture_quad(t, pv), [pv.doc.size.width, pv.doc.size.height], 1.);
@@ -809,7 +1042,7 @@ impl ClipSource<'_> {
             level += 1;
         };
         let [width, height] = image.size;
-        let area = Rect::from_xywh(0, 0, width as u32, height as u32);
+        let area = grid.unwrap_or_else(|| Rect::from_xywh(0, 0, width as u32, height as u32));
         let scale = width as f64 * f64::from(uv[0]) / (warp.bounds[2] - warp.bounds[0]);
         let sy = height as f64 * f64::from(uv[1]) / (warp.bounds[3] - warp.bounds[1]);
         if !scale.is_finite() || !sy.is_finite() || scale <= 0. || sy <= 0. {
@@ -824,9 +1057,9 @@ impl ClipSource<'_> {
         for (y, line) in image.pixels.chunks_exact(width).enumerate() {
             row.clear();
             row.extend(line.iter().flat_map(|c| c.to_srgba_unmultiplied().map(|v| f32::from(v) / 255.)));
-            s.write_region(Rect::from_xywh(0, y as i32, width as u32, 1), &row);
+            s.write_region(Rect::from_xywh(area.x0, area.y0 + y as i32, width as u32, 1), &row);
         }
-        let result = self.draw_group(work, area, area, scale, Some((warp, sy)));
+        let result = self.draw_group(work, area, area, scale, grid.is_none().then_some((warp, sy)));
         Some(PreviewPixels::new(result, uv))
     }
 }

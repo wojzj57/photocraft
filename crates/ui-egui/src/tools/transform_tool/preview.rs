@@ -710,7 +710,7 @@ impl LiftedAdjustments {
 /// applies them to the layer (#11486): the moving pixels are drawn over the document under the
 /// box, so the adjustments that stay in it would not reach them. Each adjustment's mask is read
 /// where the texels were, before the box moved them. Documents other than RGB are left as they are.
-fn adjusted(
+pub(super) fn adjusted(
     doc: &Document,
     id: LayerId,
     b: photocraft_geom::Rect,
@@ -873,7 +873,7 @@ pub(super) fn prepare_clip_masks(l: &mut photocraft_doc::Layer, canvas: photocra
 /// At fractional strength the compositor multiplies the group's coverage
 /// before byte rounding. Keep a resolved soft vector at its original depth
 /// when the preview uses precisely the document's pixel grid.
-fn soft_group(l: &photocraft_doc::Layer) -> bool {
+pub(super) fn soft_group(l: &photocraft_doc::Layer) -> bool {
     matches!(&l.content, LayerContent::Group(g) if g.artboard.is_none())
         && l.opacity > 0.
         && l.opacity < 1.
@@ -1064,7 +1064,9 @@ fn pass_through(l: &photocraft_doc::Layer, above: &[photocraft_doc::Layer], doc:
             }
             let feathered = feathered_group(doc, l).is_some();
             let special = feathered || photocraft_rgb8::rectangles::for_group(doc, l, clipped).is_some();
-            next.tracking |= special;
+            // A fractional soft group can use resolved U16 coverage
+            // from the first frame, before it has ever been full strength.
+            next.tracking |= special || soft_group(l);
             next.feather |= feathered
                 || (l.opacity != 1.0 && l.mask.is_none() && l.vector_mask.as_ref().is_some_and(|vm| vm.enabled && vm.feather == 1.0 && vm.density == 1.0));
             // Excluding all colour channels leaves alpha alone. Ignore a
@@ -1101,6 +1103,12 @@ fn pass_through(l: &photocraft_doc::Layer, above: &[photocraft_doc::Layer], doc:
     if let Some(surface) = coverage {
         group.mask = Some(photocraft_doc::LayerMask { surface, ..photocraft_doc::LayerMask::reveal_all() });
     } else {
+        // Both projections inherit this vector unchanged. Its source id
+        // lets the ordinary combined-mask cache reuse the same U16 tiles.
+        // Special coverage above has already resolved its own context.
+        if soft_group(l) {
+            group.id = l.id;
+        }
         group.mask.clone_from(&l.mask);
         group.vector_mask.clone_from(&l.vector_mask);
     }

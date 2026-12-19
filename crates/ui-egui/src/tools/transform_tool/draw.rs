@@ -64,7 +64,9 @@ struct Shown {
 /// the session's canvas tool hands to the host in this frame's pass ([`super::canvas_tool`]).
 pub fn show_in_canvas(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: egui::Rect, now: f64, doc: DocId) -> SessionShown {
     if app.transform_preview.as_ref().is_some_and(|pv| pv.doc.id == doc && pv.ready()) {
-        super::clip::prepare_mesh(app);
+        let zoom = canvas_space(&Env::of(ui).view()).map_or(1., |s| s.view.zoom * f64::from(ui.ctx().pixels_per_point()));
+        super::clip::prepare_translation(app, zoom as f32);
+        super::clip::prepare_mesh(app, zoom);
     }
     if let Some(pv) = app.transform_preview.as_mut() {
         pv.warp_grid.sync(app.ui.transform.as_ref().and_then(|t| t.session.warp()));
