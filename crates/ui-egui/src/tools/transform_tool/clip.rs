@@ -1161,6 +1161,60 @@ fn translated_grid(app: &PhotocraftApp, source: &ClipSource<'_>, warp: &Warp) ->
     (uv == [1., 1.] && image.size == [area.width() as usize, area.height() as usize] && image.pixels.len() <= budget).then_some(area)
 }
 
+/// A rigid half turn of the whole document can use the box's destination
+/// pass too: both axes are `K - x`/`K - y` at the original 1:1 size. Only
+/// the four corners use a scale-dependent epsilon; the warp and the plan
+/// keep their real, unrounded values.
+fn half_turn_grid(app: &PhotocraftApp, source: &ClipSource<'_>, warp: &Warp) -> bool {
+    use craft::imaging::ui::transform_preview::StyledBudget;
+    let (Some(t), Some(pv)) = (&app.ui.transform, &app.transform_preview) else { return false };
+    let [w, h] = [pv.doc.size.width, pv.doc.size.height];
+    let (wf, hf) = (f64::from(w), f64::from(h));
+    let [a, b, c, d] = t.quad_array();
+    // Only the qualification's expected K is rounded; the real corners and
+    // mapping stay unrounded.
+    let kx = a[0].round();
+    let ky = a[1].round();
+    let tol = 16. * f64::EPSILON * wf.max(hf);
+    let corner = |p: [f64; 2], x: f64, y: f64| (p[0] - x).abs() <= tol && (p[1] - y).abs() <= tol;
+    // Cheap geometry first: both axes reversed, all four corners, full-size
+    // 1:1, no single-axis reflection, skew or scale.
+    if t.rect_array() != [0., 0., wf, hf]
+        || !corner(a, kx, ky)
+        || !corner(b, kx - wf, ky)
+        || !corner(c, kx - wf, ky - hf)
+        || !corner(d, kx, ky - hf)
+        || warp.is_identity()
+        || *warp != super::begin::box_warp(t.rect_array(), t.quad_array())
+        || pv.texture_frame.is_some()
+        || pv.texture_rect.is_some()
+        || t.placed.is_some()
+        || pv.several.is_some()
+        || pv.unwarped.is_some()
+        || pv.lifted_adjustments.is_some()
+        || pv.content_aware.is_some()
+        || !pv.doc.layer(source.layer.id).and_then(|l| l.surface()).is_some_and(|s| s.format() == PixelFormat::RGBA8)
+    {
+        return false;
+    }
+    let (image, uv) = match pv.textures.level_image(0) {
+        Some(pair) => pair,
+        None => return false,
+    };
+    if uv != [1., 1.] || image.size != [w as usize, h as usize] {
+        return false;
+    }
+    let frame = StyledFrame::new(&pv.textures, super::draw::texture_quad(t, pv), [w, h], 1.);
+    if frame.quad != t.session.quad() {
+        return false;
+    }
+    let pixels = frame.budget.pixels(source.pixel_cost_ns(), true);
+    let Some(plan) = StylePlan::new(frame.quad, frame.canvas, frame.zoom, pixels, |scale| source.reach(scale)) else { return false };
+    let content = f64::from(plan.content.width()) * f64::from(plan.content.height());
+    let l0 = image.pixels.len() as f64;
+    plan.scale == 1. && content <= l0 + StyledBudget::MIN_PIXELS && l0 <= pixels
+}
+
 pub(super) fn prepare_mesh(app: &mut PhotocraftApp, zoom: f64) {
     let Some(pv) = app.transform_preview.as_ref() else { return };
     let Some(clip) = pv.clip.as_ref() else { return };
@@ -1175,7 +1229,8 @@ pub(super) fn prepare_mesh(app: &mut PhotocraftApp, zoom: f64) {
         {
             return;
         }
-        let boxed = pv.styled.is_some() && app.ui.transform.as_ref().is_some_and(|t| follows_box(t, warp));
+        let boxed = pv.styled.is_some()
+            && app.ui.transform.as_ref().is_some_and(|t| follows_box(t, warp) || (!reduced && half_turn_grid(app, &source, warp)));
         // The native mesh of an offset frame still starts at UV zero.
         // Preserve the document origin of the styled run without
         // replacing its mesh or moving an edited control point.

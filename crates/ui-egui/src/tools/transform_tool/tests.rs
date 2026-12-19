@@ -6673,3 +6673,159 @@ fn a_disabled_vector_mask_rebuilds_the_first_warp_frame() {
     assert!(!Arc::ptr_eq(&before_mesh, first_mesh.as_ref().unwrap()));
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+/// Both sides of the shadow are counted separately over the whole frame;
+/// the aggregate is the only pass/fail judgement.
+fn shadow_difference(shown: &[[u8; 4]], doc: &[[u8; 4]]) -> [usize; 4] {
+    assert_eq!(shown.len(), doc.len());
+    let mut diff = [0usize; 4];
+    for (i, (a, b)) in shown.iter().zip(doc).enumerate() {
+        let dst = Color32::from_rgba_unmultiplied(b[0], b[1], b[2], b[3]).to_array();
+        if *a != dst {
+            diff[0] += 1;
+            diff[if i % 29 < 14 { 1 } else { 2 }] += 1;
+        }
+        diff[3] += usize::from(a[3] != b[3]);
+    }
+    eprintln!("at8={:?} at20={:?} doc8={:?} doc20={:?} diff={diff:?}", shown[18 * 29 + 8], shown[18 * 29 + 20], doc[18 * 29 + 8], doc[18 * 29 + 20]);
+    diff
+}
+
+/// An independent session from the unsubmitted document, replaying the
+/// same-position commands up to `phase` ("rotated", "warp", "back").
+/// Before the commit its quad and warp must match the main session's; the
+/// commit closes the box and adds one history step, undo restores both the
+/// history length and the pixels.
+fn committed_at(d: &Document, red: LayerId, phase: &str, quad: [[f64; 2]; 4], warp: Option<&photocraft_geom::warp::Warp>) -> Vec<[u8; 4]> {
+    let mut app = transform_red(d.clone(), red);
+    let ctx = app.ctx().clone();
+    PhotocraftApp::setup_context(&ctx, Default::default());
+    crate::menus::invoke(&mut app, &ctx, "edit.transform.rotate180", json!({})).unwrap();
+    if matches!(phase, "warp" | "back") {
+        crate::menus::invoke(&mut app, &ctx, "edit.transform.warp", json!({})).unwrap();
+    }
+    if phase == "back" {
+        super::begin::leave_warp(&mut app);
+    }
+    end_if_left(&mut app);
+    follow_edits(&mut app);
+    let t = open(&app);
+    assert_eq!(quad_of(t), quad);
+    assert_eq!(t.session.warp().map(|w| &w.warp), warp);
+    let before = app.session.active().unwrap().doc.clone();
+    let pixels = photocraft_compose::flatten(&before).to_rgba8().pixels;
+    let history = app.session.active().unwrap().history.past_len();
+    commit(&mut app);
+    assert!(app.ui.transform.is_none());
+    let st = app.session.active().unwrap();
+    assert_eq!(st.history.past_len(), history + 1);
+    let after = photocraft_compose::flatten(&st.doc).to_rgba8();
+    app.run("edit.undo", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    assert_eq!(st.history.past_len(), history);
+    assert_eq!(photocraft_compose::flatten(&st.doc).to_rgba8().pixels, pixels);
+    after.pixels.as_chunks::<4>().0.to_vec()
+}
+
+#[test]
+fn a_half_turn_shadow_keeps_both_sides() {
+    use photocraft_geom::Rect;
+    let (source, red, group) = fractional_window(false);
+    let mut d = (*source.session.active().unwrap().doc).clone();
+    let surf = d.layer_mut(red).unwrap().surface_mut().unwrap();
+    surf.fill_rect(Rect::new(0, 0, 29, 37), &[0.; 4]);
+    surf.fill_rect(Rect::new(0, 0, 29, 1), &[1., 0., 0., 1.]);
+    surf.fill_rect(Rect::new(0, 36, 29, 37), &[1., 0., 0., 1.]);
+    surf.fill_rect(Rect::new(12, 0, 17, 37), &[1., 0., 0., 1.]);
+    let mut setup = select_red(d, red);
+    setup.run("layer.layerMask.revealAll", json!({"layer": red.0})).unwrap();
+    setup.run("layer.layerMask.linked", json!({"layer": red.0, "linked": false})).unwrap();
+    let mut app = transform_red((*setup.session.active().unwrap().doc).clone(), red);
+    let ctx = app.ctx().clone();
+    PhotocraftApp::setup_context(&ctx, Default::default());
+    let mut frame = Submitted::default();
+    let tx = open(&app).id;
+    assert_eq!(quad_of(open(&app)), corners([0., 0., 29., 37.]));
+    assert!(open(&app).session.warp().is_none());
+    frame.read(&mut app, "box");
+    let base = setup.session.active().unwrap().doc.layer(red).unwrap().mask.as_ref().unwrap();
+    assert!(base.enabled && !base.linked && base.surface.sample_channel(8, 18, 0) == 1.);
+    assert_eq!(setup.session.active().unwrap().doc.layer(group).unwrap().opacity, 0.26);
+    edit_above_red(&mut app, red, json!({"layer": group.0, "visible": false}));
+    frame.read(&mut app, "hide");
+    edit_red_command(
+        &mut app,
+        red,
+        "layer.layerStyle.dropShadow",
+        json!({"layer": red.0, "blend": "normal", "useGlobalLight": false, "angle": 180, "distance": 6, "size": 0, "spread": 0, "opacity": 100, "color": "#000000"}),
+    );
+    let box_shown = frame.read(&mut app, "shadow");
+    let live = app.session.active().unwrap();
+    assert!(photocraft_compose::effects::has_effects(live.doc.layer(red).unwrap()));
+    assert!(!live.doc.layer(group).unwrap().visible);
+    assert_eq!(live.selected_layers(), &[red]);
+    assert_eq!(open(&app).id, tx);
+    let d = (*live.doc).clone();
+    let rev = live.revision;
+    let mut failures = Vec::new();
+    let box_doc = photocraft_compose::flatten(&d).to_rgba8().pixels.as_chunks::<4>().0.to_vec();
+    let diff = shadow_difference(&box_shown, &box_doc);
+    if diff != [0; 4] {
+        failures.push(("box", diff));
+    }
+    crate::menus::invoke(&mut app, &ctx, "edit.transform.rotate180", json!({})).unwrap();
+    end_if_left(&mut app);
+    follow_edits(&mut app);
+    let rotated = quad_of(open(&app));
+    let half_turn = [[29., 37.], [0., 37.], [0., 0.], [29., 0.]];
+    let tol = 16. * f64::EPSILON * 37.;
+    for (corner, want) in rotated.iter().zip(half_turn) {
+        assert!((corner[0] - want[0]).abs() <= tol && (corner[1] - want[1]).abs() <= tol);
+    }
+    assert!(open(&app).session.warp().is_none());
+    assert_eq!(app.session.active().unwrap().revision, rev);
+    let rotated_doc = committed_at(&d, red, "rotated", rotated, None);
+    let diff = shadow_difference(&frame.read(&mut app, "rotated"), &rotated_doc);
+    if diff != [0; 4] {
+        failures.push(("rotated", diff));
+    }
+    crate::menus::invoke(&mut app, &ctx, "edit.transform.warp", json!({})).unwrap();
+    end_if_left(&mut app);
+    follow_edits(&mut app);
+    let t = open(&app);
+    assert_eq!(t.id, tx);
+    assert_eq!(app.session.active().unwrap().selected_layers(), &[red]);
+    assert_eq!(app.session.active().unwrap().revision, rev);
+    let w = t.session.warp().unwrap();
+    assert_eq!(w.warp, super::begin::box_warp(rect_of(t), quad_of(t)));
+    let entry = warp_mesh(&app);
+    let warp_doc = committed_at(&d, red, "warp", rotated, Some(&w.warp));
+    let shown = frame.read(&mut app, "warp");
+    assert_eq!(warp_mesh(&app).points, entry.points);
+    let builds = app.transform_preview.as_ref().unwrap().styled.as_ref().unwrap().builds();
+    let diff = shadow_difference(&shown, &warp_doc);
+    if diff != [0; 4] {
+        failures.push(("warp", diff));
+    }
+    let hot = frame.read(&mut app, "hot");
+    assert_eq!(warp_mesh(&app).points, entry.points);
+    assert_eq!(app.transform_preview.as_ref().unwrap().styled.as_ref().unwrap().builds(), builds);
+    let diff = shadow_difference(&hot, &warp_doc);
+    if diff != [0; 4] {
+        failures.push(("hot", diff));
+    }
+    super::begin::leave_warp(&mut app);
+    end_if_left(&mut app);
+    follow_edits(&mut app);
+    let t = open(&app);
+    assert_eq!(t.id, tx);
+    assert!(t.session.warp().is_none());
+    assert_eq!(quad_of(t), rotated);
+    let back_doc = committed_at(&d, red, "back", rotated, None);
+    let diff = shadow_difference(&frame.read(&mut app, "back"), &back_doc);
+    if diff != [0; 4] {
+        failures.push(("back", diff));
+    }
+    assert!(app.ui.transform.is_some(), "the main session never commits");
+    assert!(failures.is_empty(), "{failures:?}");
+}
