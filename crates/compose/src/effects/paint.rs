@@ -1,4 +1,4 @@
-use super::blur::{blur, dilate, size_one_blur};
+use super::blur::{blur, dilate, size_one_blur, tent_axes};
 use super::distance::{dist_inside, dist_outside, par_units};
 use super::{
     BlendMode, Buffer, Contour, Effect, FxPaint, GlobalLight, Glow, GlowSource, GlowTechnique, Gradient, GradientStyle, Map, Placement, PreparedPatterns, Rect,
@@ -671,7 +671,45 @@ pub fn spread_split(size: f32, spread: f32) -> (f32, f32) {
     ((size * spread).round(), size * (1.0 - spread))
 }
 
-pub(super) fn shadow_map(shape: &Map, s: &Shadow, light: &GlobalLight, inner: bool, origin: (i32, i32)) -> Map {
+/// A Linear outer shadow with both real spread and a non-trivial whole window.
+/// The width is rounded independently of the dilation radius.
+pub(super) fn byte_shadow_width(s: &Shadow) -> Option<f32> {
+    let (r, bw) = spread_split(s.size, s.spread);
+    let n = bw.round();
+    (matches!(s.common.blend, BlendMode::Normal | BlendMode::Multiply)
+        && matches!(s.contour, Contour::Linear)
+        && !s.anti_alias
+        && s.noise == 0.0
+        && r >= 1.0
+        && n > 1.0
+        && s.size <= super::MAX_REACH
+        && (0.0..=super::MAX_REACH).contains(&s.distance))
+    .then_some(n)
+}
+
+/// Byte coverage for one tile, including the shadow's neighbourhood. This
+/// path excludes Anti-aliased, so the offset is integral. Read the shifted
+/// shape directly: a distant shadow needs no extra scratch for the shift.
+pub(super) fn byte_shadow_map(maps: &super::FxMaps, tile: Rect, s: &Shadow, light: &GlobalLight, n: f32) -> Map {
+    let (dx, dy) = offset(if s.use_global_light { light.angle } else { s.angle }, s.distance);
+    let x0 = i64::from(tile.x0) - i64::from(maps.rect.x0) - dx as i64;
+    let y0 = i64::from(tile.y0) - i64::from(maps.rect.y0) - dy as i64;
+    let mut bytes = {
+        let mut shifted = Map::new(tile.width() as usize, tile.height() as usize, 0.0);
+        for (y, row) in shifted.v.chunks_mut(shifted.w).enumerate() {
+            for (x, a) in row.iter_mut().enumerate() {
+                *a = maps.shape.get(x0 + x as i64, y0 + y as i64);
+            }
+        }
+        dilate(&shifted, spread_split(s.size, s.spread).0).map(|v| (255.0 * v).round())
+    };
+    // Round the vertical result before narrowing. A cast to f32 here can
+    // move a value just below a half byte onto the tie.
+    tent_axes(&mut bytes, n, true, |x| (x / 255.0) as f32, |y| (255.0 * y).round() as f32 / 255.0);
+    bytes
+}
+
+fn spread_shadow(shape: &Map, s: &Shadow, light: &GlobalLight, inner: bool) -> Map {
     let angle = if s.use_global_light { light.angle } else { s.angle };
     let (dx, dy) = offset(angle, s.distance);
     // #14934 (Inner Shadow) and #14881 (Drop Shadow): an Anti-aliased shadow builds its map from
@@ -679,9 +717,12 @@ pub(super) fn shadow_map(shape: &Map, s: &Shadow, light: &GlobalLight, inner: bo
     // leaves every Choke / Spread that dilates and every Size whose blur is the identity.
     let aa = aa_shift(s.anti_alias, &s.contour, s.size, s.spread);
     let src = if inner { shape.clone().map(|a| 1.0 - a) } else { shape.clone() };
-    let mut m = src.shifted(dx + aa, dy + aa, if inner { 1.0 } else { 0.0 });
-    let (r, bw) = spread_split(s.size, s.spread);
-    m = dilate(&m, r);
+    let shifted = src.shifted(dx + aa, dy + aa, if inner { 1.0 } else { 0.0 });
+    dilate(&shifted, spread_split(s.size, s.spread).0)
+}
+
+pub(super) fn shadow_map(shape: &Map, s: &Shadow, light: &GlobalLight, inner: bool, origin: (i32, i32)) -> Map {
+    let mut m = spread_shadow(shape, s, light, inner);
     if inner && s.size == 1.0 && s.spread == 0.0 {
         // #14933: a Size 1 inner shadow with Choke 0. At that width the box blur is the identity
         // (`box_width` floors it at 1 px), so the map keeps the hard inverted alpha and the clip to
@@ -689,7 +730,7 @@ pub(super) fn shadow_map(shape: &Map, s: &Shadow, light: &GlobalLight, inner: bo
         // quarter-strength shadow on the first pixel inside every edge: `SIZE_ONE_TAPS`.
         size_one_blur(&mut m);
     } else {
-        blur(&mut m, bw);
+        blur(&mut m, spread_split(s.size, s.spread).1);
     }
     let mut m = apply_contour(m, &s.contour);
     noise(&mut m, s.noise, origin.0, origin.1);

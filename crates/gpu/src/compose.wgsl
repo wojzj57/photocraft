@@ -58,7 +58,7 @@ const F_CHANNELS: u32 = 4096u;   // lerp: per-channel weights in p0 (channel res
 const F_LAB: u32 = 65536u;      // Lab document: Normal mixes in CIELAB
 const F_HDR: u32 = 262144u;     // 32-bit float document: HDR blends and Exposure retain values above 1
 const F_EIGHT_BIT: u32 = 33554432u; // 8-bit RGB document: Darker / Lighter Color compare whole levels
-const F_QUANT: u32 = 32768u;    // lerp: A rounded to p0.x steps (adjustment results, integer docs)
+const F_QUANT: u32 = 32768u;    // lerp: A rounded to p0.x steps; exterior paints: byte coverage on clear
 const F_ADD_DIFF: u32 = 16384u;  // lerp: A + opacity * (B - C) premultiplied (clips on pass-through groups, knockout); p0.x: gate on the shape in layer_tex (knockout)
 const F_MIX_C: u32 = 4194304u;   // lerp: A mixed towards B by C's alpha * opacity (knockout); p0.y: keep A's alpha at most; p0.z: individually blended clipped layers and masks hiding effects (B where C >= 1, else the clamped mix even at 0; with p0.x, C is an F_COVER record, its opacity already applied; with p0.w, A untouched where C covers nothing: masks hiding effects); p0.x without p0.z: knockout over an F_COVER record, mixing wherever the coverage is not empty
 const F_BLEND_IF: u32 = 524288u; // lerp: B back towards A by the Blend If ranges in p0..p3
@@ -1424,13 +1424,22 @@ fn outline_share(cov: f32, l: f32) -> f32 {
 fn fs_fxpaint(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     let d = doc_px(p);
-    let dst = textureLoad(tex_a, p, 0);
+    var dst = textureLoad(tex_a, p, 0);
     let a = textureLoad(tex_b, p, 0).a;
     let inside_shape = a > INSIDE_EPS;
     var m = 1.0;
     if (op.kind == 0) { m = map_value(d, op.p2.w); }
     // Recover the byte grid from the half-float map before knockout and opacity.
     if (op.kind == 2) { m = round_half_up(map_value(d, 0.0) * 255.0) / 255.0; }
+    // The second shadow pass replaces the continuous result only where
+    // the unpainted backdrop was clear.
+    let byte_shadow = (op.flags & F_QUANT) != 0u;
+    if (byte_shadow) {
+        let before = textureLoad(tex_c, p, 0);
+        if (before.a != 0.0) { return dst; }
+        dst = before;
+        m = round_half_up(m * 255.0);
+    }
     if ((op.flags & F_KNOCKOUT) != 0u) { m = m * (1.0 - a * op.p4.w); }
     if ((op.flags & F_GATE) != 0u && !inside_shape) { m = 0.0; }
     if ((op.flags & F_REL) != 0u) {
@@ -1448,6 +1457,11 @@ fn fs_fxpaint(in: VOut) -> @location(0) vec4<f32> {
         let t0 = 1.0 - clamp(m, 0.0, 1.0);
         let t = glow_jitter(t0, op.p0.z, d);
         return fx_composite(d, dst, vec4(lut(0, t), lut(1, t), lut(2, t), lut(3, t0) * k));
+    }
+    if (byte_shadow) {
+        let alpha = round_half_up(m * op.opacity);
+        if (alpha <= 0.0) { return dst; }
+        return vec4(floor(op.color.rgb * 255.0 + vec3(0.5)), alpha) / 255.0;
     }
     let k = m * op.opacity;
     if (k <= 0.0) { return dst; }
@@ -1538,7 +1552,23 @@ fn fs_fxstroke(in: VOut) -> @location(0) vec4<f32> {
 fn fs_fxstrokeend(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     let w = textureLoad(tex_a, p, 0);
-    let cover = textureLoad(tex_c, p, 0).r;
+    let cv = textureLoad(tex_c, p, 0);
+    // The full-fill raster's layer alpha (G) distinguishes the interior.
+    // D is the backdrop before any effects. Only a lone shadow can have
+    // supplied colour to W at a clear pixel of this stack.
+    if ((op.flags & F_QUANT) != 0u && cv.g == 0.0 && textureLoad(layer_tex, p, 0).a == 0.0) {
+        let s = round_half_up(255.0 * map_value(doc_px(p), 0.0));
+        if (s == 0.0) { return w; }
+        if (s == 255.0 || w.a == 0.0) { return vec4(op.color.rgb, s / 255.0); }
+        let h = round_half_up(255.0 * w.a);
+        let a = round_half_up(s + (255.0 - s) * h / 255.0);
+        let t = round_half_up(255.0 * s / a);
+        let stroke = floor(255.0 * op.color.rgb + vec3(0.5));
+        let shadow = floor(255.0 * w.rgb + vec3(0.5));
+        let rgb = floor((t * stroke + (255.0 - t) * shadow) / 255.0 + vec3(0.5));
+        return vec4(rgb, a) / 255.0;
+    }
+    let cover = cv.r;
     if (cover <= 0.0) { return w; }
     let acc = textureLoad(tex_b, p, 0);
     let k = 1.0 - min(cover, 1.0);
@@ -1653,6 +1683,64 @@ fn fs_mdilate(in: VOut) -> @location(0) vec4<f32> {
     return mout(max(a, clamp(op.p0.x + 0.5 - d, 0.0, 1.0)));
 }
 
+// Correctly rounded horizontal sum / (255 * width^2), the CPU's f32
+// intermediate. The divisor is below 2^26 even at the maximum width, so
+// six quotient bits at a time fit in a u32 with the remainder.
+fn shadow_fraction(sum: u32, divisor: u32) -> f32 {
+    if (sum == 0u) { return 0.0; }
+    if (sum == divisor) { return 1.0; }
+    let shift = countLeadingZeros(sum) - countLeadingZeros(divisor);
+    var rem = sum << shift;
+    var exponent = 127u - shift;
+    if (rem < divisor) {
+        rem = rem << 1u;
+        exponent -= 1u;
+    }
+    rem -= divisor;
+    var bits = 0u;
+    for (var i = 0; i < 4; i++) {
+        rem = rem << 6u;
+        bits = (bits << 6u) + rem / divisor;
+        rem %= divisor;
+    }
+    // 23 fraction bits, one guard bit, and the sticky remainder.
+    let up = (bits & 1u) != 0u && (rem != 0u || (bits & 2u) != 0u);
+    return bitcast<f32>((exponent << 23u) + (bits >> 1u) + select(0u, 1u, up));
+}
+
+// Whole-window tent. WGSL lacks f64. Summing the vertical taps as four
+// base-8192 digits retains every bit of a normalised horizontal tap (the
+// smallest nonzero one exceeds 2^-26). Each digit sums at most 8192 * 512^2.
+fn shadow_tent(p: vec2<i32>, step: vec2<i32>, c: i32, len: i32, r: i32) -> f32 {
+    let width = r + 1;
+    let area = u32(width * width);
+    var sum = vec4(0u);
+    for (var k = max(-r, -c); k <= min(r, len - c - 1); k++) {
+        let value = textureLoad(tex_a, p + step * k, 0).r;
+        let weight = u32(width - abs(k));
+        if (step.y == 0) {
+            sum.x += weight * u32(round_half_up(value * 255.0));
+        } else {
+            let a = value * 8192.0;
+            let b = fract(a) * 8192.0;
+            let d = fract(b) * 8192.0;
+            sum += weight * vec4<u32>(vec4(a, b, d, fract(d) * 8192.0));
+        }
+    }
+    if (step.y == 0) { return shadow_fraction(sum.x, 255u * area); }
+    for (var i = 3; i > 0; i--) {
+        sum[i - 1] += sum[i] >> 13u;
+    }
+    // Take floor(510 * sum) before the integer half-up division. Do
+    // not round the normalised vertical result to a float first.
+    var carry = 0u;
+    for (var i = 3; i >= 0; i--) {
+        carry = (510u * (sum[i] & 8191u) + carry) >> 13u;
+    }
+    let twice = 510u * (sum.x >> 13u) + carry;
+    return f32((twice + area) / (2u * area)) / 255.0;
+}
+
 // effects::blur, one separable pass: p0 = (vertical, radius); weights in LUT row 0; zero outside
 // the region.
 @fragment
@@ -1667,6 +1755,7 @@ fn fs_mblur(in: VOut) -> @location(0) vec4<f32> {
         n = chunk.size.y;
         c = p.y;
     }
+    if (op.p0.z == 1.0) { return mout(shadow_tent(p, step, c, n, r)); }
     var acc = 0.0;
     for (var k = 0; k <= 2 * r; k++) {
         let i = c + k - r;
@@ -1839,5 +1928,11 @@ fn fs_mbeveltex(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_mstroke(in: VOut) -> @location(0) vec4<f32> {
     let d = textureLoad(tex_a, local(in.pos), 0).r;
+    if (op.p0.y == 1.0) {
+        let edge = d + 0.5 - op.p0.x;
+        if (edge > 1.0) { return mout(0.0); }
+        let u = round_half_up(510.0 * max(edge, 0.0));
+        return mout(min(256.0 - round_half_up(0.5 * u), 255.0) / 255.0);
+    }
     return mout(clamp(op.p0.x + 0.5 - d, 0.0, 1.0));
 }

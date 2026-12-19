@@ -2,6 +2,69 @@ use super::*;
 use photocraft_color::BlendMode;
 use photocraft_doc::FxCommon;
 
+#[test]
+fn rgb8_shadow_reuse_is_limited_to_ordinary_rasters() {
+    use photocraft_color::{ColorMode, SampleType};
+    use photocraft_doc::Document;
+    use photocraft_geom::Size;
+
+    let mut doc = Document::new("map reuse", Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
+    let mut layer = Layer::raster("pixels", doc.pixel_format());
+    layer.surface_mut().unwrap().fill_rect(Rect::new(8, 8, 24, 24), &[1.0; 4]);
+    let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+    shadow.size = 7.0;
+    shadow.spread = 0.3;
+    let effect = Effect::DropShadow(shadow);
+    let legacy = program(&effect, &doc.global_light, false).key;
+    layer.effects.items.push(effect.clone());
+    doc.layers.push(layer.clone());
+    let key = |d: &Document| {
+        let plan = crate::plan::plan(d).unwrap();
+        let f = &plan.fx[0];
+        let shadow = program_for(d, f, &effect);
+        let reads = plan.passes.iter().filter_map(|p| p.map.as_ref()).filter(|m| m.item == 0).map(|m| m.map + 1);
+        assert_eq!(reads.max(), Some(shadow.maps));
+        shadow.key
+    };
+    let raster = key(&doc);
+    assert_ne!(raster, legacy);
+    // A transparent backdrop selects a different mask. A linear combination
+    // of a few cached renders cannot reconstruct the result for all backdrops.
+    let plan = crate::plan::plan(&doc).unwrap();
+    assert!(plan.passes.iter().any(|p| p.kernel == Kernel::FxPaint && !crate::suffix::affine_in_backdrop(p)));
+    doc.layers[0].fill_opacity = 0.5;
+    assert_eq!(key(&doc), legacy);
+    doc.layers[0] = layer.clone();
+    doc.layers[0].mask = Some(photocraft_doc::LayerMask::reveal_all());
+    assert_eq!(key(&doc), legacy);
+    doc.layers[0] = layer.clone();
+    doc.layers[0].effects.items.push(Effect::Stroke(photocraft_doc::StrokeFx {
+        common: FxCommon::new(BlendMode::Normal, 1.0),
+        paint: photocraft_doc::FxPaint::Color(photocraft_color::Color::WHITE),
+        position: photocraft_doc::StrokePosition::Outside,
+        size: 3.5,
+        overprint: false,
+    }));
+    assert_eq!(key(&doc), legacy);
+    let mut child = Layer::raster("clipped", doc.pixel_format());
+    child.surface_mut().unwrap().fill_rect(Rect::new(11, 11, 14, 14), &[1.0; 4]);
+    child.clipped = true;
+    doc.layers[0] = Layer::group("nested", vec![layer.clone(), child]);
+    assert_eq!(key(&doc), legacy);
+    doc.layers[0].children_mut().unwrap()[1].visible = false;
+    assert_eq!(key(&doc), raster);
+    doc.layers[0] = layer.clone();
+    doc.layers[0].clipped = true;
+    layer.effects.items.clear();
+    doc.layers.insert(0, layer.clone());
+    assert_eq!(key(&doc), legacy);
+    let mut group = Layer::group("group", vec![layer]);
+    group.blend = BlendMode::Normal;
+    group.effects.items.push(effect.clone());
+    doc.layers = vec![group].into();
+    assert_eq!(key(&doc), legacy);
+}
+
 /// Filled-shape identity survives integer moves, including fractional anchors and handles.
 #[test]
 fn filled_shape_key_preserves_translation_but_detects_deformation() {

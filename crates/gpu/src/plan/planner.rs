@@ -63,6 +63,7 @@ enum Cov {
 
 struct EffectState<'a> {
     layer: &'a Layer,
+    byte_exterior: bool,
     items: Vec<&'a Effect>,
     rev: Vec<(usize, &'a Effect)>,
     fx: usize,
@@ -135,6 +136,8 @@ pub const F_HDR: u32 = 262144;
 pub const F_EIGHT_BIT: u32 = 33_554_432;
 
 /// `Lerp`: A rounded to `p0.x` steps per unit (adjustment results on integer documents).
+/// `FxPaint` and `FxStrokeEnd`: byte coverage on a clear backdrop. The
+/// backdrop test also rules out the affine stack cache (`suffix`).
 pub const F_QUANT: u32 = 32768;
 
 /// `Lerp` as A + `opacity` × (B − C) premultiplied (layers clipped to pass-through groups at
@@ -1412,6 +1415,7 @@ impl<'a> Planner<'a> {
         let rev = items.iter().copied().enumerate().rev().collect();
         let mut work = EffectState {
             layer,
+            byte_exterior: !atop && crate::fx::rgb8(self.cx.mode, self.cx.depth) && crate::fx::byte_exterior(self.cx.doc, layer),
             items,
             rev,
             fx,
@@ -1493,6 +1497,18 @@ impl<'a> Planner<'a> {
                     sb,
                     see_through,
                 );
+                if work.byte_exterior {
+                    // Keep the ordinary result over nonempty pixels. Over
+                    // clear pixels paint from the original backdrop with
+                    // the byte mask, including when that mask is zero.
+                    let mut p = self.fx_pass(w, content, &Paint::Color(s.color.to_rgb()), s.common.blend, s.common.opacity, flags, clip, sb);
+                    self.release(w);
+                    p.c = Some(self.retain(backdrop));
+                    p.map = Some(map(i, 1));
+                    p.flags |= F_QUANT;
+                    p.extra[3] = see_through;
+                    w = self.emit(p);
+                }
             }
         }
         for &(i, e) in &rev {
@@ -1815,6 +1831,16 @@ impl<'a> Planner<'a> {
             p.a = Some(w);
             p.b = acc;
             p.c = cover;
+            if work.byte_exterior
+                && let [(i, st)] = outs.as_slice()
+                && let FxPaint::Color(color) = &st.paint
+            {
+                p.d = Some(self.retain(work.backdrop));
+                p.map = Some(map(*i, 1));
+                let [r, g, b] = color.to_rgb();
+                p.color = [r, g, b, 1.0];
+                p.flags |= F_QUANT;
+            }
             p.clip = Some(clip);
             w = self.emit(p);
         }

@@ -36,7 +36,7 @@ pub(crate) fn byte_glow(g: &Glow, rgb8: bool) -> Option<(f32, i32, f32)> {
 
 impl B {
     /// Drop or Inner Shadow stages. Returns the number of maps written.
-    pub(super) fn shadow(&mut self, s: &Shadow, light: &GlobalLight, inner: bool) -> usize {
+    pub(super) fn shadow(&mut self, s: &Shadow, light: &GlobalLight, inner: bool, shape: StrokeShape) -> usize {
         // shadow_map
         let angle = if s.use_global_light { light.angle } else { s.angle };
         let (dx, dy) = offset(angle, s.distance);
@@ -55,6 +55,24 @@ impl B {
         // `anti_aliased_drop_shadow_gated_neighbours_match_the_cpu`).
         let aa = fx::aa_shift(s.anti_alias, &s.contour, s.size, s.spread);
         let src = self.shift(In::Shape, dx + aa, dy + aa, if inner { 1.0 } else { 0.0 }, inner);
+        if self.rgb8
+            && !inner
+            && matches!(shape, StrokeShape::Raster)
+            && let Some(n) = super::byte_shadow_width(s)
+        {
+            let (r, bw) = fx::spread_split(s.size, s.spread);
+            let spread = self.spread(src, r, false, dx, dy);
+            let continuous = self.blur(spread, bw);
+            self.finish(continuous, None, false, &s.contour, false, 0);
+            // Two whole boxes sample n - 1 neighbours on either side. The
+            // vertical pass writes a byte mask directly, without a LUT.
+            let radius = (n - 1.0) as i32;
+            let x = self.push(stage(Kernel::MBlur, Some(spread), None, [0.0, n - 1.0, 1.0, 0.0], radius));
+            let mut y = stage(Kernel::MBlur, Some(x), None, [1.0, n - 1.0, 1.0, 0.0], radius);
+            y.out = Some(1);
+            self.stages.push(y);
+            return 2;
+        }
         let m = if inner && s.size == 1.0 && s.spread == 0.0 {
             self.conv(src, fx::size_one_kernel())
         } else {
@@ -70,6 +88,11 @@ impl B {
         if r <= 0.0 {
             return self.blur(src, bw);
         }
+        let m = self.spread(src, r, inner, dx, dy);
+        self.blur(m, bw)
+    }
+
+    fn spread(&mut self, src: In, r: f32, inner: bool, dx: f32, dy: f32) -> In {
         // The shifted map's distance field is the field shifted by the same whole pixels.
         let f = self.field(if inner { FieldKind::ChokeInside } else { FieldKind::StrokeOutside }, r);
         let d = if dx == 0.0 && dy == 0.0 {
@@ -77,8 +100,7 @@ impl B {
         } else {
             self.push(stage(Kernel::MShift, Some(f), None, [dx, dy, if inner { -0.5 } else { 1e10 }, 0.0], dx.abs().max(dy.abs()) as i32))
         };
-        let m = self.dilate(src, d, r);
-        self.blur(m, bw)
+        self.dilate(src, d, r)
     }
 
     /// Outer or Inner Glow stages, Precise or Softer. Returns the number of maps written.
@@ -279,6 +301,13 @@ impl B {
                 (false, false) => FieldKind::StrokeOutside,
             };
             self.stroke_band(kind, out_w, 0);
+            // In this outside-only stack map 1 is free. Resolve chooses
+            // between the two bands using the original backdrop.
+            if self.rgb8 && matches!(shape, StrokeShape::Raster) && in_w == 0.0 {
+                let mut bytes = stage(Kernel::MStroke, Some(In::Field(kind)), None, [out_w, 1.0, 0.0, 0.0], 0);
+                bytes.out = Some(1);
+                self.stages.push(bytes);
+            }
         }
         if in_w > 0.0 {
             let kind = if matches!(shape, StrokeShape::Raster) { FieldKind::StrokeInsideRaster } else { FieldKind::StrokeInside };

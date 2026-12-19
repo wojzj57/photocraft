@@ -628,11 +628,13 @@ fn composite_layer_effects_with<A: BufferAlloc>(layer: &Layer, clipped: &[Layer]
     advanced::composite_clipped_with(clipped, &mut content, cx, alloc)?;
     let vstroke = parts.as_ref().map(|(s, m)| effects::VectorStroke { stroke: s, mask: m.as_deref() });
     let maps = effect_maps_with(layer, rect, cx, alloc)?;
+    // A clipping base can have ordinary layer settings even with visible clipped children.
+    let exterior_light = (!clipped.iter().any(|c| c.visible)).then_some(&cx.light);
     effects::composite_with_effects_prepared_with(
         layer,
         &content,
         backdrop,
-        (&maps, vstroke, adjustment_quantum(cx.depth)),
+        (&maps, vstroke, adjustment_quantum(cx.depth), exterior_light),
         effects_frames(layer, cx.canvas),
         cx.patterns,
         alloc,
@@ -808,7 +810,7 @@ fn composite_atop_any_with<A: BufferAlloc>(layer: &Layer, base: &mut Buffer, cx:
             layer,
             &content,
             &mut opaque,
-            (&maps, vstroke, adjustment_quantum(cx.depth)),
+            (&maps, vstroke, adjustment_quantum(cx.depth), None),
             effects_frames(layer, cx.canvas),
             cx.patterns,
             alloc,

@@ -1,5 +1,163 @@
 use super::*;
 
+// Synthetic sloping edge and colours, independent of any document or reference image.
+mod rgb8_exterior {
+    use super::*;
+    use photocraft_color::{Color, ColorMode, SampleType};
+    use photocraft_doc::{Document, FxCommon, StrokeFx};
+    use photocraft_geom::Size;
+
+    fn scene() -> (Document, Shadow, StrokeFx) {
+        let mut doc = Document::new("slope", Size::new(64, 48), ColorMode::Rgb, SampleType::U8);
+        let mut layer = Layer::raster("edge", doc.pixel_format());
+        for y in 12..36 {
+            layer.surface_mut().unwrap().fill_rect(Rect::new(17 + (y - 12) / 2, y, 44, y + 1), &[0.2, 0.5, 0.6, 1.0]);
+        }
+        doc.layers.push(layer);
+        let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { unreachable!() };
+        shadow.color = Color::BLACK;
+        shadow.use_global_light = false;
+        shadow.angle = 0.0;
+        shadow.distance = 4.0;
+        shadow.size = 8.0;
+        shadow.spread = 0.25;
+        shadow.common.opacity = 1.0;
+        let stroke = StrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            paint: FxPaint::Color(Color::WHITE),
+            position: StrokePosition::Outside,
+            size: 4.0,
+            overprint: false,
+        };
+        (doc, shadow, stroke)
+    }
+
+    #[test]
+    fn a_shadow_fits_the_original_build_budget_whole_and_clipped() {
+        let (mut doc, mut shadow, _) = scene();
+        shadow.use_global_light = true;
+        doc.global_light.angle = 180.0;
+        doc.layers[0].effects.items = vec![Effect::DropShadow(shadow)];
+        for opacity in [0.5, 1.0] {
+            doc.layers[0].opacity = opacity;
+            let patterns = PreparedPatterns::new(&doc.patterns, PREPARED_PATTERN_BYTES);
+            let mut cx = crate::Ctx::for_doc(&doc, &patterns);
+            let layer = &doc.layers[0];
+            let region = crate::effect_region(layer, doc.bounds(), &cx).0;
+            let plane = region.width() as usize * region.height() as usize * size_of::<f32>();
+            // A small cap admitting the source, shape and one shadow, with no spare plane.
+            let budget = 3 * plane;
+            assert!((map_count(layer) + 1) * plane <= budget, "opacity {opacity}");
+            assert!(crate::effect_maps(layer, doc.bounds(), &cx).bytes() + plane <= budget);
+            let whole = crate::render(&doc, doc.bounds());
+            assert!(whole.get(49, 20)[3] > 0.0);
+            cx.fx_over_budget = true;
+            let part = Rect::new(34, 15, 53, 27);
+            let tile = crate::render_tiled_with(&doc, part, 8, &cx);
+            assert!(crate::effect_region(layer, part, &cx).1);
+            for y in part.y0..part.y1 {
+                for x in part.x0..part.x1 {
+                    assert_eq!(tile.get(x, y), whole.get(x, y), "opacity {opacity} at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_and_stroke_round_separately_before_mixing_on_clear_pixels() {
+        let (mut doc, mut shadow, stroke) = scene();
+        let mut draw = |items| {
+            doc.layers[0].effects.items = items;
+            crate::render(&doc, doc.bounds())
+        };
+        let full = draw(vec![Effect::DropShadow(shadow.clone())]);
+        shadow.common.opacity = 0.5;
+        let half = draw(vec![Effect::DropShadow(shadow.clone())]);
+        let line = draw(vec![Effect::Stroke(stroke.clone())]);
+        let both = draw(vec![Effect::Stroke(stroke), Effect::DropShadow(shadow)]);
+        let byte = |v: f32| (v * 255.0).round() as u32;
+        // The right edge shifted four pixels left and grew two. Width six
+        // leaves three, two and one nonzero taps outside the original edge.
+        for (x, taps) in (44..48).zip((0..=3).rev()) {
+            let weight = (1..=taps).sum::<u32>();
+            assert_eq!(byte(full.get(x, 20)[3]), (255 * weight + 18) / 36);
+        }
+        // The one-byte end of the straight band is followed by clear pixels.
+        assert!(line.get(48, 20)[3] > 0.0 && line.get(49, 20)[3] == 0.0);
+        let mut mixed = 0;
+        for (i, p) in both.px.iter().enumerate() {
+            let s = byte(line.px[i][3]);
+            let h = byte(half.px[i][3]);
+            if s == 255 {
+                continue;
+            }
+            assert_eq!(h, byte(full.px[i][3]).div_ceil(2));
+            if s > 0 && h > 0 {
+                let a = s + ((255 - s) * h + 127) / 255;
+                assert_eq!(byte(p[3]), a);
+                assert_eq!(byte(p[0]), (255 * s + a / 2) / a);
+                mixed += 1;
+            }
+        }
+        assert!(mixed > 0);
+    }
+
+    #[test]
+    fn preserve_float_effects_on_translucent_backdrops_and_excluded_stacks() {
+        let (mut doc, shadow, stroke) = scene();
+        let rect = doc.bounds();
+        let pair = vec![Effect::DropShadow(shadow.clone()), Effect::Stroke(stroke.clone())];
+        doc.layers[0].effects.items = pair.clone();
+        let mut base = Layer::raster("partial", doc.pixel_format());
+        base.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 64, 24), &[0.3, 0.8, 0.4, 0.5]);
+        doc.layers.insert(0, base);
+        let bytes = crate::render(&doc, rect);
+        doc.depth = SampleType::U16;
+        let floats = crate::render(&doc, rect);
+        let split = 24 * rect.width() as usize;
+        assert_eq!(bytes.px[..split], floats.px[..split]);
+        assert_ne!(bytes.px[split..], floats.px[split..]);
+        doc.depth = SampleType::U8;
+        doc.layers[1].clipped = true;
+        let clipped = crate::render(&doc, rect);
+        doc.depth = SampleType::U16;
+        assert_eq!(clipped, crate::render(&doc, rect));
+        doc.depth = SampleType::U8;
+        let mut layer = doc.layers.pop().unwrap();
+        layer.clipped = false;
+        layer.mask = Some(photocraft_doc::LayerMask::reveal_all());
+        assert_eq!(crate::render_layer_in(&doc, &layer, rect), crate::render_layer(&layer, rect));
+        layer.mask = None;
+        let mut child = Layer::raster("clipped", doc.pixel_format());
+        child.clipped = true;
+        child.surface_mut().unwrap().fill_rect(Rect::new(25, 18, 30, 23), &[1.0; 4]);
+        doc.layers = vec![layer.clone(), child].into();
+        let clipped_base = crate::render(&doc, rect);
+        doc.depth = SampleType::U16;
+        assert_eq!(clipped_base, crate::render(&doc, rect));
+        doc.depth = SampleType::U8;
+        for st in [
+            StrokeFx { size: 3.5, ..stroke.clone() },
+            StrokeFx { size: STROKE_CHAMFER_MAX, ..stroke.clone() },
+            StrokeFx { position: StrokePosition::Inside, ..stroke.clone() },
+            StrokeFx { paint: FxPaint::Gradient(Gradient::default()), ..stroke.clone() },
+            StrokeFx { common: FxCommon::new(BlendMode::Normal, 0.5), ..stroke.clone() },
+        ] {
+            layer.effects.items = vec![Effect::Stroke(st)];
+            assert_eq!(crate::render_layer_in(&doc, &layer, rect), crate::render_layer(&layer, rect));
+        }
+        for extra in [Effect::InnerShadow(shadow.clone()), Effect::Stroke(stroke), Effect::DropShadow(shadow.clone())] {
+            layer.effects.items = pair.clone();
+            layer.effects.items.push(extra);
+            assert_eq!(crate::render_layer_in(&doc, &layer, rect), crate::render_layer(&layer, rect));
+        }
+        for s in [Shadow { spread: 0.0, ..shadow.clone() }, Shadow { noise: 0.2, ..shadow.clone() }, Shadow { anti_alias: true, ..shadow }] {
+            layer.effects.items = vec![Effect::DropShadow(s)];
+            assert_eq!(crate::render_layer_in(&doc, &layer, rect), crate::render_layer(&layer, rect));
+        }
+    }
+}
+
 /// Runs `f` with every parallel pass on this thread using `n` threads (1 = in order), whatever its size.
 fn with_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<usize>);

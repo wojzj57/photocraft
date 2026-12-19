@@ -2512,6 +2512,41 @@ fn smooth_emboss_clips_only_empty_rgb8_exteriors() {
 }
 
 #[test]
+fn rgb8_shadow_and_stroke_across_clear_and_translucent_pixels() {
+    let Some(mut g) = gpu() else { return };
+    // A synthetic trapezoid with a slanted side straddling a page boundary.
+    let mut doc = Document::new("trapezoid", Size::new(320, 96), ColorMode::Rgb, SampleType::U8);
+    let mut base = Layer::raster("partial", doc.pixel_format());
+    base.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 92, 96), &[0.7, 0.3, 0.6, 0.4]);
+    doc.layers.push(base);
+    let mut layer = Layer::raster("edge", doc.pixel_format());
+    for y in 22..72 {
+        layer.surface_mut().unwrap().fill_rect(Rect::new(34, y, 228 + y / 2, y + 1), &[0.1, 0.6, 0.2, 1.0]);
+    }
+    let mut line = stroke(5.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(0.8, 0.6, 0.2)));
+    line.common.opacity = 1.0;
+    doc.layers.push(layer);
+    for (size, opacity) in [(9.0, 1.0), (9.0, 0.5), (13.0, 1.0)] {
+        let drop = shadow(BlendMode::Multiply, opacity, 160.0, 7.0, size, 0.2);
+        doc.layers[1].effects.items = vec![Effect::DropShadow(drop), Effect::Stroke(line.clone())];
+        let cpu = photocraft_compose::render(&doc, doc.bounds());
+        for comp in [&mut g.comp, &mut g.paged] {
+            let (out, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &doc, doc.bounds()).expect("GPU render");
+            if opacity == 0.5 {
+                assert_eq!(stats.fx_programs, 0, "opacity reuses the shadow maps");
+            }
+            assert!(worst_diff(&cpu.px, &out).0 <= TOL);
+            for (i, (p, q)) in cpu.px.iter().zip(out).enumerate() {
+                if i % 320 >= 92 {
+                    let bytes = |v: [f32; 4]| v.map(|c| (255.0 * c).round() as u8);
+                    assert_eq!(bytes(*p), bytes(q), "pixel {i} at size {size}, opacity {opacity}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn precise_outer_glow_matches_the_cpu_on_translucent_interiors_and_edges() {
     let Some(mut g) = gpu() else { return };
     let mut doc = Document::with_background("Glow", Size::new(320, 80), ColorMode::Rgb, SampleType::U8, Color::WHITE);
