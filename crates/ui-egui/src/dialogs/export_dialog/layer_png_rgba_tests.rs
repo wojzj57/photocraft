@@ -620,3 +620,41 @@ fn the_size_estimates_keep_rgba_for_the_measured_layer_case() {
     assert!(asked.borrow()[0].layer_alpha, "the RGB 8-bit source keeps the request");
     assert_eq!(exact_estimate(&doc, &f, &profile), Some(file.len() as u64));
 }
+
+/// The nominal exterior bound must not hide a real pixel beyond the declared width: another
+/// child's faint 1/255 edge still counts in the exported group's bounds. The stroked leaf's
+/// nominal box is [11,45) × [11,45); the faint child sits at (49,16), four pixels past it.
+#[test]
+fn a_faint_child_pixel_beyond_the_stroked_box_is_exported() {
+    let (mut app, written, _open) = app(60, 60);
+    let layer = painted(&mut app, "Square", "#000000", Some((16, 16, 24, 24)));
+    app.run("layer.layerStyle.stroke", json!({"layer": layer, "size": 5, "position": "outside", "color": "#000000"})).unwrap();
+    painted(&mut app, "Faint", "#ff0000", Some((49, 16, 1, 1)));
+    app.run("layer.setProps", json!({"layer": active(&app), "opacity": 1.0 / 255.0})).unwrap();
+    app.run("select.allLayers", json!({})).unwrap();
+    app.run("layer.new.groupFromLayers", json!({"name": "Framed"})).unwrap();
+    let group = active(&app);
+    let (w, h, _layout, data) = png(&export_as(&mut app, &written, &fields(Some(group))));
+    assert_eq!((w, h), (39, 34), "the union reaches x49 and keeps the 34-row stroke box");
+    // The exported origin is (11,11), so the child is the red pixel at (38,5): the farthest
+    // column, well past both the nominal box and the byte-window tail at its edge.
+    assert_eq!(px(&data, w, 4, 38, 5), vec![255, 0, 0, 1], "the faint red child keeps alpha 1 and its colour");
+    assert!(data.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).any(|p| p[0] == 255 && p[1] == 0), "the red child is in the exported image");
+}
+
+/// A real drop-shadow tail past the layer is not a byte-window artefact: the nominal constraint
+/// excludes every shadow stack, so the measured export keeps the whole tail.
+#[test]
+fn a_shadow_tail_beyond_the_stroke_width_is_exported() {
+    let (mut app, written, _open) = app(60, 60);
+    let layer = painted(&mut app, "Square", "#000000", Some((16, 16, 24, 24)));
+    app.run("layer.layerStyle.stroke", json!({"layer": layer, "size": 5, "position": "outside", "color": "#000000"})).unwrap();
+    app.run("layer.layerStyle.dropShadow", json!({"layer": layer, "add": true, "distance": 8, "size": 6, "angle": 0, "useGlobalLight": false})).unwrap();
+    let (w, h, _layout, data) = png(&export_as(&mut app, &written, &fields(Some(layer))));
+    assert!(w > 36, "the shadow reaches further than the widest 36-column byte stroke: {w}");
+    // Angle 0 with the global light off casts left (`-cos(0) * distance`), so the tail is in
+    // the columns before the rightmost 36 the stroke and its byte tail could occupy: not merely
+    // a nonzero pixel somewhere in the export.
+    assert!((0..h).any(|y| (0..w - 36).any(|x| px(&data, w, 4, x, y)[3] > 0)), "the shadow really paints left of the nominal stroke box");
+    assert!(data.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "the shadow's pixels are in the exported image");
+}
