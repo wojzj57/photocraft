@@ -768,7 +768,10 @@ class TestRehearsal(ApiBase):
 class TestNewTaskCheckpoints(ApiBase):
     """Strict offline contract for the three fixed call points (WIRING-26 §§1-3)."""
 
-    def _snapshot(self, *, phase, J="2", **changes):
+    def _snapshot(self, *, phase, J=None, **changes):
+        # First collection is strictly B=J=1; other checkpoints keep J=2.
+        if J is None:
+            J = "1" if phase == "inventory-collection" else "2"
         self.f.new_task(phase=phase, J=J)
         rec = {**self.f.trusted_record, **changes}
         s = self.f.source()
@@ -2876,3 +2879,196 @@ class TestIssue26R3FullJobSet(ApiBase):
         finally:
             ga.stream_asset = real
         self.assertEqual(f.log.modifying(), [])
+
+
+class TestIssue26R4JobEvidence(ApiBase):
+    """Strict GET-derived check IDs, runner evidence and full role set."""
+
+    PLATFORM_GROUPS = (
+        "platforms / Windows x64", "platforms / Windows arm64",
+        "platforms / Linux x86_64", "platforms / Linux aarch64",
+        "platforms / Linux riscv64", "platforms / Web (wasm)",
+        "platforms / Arch Linux x86_64", "platforms / Arch Linux aarch64",
+        "platforms / Flatpak x86_64", "platforms / Flatpak aarch64",
+        "platforms / FreeBSD x86_64", "platforms / FreeBSD aarch64",
+    )
+
+    def _strict(self, *, mac=True):
+        f = sim.Fixture()
+        f.new_task(phase="inventory-collection", J="1")
+        if not mac:
+            f.jobs = [j for j in f.jobs
+                      if j["name"] != "platforms / macOS universal"]
+        s = fr.Source(**{**f.source().__dict__, "inventory_id": "",
+                         "inventory_outer_sha256": "", "plan_sha256": None,
+                         "sums_sha256": "", "parity_sha256": ""})
+        c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+        snap = ga.build_snapshot(c, s, lite_outputs=f.lite_outputs,
+                                 write_attempts=1, provenance=f.provenance,
+                                 task=fr.INVENTORY_COLLECTION,
+                                 trusted_record=f.trusted_record)
+        snap = {**snap, "parity-raw-bytes": f.parity_copy()["_raw_bytes"]}
+        return f, s, c, snap
+
+    def _gates(self, f, s, c, snap, workdir):
+        """Four independent first-collection gates, same strict roles."""
+        out = {}
+        for name, fn in (
+            ("validate_source", lambda: fr.validate_source(s, snap,
+                                                           fr.INVENTORY_COLLECTION)),
+            ("check_first_collection_jobs", lambda: fr.check_first_collection_jobs(
+                snap, fr.INVENTORY_COLLECTION)),
+            ("collect_first_handles", lambda: ga.collect_first_handles(
+                c, snap, s, workdir=workdir)),
+            ("collect_first_inventory", lambda: fr.collect_first_inventory(
+                s, snap, f.archives(snap), f.parity_copy(), workdir=workdir)),
+        ):
+            try:
+                fn()
+                out[name] = "accepted"
+            except (fr.Refuse, ga.ApiRefuse) as e:
+                out[name] = str(e)
+        return out
+
+    def test_clean_22_and_23_controls_pass_all_four_gates(self):
+        for mac, count in ((True, 23), (False, 22)):
+            with self.subTest(mac=mac, rows=count):
+                f, s, c, snap = self._strict(mac=mac)
+                self.assertEqual(len(snap["jobs"]), count)
+                self.assertTrue(set(self.PLATFORM_GROUPS) <=
+                                {j["name"] for j in snap["jobs"]})
+                with tempfile.TemporaryDirectory() as td:
+                    g = self._gates(f, s, c, snap, Path(td))
+                    self.assertTrue(all(v == "accepted" for v in g.values()), g)
+                self.assertEqual(f.log.modifying(), [])
+
+    def test_all_48_platform_variants_refused_by_all_four_gates(self):
+        f, s, c, snap = self._strict()
+        prod = fr.NEW_TASK_JOB_SET.expected - {fr.NEW_TASK_JOB_SET.write_job}
+        self.assertEqual(len(prod), 20)
+        with tempfile.TemporaryDirectory() as td:
+            for name in self.PLATFORM_GROUPS:
+                for mode in ("deleted", "failed"):
+                    with self.subTest(platform=name, mode=mode):
+                        if mode == "deleted":
+                            jobs = [j for j in snap["jobs"] if j["name"] != name]
+                        else:
+                            jobs = [{**j, "conclusion": "failure"}
+                                    if j["name"] == name else j
+                                    for j in snap["jobs"]]
+                        g = self._gates(f, s, c, {**snap, "jobs": jobs}, Path(td))
+                        self.assertTrue(all(v != "accepted" for v in g.values()),
+                                        (name, mode, g))
+            # 19 successful prerequisites + 3 observed; terminal contract 4.
+            self.assertEqual(len(fr.check_first_collection_jobs(
+                snap, fr.INVENTORY_COLLECTION)), 3)
+            self.assertEqual(len(fr.NEW_TASK_JOB_SET.verdicts), 4)
+        self.assertEqual(f.log.modifying(), [])
+
+    def test_strict_check_id_from_real_get_and_conflict_rejection(self):
+        f, s, c, snap = self._strict()
+        v = next(j for j in snap["jobs"] if j["name"] == "validate")
+        self.assertEqual(v["check_run_id"], "70000000019")
+        self.assertIn("runner_name", v)
+        self.assertIn("labels", v)
+        self.assertEqual(fr.check_run_id_from_url(v["check_run_url"],
+                                                  fr.REPOSITORY),
+                         v["check_run_id"])
+        for url in (
+            "https://api.github.com:443" + ga.REPO + "/check-runs/1",
+            "http://api.github.com" + ga.REPO + "/check-runs/1",
+            "https://evil.example" + ga.REPO + "/check-runs/1",
+            "https://api.github.com/repos/evil/photocraft/check-runs/1",
+            "https://api.github.com" + ga.REPO + "/check-runs/01",
+            "https://api.github.com" + ga.REPO + "/check-runs/0",
+            "https://api.github.com" + ga.REPO + "/check-runs/1?x=1",
+            "https://api.github.com" + ga.REPO + "/check-runs/1#f",
+            "", None, True,
+        ):
+            with self.subTest(url=url), self.assertRaises(fr.Refuse):
+                fr.check_run_id_from_url(url, fr.REPOSITORY)
+        # A candidate-supplied check_run_id conflicts with the real GET shape.
+        f.jobs = [dict(j, check_run_id="99999999999")
+                  if j["name"] == "validate" else j for j in f.jobs]
+        with self.assertRaises(ga.ApiRefuse):
+            ga.build_snapshot(c, s, lite_outputs=f.lite_outputs,
+                              write_attempts=1, provenance=f.provenance,
+                              task=fr.INVENTORY_COLLECTION,
+                              trusted_record=f.trusted_record)
+
+    def test_mac_runner_evidence_refused_before_archive_reads(self):
+        f, s, c, snap = self._strict()
+        for marker in ("macos-15", "darwin", "osx", "mac", "MACOS-14",
+                       "self-hosted-mac"):
+            with self.subTest(marker=marker):
+                mac = next(j for j in snap["jobs"]
+                           if j["name"] == "platforms / macOS universal")
+                bad = {**snap, "jobs": [
+                    {**mac, "labels": [marker], "runner_name": marker}
+                    if j["name"] == mac["name"] else j for j in snap["jobs"]]}
+                with self.assertRaises(fr.Refuse):
+                    fr.check_first_collection_jobs(bad, fr.INVENTORY_COLLECTION)
+                before = len(f.log.calls)
+                with tempfile.TemporaryDirectory() as td:
+                    with self.assertRaises((ga.ApiRefuse, fr.Refuse)):
+                        ga.collect_first_handles(c, bad, s, workdir=Path(td))
+                # No artifact-zip download happened for this refusal.
+                self.assertEqual(sum(1 for x in f.log.calls[before:]
+                                     if x["purpose"] == "artifact-zip"), 0)
+        # A clean skipped Mac placeholder must still be accepted.
+        self.assertEqual(len(fr.check_first_collection_jobs(
+            snap, fr.INVENTORY_COLLECTION)), 3)
+        self.assertEqual(f.log.modifying(), [])
+
+    def test_job_and_check_ids_are_positive_unique_and_canonical(self):
+        f, s, c, snap = self._strict()
+        with tempfile.TemporaryDirectory() as td:
+            for key, val in (("id", "0"), ("check_run_id", "0"),
+                             ("id", True), ("check_run_id", "01"),
+                             ("id", -1), ("id", ""), ("id", 1.0)):
+                with self.subTest(key=key, value=repr(val)):
+                    bad = [{**j, key: val} if j["name"] == "validate" else j
+                           for j in snap["jobs"]]
+                    g = self._gates(f, s, c, {**snap, "jobs": bad}, Path(td))
+                    self.assertTrue(all(v != "accepted" for v in g.values()), g)
+            # Duplicate check ID across roles is refused, but a job's own ID
+            # may numerically equal its check ID.
+            jobs = [dict(j) for j in snap["jobs"]]
+            jobs[1]["check_run_id"] = jobs[0]["check_run_id"]
+            with self.assertRaises(fr.Refuse):
+                fr.check_first_collection_jobs({**snap, "jobs": jobs},
+                                              fr.INVENTORY_COLLECTION)
+            same = [dict(j) for j in snap["jobs"]]
+            same[0]["id"] = same[0]["check_run_id"]
+            fr.check_first_collection_jobs({**snap, "jobs": same},
+                                          fr.INVENTORY_COLLECTION)
+            for value, want in ((44139210, "44139210"), ("44139210", "44139210")):
+                self.assertEqual(fr.canonical_positive_id(value, "id"), want)
+        self.assertEqual(f.log.modifying(), [])
+
+    def test_declared_budget_refuses_target_member_before_any_decompression(self):
+        saved = (fr.LITE_JSON_BUDGET, fr.LITE_SIDECAR_BUDGET,
+                 fr.LITE_INNER_BUDGET, fr.LITE_REPORT_BUDGET)
+        opens, reads, real_outer, real_stream = [], [], ga.outer_members, ga.stream_asset
+        def outer(path, **k):
+            opens.append(Path(path).name)
+            return real_outer(path, **k)
+        def stream(zf, info, dest, *, owned=False):
+            reads.append(Path(dest).name)
+            return real_stream(zf, info, dest, owned=owned)
+        ga.outer_members, ga.stream_asset = outer, stream
+        try:
+            fr.LITE_JSON_BUDGET = 10
+            f, s, c, snap = self._strict()
+            with tempfile.TemporaryDirectory() as td:
+                with self.assertRaises(ga.ApiRefuse) as e:
+                    ga.collect_first_handles(c, snap, s, workdir=Path(td))
+                self.assertIn("declared member exceeds its budget: parity.json",
+                              str(e.exception))
+                self.assertEqual(opens, [])
+                self.assertEqual(reads, [])
+                self.assertEqual(list(Path(td).iterdir()), [])
+        finally:
+            ga.outer_members, ga.stream_asset = real_outer, real_stream
+            (fr.LITE_JSON_BUDGET, fr.LITE_SIDECAR_BUDGET,
+             fr.LITE_INNER_BUDGET, fr.LITE_REPORT_BUDGET) = saved

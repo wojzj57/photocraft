@@ -1054,10 +1054,12 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
         }.items():
             if snapshot["provenance"].get(key) != val:
                 raise Refuse(f"ci-provenance.json mismatch on {key}")
-    # A first collection must NOT report its own success: derive the
-    # observed verdicts from the real successful rows with the SAME strict
-    # checker used by both first-pass entries. All other tasks keep the
-    # reviewed FUTURE final contract (four explicit successes).
+    # A first collection must satisfy the SAME strict full-role check as
+    # both first-pass entries (no recursion: this is a pure job-row gate),
+    # and report only OBSERVED verdicts, never its own success. All other
+    # tasks keep the reviewed FUTURE final contract (four successes).
+    if task is INVENTORY_COLLECTION:
+        check_first_collection_jobs(snapshot, task)
     verdicts = observed_verdicts(snapshot, task)
     return {"version": s.version, "tag": s.tag, "source_sha": s.source_sha,
             "run_id": s.run_id, "run_attempt": s.run_attempt,
@@ -1713,6 +1715,71 @@ def generate_first_pass(s: Source, snapshot: dict, fingerprints: dict,
             "fingerprints": tuple(sorted(plan["assets"], key=lambda r: r["name"]))}
 
 
+def canonical_positive_id(value, label: str) -> str:
+    """One real external numeric ID: positive int or canonical decimal string.
+
+    bool, float, zero, negative, leading-zero, empty and non-canonical values
+    are all refused. Positive ints are normalised to a decimal string.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise Refuse(f"{label} is not a real positive numeric ID")
+    text = str(value)
+    if not DECIMAL_RE.fullmatch(text) or int(text) <= 0:
+        raise Refuse(f"{label} is not a real positive numeric ID")
+    return text
+
+
+def check_run_id_from_url(url, repository: str) -> str:
+    """Derive ONE check ID strictly from the fixed repository's REST URL.
+
+    `https://api.github.com/repos/<repo>/check-runs/<positive-decimal>` with
+    no port, credentials, query, fragment, extra segment or whitespace.
+    There is NO fallback to a candidate-supplied check_run_id field.
+    """
+    if not isinstance(url, str) or not url or any(c.isspace() for c in url):
+        raise Refuse("check_run_url is not a real URL")
+    import urllib.parse as _up
+    try:
+        p = _up.urlsplit(url)
+        port = p.port
+    except ValueError:
+        raise Refuse("check_run_url is not a real URL") from None
+    prefix = "/repos/" + repository + "/check-runs/"
+    if p.scheme != "https" or p.hostname != "api.github.com" \
+            or p.netloc != "api.github.com" or port is not None \
+            or p.username or p.password or p.query or p.fragment \
+            or not p.path.startswith(prefix) or "//" in p.path:
+        raise Refuse("check_run_url is not the reviewed API path")
+    tail = p.path[len(prefix):]
+    if "/" in tail:
+        raise Refuse("check_run_url has an unexpected path segment")
+    return canonical_positive_id(tail, "check_run_id")
+
+
+MAC_RUNNER_MARKERS = ("macos", "darwin", "osx", "mac-", "mac")
+
+
+def mac_runner_evidence(row: dict) -> bool:
+    """True if a real Mac runner name/labels appear anywhere in a job row."""
+    if not isinstance(row, dict):
+        raise Refuse("job row is not an object")
+    fields = (row.get("runner_name"), row.get("runner_group_name"),
+              row.get("labels"), row.get("runner_labels"))
+    for v in fields:
+        if v is None:
+            continue
+        if isinstance(v, str):
+            values = [v]
+        elif isinstance(v, (list, tuple)) and all(isinstance(x, str) for x in v):
+            values = list(v)
+        else:
+            raise Refuse("runner_name or labels has an unexpected type")
+        for text in values:
+            if any(m in text.lower() for m in MAC_RUNNER_MARKERS):
+                return True
+    return False
+
+
 def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> tuple:
     """Strict B=J=1 first-collection job rows, from the trusted REST view.
 
@@ -1740,7 +1807,7 @@ def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> tuple:
         raise Refuse("first collection has no real job rows")
     required_skipped = js.skipped - {"platforms / macOS universal"}
     production = js.expected - {js.write_job}
-    rows = {}
+    rows, job_ids, check_ids = {}, set(), set()
     for j in jobs:
         if not isinstance(j, dict) or str(j.get("run_attempt")) != "1":
             raise Refuse("first collection has a job from another attempt")
@@ -1749,10 +1816,18 @@ def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> tuple:
             raise Refuse("unknown job in the first-collection attempt")
         if name in rows:
             raise Refuse("duplicate job in the first-collection attempt")
-        if not DECIMAL_RE.fullmatch(str(j.get("id"))) \
-                or not isinstance(j.get("check_run_id"), str) \
-                or not DECIMAL_RE.fullmatch(j["check_run_id"]):
-            raise Refuse("job ID or check_run_id is not a canonical decimal ID")
+        jid = canonical_positive_id(j.get("id"), "job ID")
+        cid = canonical_positive_id(j.get("check_run_id"), "check_run_id")
+        if jid in job_ids:
+            raise Refuse("duplicate job ID in the first-collection attempt")
+        if cid in check_ids:
+            raise Refuse("duplicate check_run_id in the first-collection attempt")
+        job_ids.add(jid)
+        check_ids.add(cid)
+        # A real GET-derived check ID must equal the exact reviewed URL.
+        if j.get("check_run_url"):
+            if check_run_id_from_url(j["check_run_url"], REPOSITORY) != cid:
+                raise Refuse("check_run_url disagrees with the derived check_run_id")
         rows[name] = j
     if not production <= set(rows) or not required_skipped <= set(rows) \
             or js.write_job in rows:
@@ -1760,6 +1835,8 @@ def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> tuple:
     if set(rows) - production - js.skipped:
         raise Refuse("first collection has an unreviewed job name")
     for name, j in rows.items():
+        if mac_runner_evidence(j):
+            raise Refuse(f"a real Mac runner is not part of the no-Mac contract: {name}")
         if name in js.skipped:
             if j.get("conclusion") != "skipped" or j.get("status") != "completed":
                 raise Refuse("a reviewed skipped job is not completed/skipped")

@@ -780,17 +780,35 @@ def build_snapshot(client, s, *, lite_outputs: dict, write_attempts: int = 1,
         rows = client.pages(f"{REPO}/actions/runs/{s.run_id}/attempts/{a}/jobs",
                             "attempt-jobs")
         for j in rows:
-            # WIRING-26 Â§2: REST has check_run_url, not job.check_run_id.
-            # Keep the numeric tail so the real `github.job` context can be
-            # compared against a unique check-run role offline.
-            url = j.get("check_run_url") or ""
-            crid = url.rstrip("/").rsplit("/", 1)[-1] if url else ""
+            # WIRING-26 ¡ì2: REST has check_run_url, not job.check_run_id.
+            # Derive the check ID STRICTLY from the fixed repository's exact
+            # HTTPS api.github.com path; a candidate-supplied check_run_id is
+            # a conflict, never a fallback. Keep real runner evidence.
+            url = j.get("check_run_url")
+            if url:
+                # REAL GET shape: the check ID is derived ONLY from the exact
+                # reviewed URL. Any candidate-supplied check_run_id is a
+                # conflict, never a preferred value or fallback.
+                if "check_run_id" in j:
+                    raise ApiRefuse("attempt-jobs row carries a synthetic check_run_id")
+                try:
+                    crid = fr.check_run_id_from_url(url, fr.REPOSITORY)
+                except (fr.Refuse, ApiRefuse) as e:
+                    raise ApiRefuse("attempt-jobs check_run_url: "
+                                    + redact(str(e), client._secrets())) from None
+            else:
+                # Historical offline-only fixture, explicitly separate: no
+                # URL, so its own check_run_id is accepted as-is. No new
+                # path is given a fallback here.
+                crid = str(j.get("check_run_id") or "")
             jobs.append({"id": str(j.get("id")), "run_id": str(j.get("run_id")),
                          "run_attempt": str(j.get("run_attempt")), "name": j.get("name"),
                          "conclusion": j.get("conclusion"), "status": j.get("status"),
-                         "check_run_id": str(j.get("check_run_id") or crid),
-                         "check_run_url": j.get("check_run_url"),
-                         "head_sha": j.get("head_sha")})
+                         "check_run_id": crid, "check_run_url": url,
+                         "head_sha": j.get("head_sha"),
+                         "runner_name": j.get("runner_name"),
+                         "runner_group_name": j.get("runner_group_name"),
+                         "labels": j.get("labels")})
     arts = client.pages(f"{REPO}/actions/runs/{s.run_id}/artifacts", "artifacts")
     artifacts = []
     for a in arts:
@@ -1066,10 +1084,24 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
                                             workdir=private)
             owned.append(path)
             downloaded_ids.append(str(metas[name]["id"]))
-            declared = None
+            # The FULL central-directory gate runs BEFORE outer_members (the
+            # first decompression of any member). No `_zip_members`/read_bytes
+            # path may precede it.
+            with zipfile.ZipFile(path, "r") as zf:
+                infos = zf.infolist()
+                gate = fr.check_declared_members(
+                    infos, frozenset(
+                        set(groups[name]) if name in groups else (
+                            {f"photocraft-lite-{s.version}.zip",
+                             f"photocraft-lite-{s.version}.zip.sha256",
+                             "ci-provenance.json", "verification.json"}
+                            if name == lite_name else {"parity.json"})),
+                    per_member={"parity.json": fr.LITE_JSON_BUDGET},
+                    total_limit=(fr.LITE_REPORT_BUDGET
+                                 if name in (lite_name, par_name)
+                                 else 8 * 1024**3))
             if name == lite_name:
-                with zipfile.ZipFile(path, "r") as zf:
-                    declared = {i.filename: i.file_size for i in zf.infolist()}
+                declared = gate
                 fr.check_lite_declared_sizes(declared)
                 members = outer_members(path,
                                         max_uncompressed=fr.LITE_REPORT_BUDGET)
@@ -1091,19 +1123,6 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
                 if name == lite_name else {"parity.json"})
             if set(members) != expect:
                 raise ApiRefuse(f"artifact {name}: exact flat member set mismatch")
-            # Exact declared central directory BEFORE any member is
-            # decompressed/streamed; parity carrier has its own 1 MiB cap.
-            with zipfile.ZipFile(path, "r") as zf:
-                gate = fr.check_declared_members(
-                    zf.infolist(), frozenset(expect),
-                    per_member={"parity.json": fr.LITE_JSON_BUDGET},
-                    total_limit=(fr.LITE_REPORT_BUDGET
-                                 if name in (lite_name, par_name)
-                                 else 8 * 1024**3))
-                if name in (lite_name, par_name) and any(
-                        size != gate.get(key)
-                        for key, (size, _sha) in members.items()):
-                    raise ApiRefuse("declared size differs from streamed")
             if name in groups:
                 archive_rows.append({"role": "platform", "artifact-id": str(a["id"]),
                                      "name": a["name"],
