@@ -684,6 +684,49 @@ def observed_verdicts(snapshot: dict, task: TaskContext) -> tuple:
     return out
 
 
+@dataclass(frozen=True)
+class FrozenUpstream:
+    """Immutable, independently sealed first upstream read-back of one batch.
+
+    Supplying this is the caller's assertion that these fields were verified
+    from first reviewed input. It is never built from a later GET response
+    (no self-certification), and a dict passed by reference cannot drift.
+    """
+    id: str
+    draft: bool
+    tag_name: str
+    published_at: str
+    prerelease: bool
+    tag_commit: str
+    name: str
+    body: str
+
+    def as_mapping(self) -> dict:
+        return {"id": self.id, "draft": self.draft, "tag_name": self.tag_name,
+                "published_at": self.published_at, "prerelease": self.prerelease,
+                "tag_commit": self.tag_commit, "name": self.name,
+                "body": self.body}
+
+
+def freeze_upstream(u: dict, s: Source) -> FrozenUpstream:
+    """Seal ONE independently verified read-back; never a default."""
+    if not isinstance(u, dict) or not u:
+        raise Refuse("no independently verified upstream read-back")
+    v = verify_upstream_release(u, s)
+    return FrozenUpstream(v["id"], v["draft"], v["tag_name"], v["published_at"],
+                          v["prerelease"], v["tag_commit"], v["name"], v["body"])
+
+
+def frozen_upstream_mapping(frozen) -> dict | None:
+    """Accept a FrozenUpstream or a plain mapping; never invent a source."""
+    if isinstance(frozen, FrozenUpstream):
+        return frozen.as_mapping()
+    if isinstance(frozen, dict):
+        # Copy so a caller's dict cannot be mutated after the seal.
+        return dict(frozen)
+    return None
+
+
 def verify_upstream_release(u: dict, s: Source, *, frozen: dict | None = None) -> dict:
     """Pure, exact recheck of one upstream Release read-back.
 
@@ -721,11 +764,12 @@ def verify_upstream_release(u: dict, s: Source, *, frozen: dict | None = None) -
         if key in u and not isinstance(u[key], str):
             raise Refuse(f"upstream Release {key} is not a string")
     if frozen is not None:
-        if not isinstance(frozen, dict):
+        sealed = frozen_upstream_mapping(frozen)
+        if sealed is None:
             raise Refuse("no frozen upstream read-back for this batch")
         for key in ("id", "draft", "tag_name", "published_at", "prerelease",
                     "tag_commit", "name", "body"):
-            if u.get(key) != frozen.get(key):
+            if key not in sealed or u.get(key) != sealed[key]:
                 raise Refuse(f"upstream Release drifted from the frozen value: {key}")
     return {"id": str(u["id"]), "draft": u["draft"], "tag_name": u["tag_name"],
             "published_at": u["published_at"], "prerelease": u["prerelease"],

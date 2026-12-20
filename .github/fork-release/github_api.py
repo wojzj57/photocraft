@@ -615,7 +615,7 @@ def _deref_tag(client, tag, *, root, purpose="tag-ref"):
     if not isinstance(tag, str) or not fr.TAG_RE.fullmatch(tag):
         raise ApiRefuse("tag is not a reviewed version tag")
     ref = client.get(f"{root}/git/ref/tags/{tag}", purpose)
-    if not isinstance(ref, dict) or ref.get("ref") not in (None, "refs/tags/" + tag) \
+    if not isinstance(ref, dict) or ref.get("ref") != "refs/tags/" + tag \
             or not isinstance(ref.get("object"), dict):
         raise ApiRefuse("tag ref is not the exact reviewed ref object")
     seen = set()
@@ -626,6 +626,8 @@ def _deref_tag(client, tag, *, root, purpose="tag-ref"):
                 or not fr.SHA1_RE.fullmatch(sha):
             raise ApiRefuse("tag does not dereference to one commit")
         if kind == "commit":
+            if sha == "0" * 40:
+                raise ApiRefuse("tag does not dereference to one commit")
             return sha
         if kind != "tag" or sha in seen:
             raise ApiRefuse("tag does not dereference to one commit")
@@ -1882,7 +1884,8 @@ def _file_sha(name: str) -> str:
     return hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest()
 
 
-def check_authorization(s, auth: WriteAuthorization, *, client) -> None:
+def check_authorization(s, auth: WriteAuthorization, *, client,
+                        frozen_upstream=None) -> None:
     """Fail closed. No `enabled`, `test` or `dry-run` switch can bypass this.
 
     B1/A5: `client` is REQUIRED and the upstream `published_at` from the real
@@ -1901,7 +1904,7 @@ def check_authorization(s, auth: WriteAuthorization, *, client) -> None:
     # A5/B1: the ONLY time source is the real upstream read-back, which is
     # now verified field-by-field against the frozen Source, not just its
     # published_at string.
-    _upstream(client, s)
+    _upstream(client, s, frozen=frozen_upstream)
     if _version_tuple(s.version) <= (0, 24, 6):
         raise ApiRefuse("only a new version after the approved enable time is in scope")
     if not fr.SHA1_RE.fullmatch(auth.writer_commit) or not isinstance(auth.trusted_record, dict):
@@ -1953,9 +1956,15 @@ class WriteTransport(ReadTransport):
     """The strictly limited HTTP write entry. Requires explicit authorization."""
 
     def __init__(self, read_client, write_client, s, auth, expected, receipt,
-                 *, trusted_record=None):
-        check_authorization(s, auth, client=read_client)
-        super().__init__(read_client, s, trusted_record=trusted_record or auth.trusted_record)
+                 *, trusted_record=None, frozen_upstream=None):
+        if frozen_upstream is None:
+            raise ApiRefuse("first write attempt needs the independently sealed upstream")
+        self.frozen_upstream = frozen_upstream
+        check_authorization(s, auth, client=read_client,
+                            frozen_upstream=frozen_upstream)
+        super().__init__(read_client, s,
+                         trusted_record=trusted_record or auth.trusted_record,
+                         frozen_upstream=frozen_upstream)
         self.read_client = read_client
         receipt.bind(s, expected)   # A1: no self-consistent alternate byte set
         if tuple(sorted(expected)) != fr.expected_asset_names(s.version):
@@ -1969,10 +1978,9 @@ class WriteTransport(ReadTransport):
         rec = auth.trusted_record
         self.draft_id = str(rec["draft-id"]) if rec.get("draft-id") else None
         self.persist = None
-        # The upstream read-back is FROZEN once here; every later read and
-        # the create payload must equal it, so a title/body/tag drift after
-        # authorization cannot silently change the draft body.
-        self.upstream = _upstream(read_client, s)
+        # The caller's independently sealed record is the ONLY source for
+        # the create payload; never rebuilt from a later GET response.
+        self.upstream = fr.frozen_upstream_mapping(frozen_upstream)
         self.attempt_store = AttemptStore()   # DEFAULT: no durable store, keep OFF
 
     def read(self, kind, key=None):
@@ -1984,7 +1992,8 @@ class WriteTransport(ReadTransport):
         return res
 
     def write(self, kind, payload=None):
-        check_authorization(self.s, self.auth, client=self.read_client)
+        check_authorization(self.s, self.auth, client=self.read_client,
+                            frozen_upstream=self.frozen_upstream)
         if not isinstance(payload, dict) or not isinstance(kind, str):
             return fr.ReadResult(False, error="write result unknown: malformed intent")
         what = payload.get("kind")
@@ -2028,8 +2037,13 @@ class WriteTransport(ReadTransport):
                     not isinstance(confirmed, dict) or \
                     confirmed.get("create-attempted") is not True:
                 raise ApiRefuse("create attempt was not durably confirmed for this plan")
-            # Last read BEFORE the create POST: bind to the frozen source.
-            _upstream(self.read_client, self.s, frozen=self.upstream)
+            # LAST read BEFORE the create POST: bind to the sealed source,
+            # verify the Fork tag still points at F, then build the payload
+            # ONLY from that immutable record.
+            _upstream(self.read_client, self.s, frozen=self.frozen_upstream)
+            if _deref_tag(self.read_client, self.s.tag, root=REPO,
+                          purpose="fork-tag-ref") != self.s.source_sha:
+                raise ApiRefuse("Fork tag does not point at the frozen F")
             body = _body(self.s, self.upstream, intent["body-flag"])
             payload = json.dumps({"tag_name": self.s.tag,
                                   "target_commitish": self.s.source_sha,
@@ -2070,6 +2084,16 @@ class WriteTransport(ReadTransport):
         did = self.draft_id
         if did is None or not fr.DECIMAL_RE.fullmatch(str(did)):
             return fr.ReadResult(False, error="write result unknown: no confirmed draft ID")
+        # Last read BEFORE every upload POST, including after a partial
+        # upload: a withdrawn upstream or moved same-name tag stops all
+        # further modifying requests.
+        try:
+            _upstream(self.read_client, self.s, frozen=self.frozen_upstream)
+            if _deref_tag(self.read_client, self.s.tag, root=REPO,
+                          purpose="fork-tag-ref") != self.s.source_sha:
+                raise ApiRefuse("Fork tag does not point at the frozen F")
+        except (ApiRefuse, fr.Refuse, OSError, ValueError, KeyError, TypeError) as e:
+            return fr.ReadResult(False, error=_safe_error(e, self.write_client))
         name = intent.get("name")
         try:
             fr._check_asset_name(name)

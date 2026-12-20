@@ -84,6 +84,9 @@ def _rehearsal(f, *, s, fail, store=None, with_offline_authorization=False,
                mismatch_parity_png=False):
     read = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log,
                      label="offline-read")
+    # The caller seals the FIRST independently verified upstream read-back
+    # into an immutable record; no later GET can redefine it.
+    frozen_upstream = fr.freeze_upstream(ga._upstream(read, s), s)
     if mismatch_parity_png:
         # Recompute the report bytes, carrier outer digest and the external
         # parity SHA from the ONE altered field; every other field stays equal.
@@ -97,7 +100,8 @@ def _rehearsal(f, *, s, fail, store=None, with_offline_authorization=False,
                 a["size_in_bytes"] = len(blob)
         f.parity_sha256 = hashlib.sha256(raw).hexdigest()
         s = fr.Source(**{**s.__dict__, "parity_sha256": f.parity_sha256})
-    view = ga.read_view(read, s, trusted_record=f.trusted_record)
+    view = ga.read_view(read, s, trusted_record=f.trusted_record,
+                        frozen_upstream=frozen_upstream)
     if view.read_errors:
         return {"offline": True, "network": False, "real-writes": 0,
                 "outcome": "conflict", "read-errors": list(view.read_errors),
@@ -136,7 +140,9 @@ def _rehearsal(f, *, s, fail, store=None, with_offline_authorization=False,
             raise ga.ApiRefuse("streamed handles differ from the frozen receipt")
 
         plan = fr.draft_plan(s, snap, expected, view, receipt=receipt)
-        dry = fr.apply_draft_plan(ga.ReadTransport(read, s, trusted_record=f.trusted_record),
+        dry = fr.apply_draft_plan(ga.ReadTransport(
+            read, s, trusted_record=f.trusted_record,
+            frozen_upstream=frozen_upstream),
                                   s, snap, expected, view, dry_run=True, receipt=receipt)
         result = {
             "offline": True, "network": False, "real-writes": 0,
@@ -158,7 +164,8 @@ def _rehearsal(f, *, s, fail, store=None, with_offline_authorization=False,
             f.offline_write_enabled = True   # only the offline simulator's own gate
             wc = ga.Client(f.sender, credential=lambda: sim.WRITE_TOKEN, log=f.log,
                            label="offline-write")
-            writer = ga.WriteTransport(read, wc, s, auth, expected, receipt)
+            writer = ga.WriteTransport(read, wc, s, auth, expected, receipt,
+                                       frozen_upstream=frozen_upstream)
             if store is not None:
                 writer.set_attempt_store(store, offline_test_double=True)
             applied = fr.apply_draft_plan(writer, s, snap, expected, view,
@@ -175,7 +182,8 @@ def _rehearsal(f, *, s, fail, store=None, with_offline_authorization=False,
             # Identical replay, with the confirmed ID in the trusted record:
             # zero write intentions and zero new modifying requests.
             f.trusted_record["draft-id"] = writer.draft_id
-            view2 = ga.read_view(read, s, trusted_record=f.trusted_record)
+            view2 = ga.read_view(read, s, trusted_record=f.trusted_record,
+                                 frozen_upstream=frozen_upstream)
             replay = fr.draft_plan(s, snap, expected, view2, receipt=receipt)
             result["replay-writes"] = replay["writes"]
             result["replay-outcome"] = replay["outcome"]

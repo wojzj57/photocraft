@@ -48,6 +48,10 @@ class ApiBase(unittest.TestCase):
         self.read = ga.Client(self.f.sender, credential=lambda: sim.READ_TOKEN,
                               log=self.f.log, label="offline-read")
 
+    def _frozen(self):
+        """Caller-side seal from the FIRST verified upstream read-back."""
+        return fr.freeze_upstream(ga._upstream(self.read, self.s), self.s)
+
     def _store_path(self):
         td = tempfile.TemporaryDirectory(prefix="photocraft-attempt-store-")
         self.addCleanup(td.cleanup)
@@ -79,7 +83,7 @@ class ApiBase(unittest.TestCase):
         wc = ga.Client(self.f.sender, credential=lambda: sim.WRITE_TOKEN,
                        log=self.f.log, label="offline-write")
         w = ga.WriteTransport(self.read, wc, self.s, self.f.authorization(self.s),
-                              expected, receipt)
+                              expected, receipt, frozen_upstream=self._frozen())
         if store is not None:
             w.set_attempt_store(store, offline_test_double=True)
         return w
@@ -639,7 +643,10 @@ class TestWriteBoundary(ApiBase):
                 snap, expected, receipt, s = self._production_for(f, read, s)
                 f.offline_write_enabled = True
                 wc = ga.Client(f.sender, credential=lambda: sim.WRITE_TOKEN, log=f.log)
-                writer = ga.WriteTransport(read, wc, s, f.authorization(s), expected, receipt)
+                writer = ga.WriteTransport(read, wc, s, f.authorization(s),
+                                           expected, receipt,
+                                           frozen_upstream=fr.freeze_upstream(
+                                               ga._upstream(read, s), s))
                 writer.set_attempt_store(rh.FileAttemptStore(path=self._store_path()),
                                          offline_test_double=True)
                 view = ga.read_view(read, s, trusted_record=f.trusted_record)
@@ -881,7 +888,8 @@ class TestAttemptPersistence(ApiBase):
         wc = ga.Client(self.f.sender, credential=lambda: sim.WRITE_TOKEN,
                        log=self.f.log, label="offline-write")
         writer = ga.WriteTransport(self.read, wc, self.s,
-                                   self.f.authorization(self.s), expected, receipt)
+                                   self.f.authorization(self.s), expected, receipt,
+                                   frozen_upstream=self._frozen())
         view = ga.read_view(self.read, self.s, trusted_record=self.f.trusted_record)
         applied = fr.apply_draft_plan(writer, self.s, snap, expected, view,
                                       dry_run=False, receipt=receipt)
@@ -3186,3 +3194,111 @@ class TestIssue26UpstreamRecheck(ApiBase):
         ):
             with self.subTest(negative=label), self.assertRaises(ga.ApiRefuse):
                 ga._trailers(msg)
+
+
+class TestIssue26UpstreamR2Threading(ApiBase):
+    """Immutable first-source record threaded through every write branch."""
+
+    def test_frozen_record_is_immutable_and_caller_supplied(self):
+        frozen = self._frozen()
+        self.assertIsInstance(frozen, fr.FrozenUpstream)
+        with self.assertRaises(Exception):
+            frozen.name = "rewritten"
+        # A later response cannot self-certify as the frozen source.
+        m = fr.frozen_upstream_mapping(frozen)
+        self.assertEqual(m, fr.frozen_upstream_mapping(m))
+        with self.assertRaises(fr.Refuse):
+            fr.verify_upstream_release(
+                {**m, "name": "rewritten"}, self.s, frozen=frozen)
+        with self.assertRaises(fr.Refuse):
+            fr.freeze_upstream({}, self.s)
+        with self.assertRaises(ga.ApiRefuse):
+            ga.WriteTransport(
+                self.read, ga.Client(self.f.sender,
+                                     credential=lambda: sim.WRITE_TOKEN,
+                                     log=self.f.log),
+                self.s, self.f.authorization(self.s), {}, None)
+
+    def test_check_authorization_and_read_view_use_the_frozen_source(self):
+        frozen = self._frozen()
+        auth = self.f.authorization(self.s)
+        ga.check_authorization(self.s, auth, client=self.read,
+                               frozen_upstream=frozen)
+        old = self.f.upstream["name"]
+        self.f.upstream["name"] = "changed after first read"
+        try:
+            with self.assertRaises(ga.ApiRefuse):
+                ga.check_authorization(self.s, auth, client=self.read,
+                                       frozen_upstream=frozen)
+            v = ga.read_view(self.read, self.s, frozen_upstream=frozen)
+            self.assertFalse(v.upstream_ok)
+        finally:
+            self.f.upstream["name"] = old
+        self.assertEqual(self.f.log.modifying(), [])
+
+    def test_deref_tag_requires_an_exact_real_ref(self):
+        real_get = self.read.get
+        for label, mutate in (
+            ("missing ref", lambda d: d.pop("ref", None)),
+            ("null ref", lambda d: d.__setitem__("ref", None)),
+            ("wrong ref", lambda d: d.__setitem__("ref", "refs/heads/main")),
+        ):
+            with self.subTest(negative=label):
+                def shaped(path, purpose, *, params=None, _mutate=mutate):
+                    out = real_get(path, purpose, params=params)
+                    if purpose == "tag-ref" and isinstance(out, dict):
+                        out = dict(out)
+                        _mutate(out)
+                    return out
+                self.read.get = shaped
+                try:
+                    with self.assertRaises(ga.ApiRefuse):
+                        ga._deref_tag(self.read, self.s.tag,
+                                      root=ga.UPSTREAM, purpose="tag-ref")
+                finally:
+                    self.read.get = real_get
+        # Clean real shape still resolves both roots.
+        self.assertEqual(ga._deref_tag(self.read, self.s.tag,
+                                       root=ga.UPSTREAM, purpose="tag-ref"),
+                         self.f.T)
+        self.assertEqual(ga._deref_tag(self.read, self.s.tag,
+                                       root=ga.REPO, purpose="tag-ref"), self.f.F)
+        self.assertEqual(self.f.log.modifying(), [])
+
+    def test_writer_rechecks_frozen_source_at_create_and_every_upload(self):
+        snap, expected, receipt = self._first_production()
+        frozen = self._frozen()
+        self.f.offline_write_enabled = True
+        wc = ga.Client(self.f.sender, credential=lambda: sim.WRITE_TOKEN,
+                       log=self.f.log, label="offline-write")
+        w = ga.WriteTransport(self.read, wc, self.s,
+                              self.f.authorization(self.s), expected, receipt,
+                              frozen_upstream=frozen)
+        w.set_attempt_store(rh.FileAttemptStore(path=self._store_path()),
+                            offline_test_double=True)
+        self.assertIs(w.frozen_upstream, frozen)
+        self.assertEqual(w.upstream, frozen.as_mapping())
+        self.assertIsNot(w.upstream, frozen.as_mapping())
+        # create POST pre-check sees drift through the immutable record.
+        old = self.f.upstream["name"]
+        self.f.upstream["name"] = "changed before create"
+        try:
+            with self.assertRaises(ga.ApiRefuse):
+                ga._upstream(self.read, self.s, frozen=frozen)
+            with self.assertRaises(ga.ApiRefuse):
+                ga.check_authorization(self.s, self.f.authorization(self.s),
+                                       client=self.read, frozen_upstream=frozen)
+        finally:
+            self.f.upstream["name"] = old
+        # upload branch also refuses a drift, with no modifying request.
+        w.draft_id = self.f.DRAFT_ID
+        before = len(self.f.log.modifying())
+        self.f.upstream["draft"] = True
+        try:
+            res = w._upload({"name": "SHA256SUMS.txt", "bytes": 1,
+                             "sha256": "0" * 64})
+            self.assertFalse(res.ok)
+            self.assertIn("write result unknown", res.error)
+        finally:
+            self.f.upstream["draft"] = False
+        self.assertEqual(len(self.f.log.modifying()), before)
