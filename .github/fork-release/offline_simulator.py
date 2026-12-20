@@ -635,7 +635,9 @@ class Fixture:
             # Same-run checkpoint: only started jobs on this attempt, plus a
             # reviewed draft-only retry shape for the historical J=2 sample.
             rows = self.jobs if getattr(self, "phase", "") else [
-                {"id": "901", "run_id": self.R, "run_attempt": "2",
+                # A retried job gets its own real numeric ID; never reuse an
+                # attempt-1 ID from the historical synthetic sample.
+                {"id": "903", "run_id": self.R, "run_attempt": "2",
                  "head_sha": self.F, "name": "draft", "conclusion": "success",
                  "status": "completed",
                  "check_run_url": ga.API_ROOT + ga.REPO +
@@ -674,14 +676,28 @@ class Fixture:
         return reply({"message": "unlisted offline endpoint"}, 404)
 
     def _page(self, req, q, rows, key, purpose):
+        """Real REST paged shape: bare array or {list, total_count} + Link.
+
+        Named-list endpoints (jobs/artifacts/workflow_runs) carry a stable
+        total_count on EVERY page; release and release-asset endpoints stay
+        bare arrays. The original query's filters are kept in the next Link.
+        """
         page = int(q.get("page", ["1"])[0])
         size, start = 5, (page - 1) * 5
         chunk = rows[start:start + size]
-        value = {key: chunk} if key else chunk
+        if key is None:
+            value = chunk
+        else:
+            value = {key: chunk, "total_count": len(rows)}
         headers = {}
         if start + size < len(rows):
-            nxt = ga.API_ROOT + urllib.parse.urlsplit(req.url).path + \
-                  f"?per_page=100&page={page + 1}"
+            # Preserve the original fixed filters (only per_page/page change).
+            filters = {k: v[0] for k, v in q.items()
+                       if k not in ("per_page", "page")}
+            nxt_q = urllib.parse.urlencode(sorted({**filters,
+                                                   "per_page": ga.PER_PAGE,
+                                                   "page": str(page + 1)}.items()))
+            nxt = ga.API_ROOT + urllib.parse.urlsplit(req.url).path + "?" + nxt_q
             headers["Link"] = f'<{nxt}>; rel="next"'
         return ga.Response(200, headers, json.dumps(value).encode(), req.url)
 

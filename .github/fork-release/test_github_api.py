@@ -325,8 +325,8 @@ class TestProductionAndInventory(ApiBase):
         self.assertEqual([j["name"] for j in snap2["jobs"] if j["run_attempt"] == "2"],
                          ["draft"])
         self.assertEqual(fr.validate_source(self.s, snap2)["write_attempt"], 2)
-        # A production job in attempt 2 is refused.
-        self.f.jobs.append({"id": "902", "run_id": self.f.R, "run_attempt": "2",
+        # A production job in attempt 2 is refused (its own distinct ID).
+        self.f.jobs.append({"id": "904", "run_id": self.f.R, "run_attempt": "2",
                             "head_sha": self.f.F, "name": "platforms / Linux x86_64",
                             "conclusion": "success"})
         with self.assertRaises(fr.Refuse):
@@ -1503,8 +1503,7 @@ class TestIssue26ReadFixes(ApiBase):
         self.assertIsInstance(out, ga.ApiRefuse)
         self.assertEqual(len(sent), 1)
         with self.assertRaisesRegex(ga.ApiRefuse, "repeated next page"):
-            ga._next_link(self._link(good) + ", " + self._link(good), path, 1,
-                          allow_duplicate_next=True)
+            ga._next_link(self._link(good) + ", " + self._link(good), path, 1)
 
     def test_pagination_negative_response_shapes_are_explicit_errors(self):
         path = ga.REPO + "/actions/runs/51000000001/artifacts"
@@ -1526,9 +1525,10 @@ class TestIssue26ReadFixes(ApiBase):
                                 "total_count": 2}, "duplicate or conflicting row"),
             ("wrong shape", {"total_count": 2}, self._link(good), None,
              "unexpected response shape"),
-            ("scalar row", [1], self._link(good), None, "malformed row"),
-            ("row without ID", [{"name": "a"}], self._link(good), None,
-             "row without a real ID"),
+            ("scalar row", {"artifacts": [1], "total_count": 1},
+             self._link(good), None, "malformed row"),
+            ("row without ID", {"artifacts": [{"name": "a"}], "total_count": 1},
+             self._link(good), None, "malformed row ID"),
         ]
         for name, b1, link, b2, expect in cases:
             with self.subTest(negative=name):
@@ -1549,3 +1549,250 @@ class TestIssue26ReadFixes(ApiBase):
             with self.subTest(params=params), self.assertRaises(ga.ApiRefuse):
                 ga.Client(self.f.sender, credential=lambda: sim.READ_TOKEN).pages(
                     path, "artifacts", params=params)
+
+
+class TestIssue26R2EvidenceBoundary(ApiBase):
+    """#26 r2: every paged row and every Link part is real, distinct evidence."""
+
+    PATH = ga.REPO + "/actions/runs/51000000001/artifacts"
+
+    def _sender(self, pages, *, headers=None):
+        sent = []
+        def sender(req):
+            sent.append(req.url)
+            pg = int(urllib.parse.parse_qs(
+                urllib.parse.urlsplit(req.url).query)["page"][0])
+            body, link = pages[pg - 1] if pg <= len(pages) else ([], "")
+            h = headers if headers is not None else ({"Link": link} if link else {})
+            return ga.Response(200, h, json.dumps(body).encode(), req.url)
+        return ga.Client(sender, credential=lambda: sim.READ_TOKEN), sent
+
+    def _pages(self, pages, *, headers=None):
+        client, sent = self._sender(pages, headers=headers)
+        try:
+            return client.pages(self.PATH, "artifacts"), sent
+        except ga.ApiRefuse as e:
+            return e, sent
+
+    @staticmethod
+    def _obj(rows, total):
+        return {"artifacts": rows, "total_count": total}
+
+    def _link(self, pg, rel="next"):
+        return (f'<https://api.github.com{self.PATH}?per_page=100&page={pg}>; '
+                f'rel="{rel}"')
+
+    def _numeric(self, pg):
+        return (f'<https://api.github.com'
+                f'{self.PATH.replace("/repos/" + fr.REPOSITORY, "/repositories/" + fr.REPOSITORY_ID, 1)}'
+                f'?per_page=100&page={pg}>; rel="next"')
+
+    def test_same_page_and_cross_page_duplicates_never_fill_total_count(self):
+        good = {"id": "1"}
+        cases = (
+            ("same-page identical", [(self._obj([good, good], 2), "")]),
+            ("same-page same ID different bytes", [
+                (self._obj([{"id": "1", "name": "a"}, {"id": "1", "name": "b"}], 2), "")]),
+            ("cross-page identical", [
+                (self._obj([good], 2), self._link(2)),
+                (self._obj([good], 2), "")]),
+            ("cross-page conflict", [
+                (self._obj([{"id": "1", "name": "a"}], 2), self._link(2)),
+                (self._obj([{"id": "1", "name": "b"}], 2), "")]),
+            ("canonical int repeated as decimal string", [
+                (self._obj([{"id": 1}, {"id": "1"}], 2), "")]),
+        )
+        for name, pages in cases:
+            with self.subTest(negative=name):
+                out, sent = self._pages(pages)
+                self.assertIsInstance(out, ga.ApiRefuse, out)
+                self.assertIn("duplicate or conflicting row", str(out))
+                self.assertLessEqual(len(sent), 2)
+
+    def test_external_numeric_ids_are_strict_and_fixture_decimals_accepted(self):
+        # Real REST IDs are external positive numeric IDs (JSON int); the
+        # reviewed offline fixtures use canonical decimal strings.
+        for bad in (True, False, 1.0, "", "01", "-1", "1 ", None, [], {},
+                    0, -1, "0", "1.0", "abc", " 1", "1\n"):
+            with self.subTest(bad=repr(bad)):
+                out, _ = self._pages([(self._obj([{"id": bad}], 1), "")])
+                self.assertIsInstance(out, ga.ApiRefuse, out)
+                self.assertIn("malformed row ID", str(out))
+        for good in (1, 44139210, "1", "44139210"):
+            with self.subTest(good=repr(good)):
+                out, _ = self._pages([(self._obj([{"id": good}], 1), "")])
+                self.assertIsInstance(out, list, out)
+                self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["id"], "44139210")
+        # An official actor object with an external numeric int is accepted.
+        self.assertEqual(ga._operator_identity(
+            {"login": fr.ACTOR, "id": int(fr.ACTOR_ID), "type": fr.ACTOR_TYPE},
+            "actor")["id"], fr.ACTOR_ID)
+
+    def test_object_shape_is_bound_to_endpoint_and_has_stable_total_count(self):
+        cases = (
+            ("two list keys", {"artifacts": [], "jobs": [], "total_count": 0}),
+            ("wrong list key", {"jobs": [], "total_count": 0}),
+            ("missing total", {"artifacts": []}),
+            ("extra key", {"artifacts": [], "total_count": 0, "extra": 1}),
+            ("bool total", {"artifacts": [], "total_count": True}),
+            ("float total", {"artifacts": [], "total_count": 1.0}),
+            ("negative total", {"artifacts": [], "total_count": -1}),
+        )
+        for name, body in cases:
+            with self.subTest(negative=name):
+                out, _ = self._pages([(body, "")])
+                self.assertIsInstance(out, ga.ApiRefuse, out)
+        # Bare array is refused on a named-list endpoint and vice versa.
+        out, _ = self._pages([([{"id": "1"}], "")])
+        self.assertIsInstance(out, ga.ApiRefuse)
+        array_path = ga.REPO + "/releases"
+        def sender(req):
+            return ga.Response(200, {}, json.dumps(
+                {"releases": [], "total_count": 0}).encode(), req.url)
+        with self.assertRaises(ga.ApiRefuse):
+            ga.Client(sender, credential=lambda: sim.READ_TOKEN).pages(
+                array_path, "releases")
+        # Total drift, tail truncation and empty-page-with-next are errors.
+        for name, pages in (
+            ("total drift", [(self._obj([{"id": "1"}], 2), self._link(2)),
+                             (self._obj([{"id": "2"}], 3), "")]),
+            ("tail truncation", [(self._obj([{"id": "1"}], 2), "")]),
+            ("empty page has next", [(self._obj([], 1), self._link(2)),
+                                    (self._obj([{"id": "1"}], 1), "")]),
+            ("shape swap", [(self._obj([{"id": "1"}], 2), self._link(2)),
+                            ([{"id": "2"}], "")]),
+        ):
+            with self.subTest(negative=name):
+                out, _ = self._pages(pages)
+                self.assertIsInstance(out, ga.ApiRefuse, out)
+        # A real bare-array release list stays a list (never total_count).
+        def rel_sender(req):
+            return ga.Response(200, {}, json.dumps(
+                [{"id": "1"}, {"id": "2"}]).encode(), req.url)
+        self.assertEqual([r["id"] for r in ga.Client(
+            rel_sender, credential=lambda: sim.READ_TOKEN).pages(
+                array_path, "releases")], ["1", "2"])
+
+    def test_every_link_part_is_verified_and_multivalued_headers_are_not_lost(self):
+        from http.client import HTTPMessage
+        cases = (
+            ("legal prev + malformed next",
+             self._link(1, "prev") + ", " + self._link(2) + " broken"),
+            ("truncated fragment", self._link(2) + ", <oops"),
+            ("mixed malformed part", self._link(2) + ", <x>; rel=next, <y>"),
+            ("port 443", self._link(2).replace("api.github.com", "api.github.com:443")),
+            ("port 0", self._link(2).replace("api.github.com", "api.github.com:0")),
+            ("duplicate next", self._link(2) + ", " + self._link(2)),
+            ("wrong rel with next", self._link(2) + ', ' + self._link(3, "next last")),
+        )
+        for name, hdr in cases:
+            with self.subTest(negative=name):
+                out, sent = self._pages([(self._obj([{"id": "1"}], 2), hdr)])
+                self.assertIsInstance(out, ga.ApiRefuse, out)
+                self.assertEqual(len(sent), 1)
+                with self.assertRaises(ga.ApiRefuse):
+                    ga._next_link([hdr], self.PATH, 1)
+        # Conflicting same-name values from the REAL sender's HTTPMessage:
+        # dict(headers) collapses them, get_all keeps both, so no next is lost.
+        m = HTTPMessage()
+        m.add_header("Link", self._link(1, "prev"))
+        m.add_header("lInK", self._link(2))
+        self.assertEqual(len(m.get_all("Link")), 2)
+        self.assertEqual(len(dict(m)), 2)
+        self.assertEqual(len(ga._link_header_values(m)), 2)
+        out, sent = self._pages([(self._obj([{"id": "1"}], 1), "")], headers=m)
+        self.assertIsInstance(out, ga.ApiRefuse, out)
+        self.assertEqual(len(sent), 2)
+        # The same next value twice on two header lines is still a repeat.
+        m2 = HTTPMessage()
+        m2.add_header("Link", self._link(2))
+        m2.add_header("lInK", self._link(2))
+        out, sent = self._pages([(self._obj([{"id": "1"}], 2), "")], headers=m2)
+        self.assertIsInstance(out, ga.ApiRefuse, out)
+        self.assertIn("repeated next page", str(out))
+        self.assertEqual(len(sent), 1)
+
+    def test_numeric_and_owner_links_are_real_positive_controls(self):
+        # First page responds with a real numeric-ID Link; the client must
+        # rebuild its own owner-path URI and finish with distinct rows.
+        for name, link in (("numeric", self._numeric(2)),
+                           ("owner", self._link(2))):
+            with self.subTest(link=name):
+                pages = [(self._obj([{"id": "1"}], 2), link),
+                         (self._obj([{"id": "2"}], 2), "")]
+                out, sent = self._pages(pages)
+                self.assertIsInstance(out, list, out)
+                self.assertEqual([r["id"] for r in out], ["1", "2"])
+                self.assertEqual(len(sent), 2)
+                self.assertIn(self.PATH + "?", sent[1])
+                self.assertNotIn("1416703228", sent[1])
+                self.assertIn("per_page=100", sent[1])
+                self.assertIn("page=2", sent[1])
+        # A legal prev-only header is simply the last page; no silent discard.
+        prev = self._link(1, "prev")
+        out, sent = self._pages([(self._obj([{"id": "1"}], 1), prev)])
+        self.assertEqual([r["id"] for r in out], ["1"])
+        self.assertEqual(len(sent), 1)
+        self.assertIsNone(ga._next_link([prev], self.PATH, 1))
+
+
+class TestIssue26R2LinkGrammar(ApiBase):
+    """Closed rel tokens and legal next/last/prev/first, never a partial page."""
+
+    PATH = ga.REPO + "/actions/runs/51000000001/artifacts"
+
+    def _uri(self, pg=2):
+        return f"https://api.github.com{self.PATH}?per_page=100&page={pg}"
+
+    def _part(self, rel, pg=2):
+        return f'<{self._uri(pg)}>; {rel}'
+
+    def test_every_rel_token_is_closed_and_from_the_reviewed_set(self):
+        legal = ('rel="next"', 'rel=next', 'rel="last"', 'rel="prev"',
+                 'rel="first"', 'rel="next last"')
+        for rel in legal:
+            with self.subTest(legal=rel):
+                try:
+                    out = ga._next_link([self._part(rel)], self.PATH, 1)
+                except ga.ApiRefuse as e:
+                    self.fail(f"legal rel {rel} refused: {e}")
+                self.assertEqual(out, 2 if "next" in rel else None)
+        malformed = ('rel="nex', 'rel="next', 'rel=next"', 'rel="last',
+                     'rel="first', 'rel="prev', 'rel="other"', 'rel=""',
+                     'rel="next" extra', 'rel="next next"')
+        for rel in malformed:
+            with self.subTest(malformed=rel):
+                with self.assertRaisesRegex(ga.ApiRefuse, "malformed pagination link"):
+                    ga._next_link([self._part(rel)], self.PATH, 1)
+        # A legal prev plus a partial next is explicitly refused by the
+        # normal caller entry, never reported as a complete empty list.
+        client = ga.Client(lambda req: ga.Response(
+            200, {"Link": self._part('rel="prev"', 1) + ", " +
+                  self._part('rel="next')},
+            b'{"artifacts":[],"total_count":0}', req.url),
+            credential=lambda: sim.READ_TOKEN)
+        with self.assertRaisesRegex(ga.ApiRefuse, "malformed pagination link"):
+            client.pages(self.PATH, "artifacts")
+
+    def test_numeric_and_owner_next_with_all_legal_rels_are_positive_controls(self):
+        for rel in ('rel="next"', 'rel=next'):
+            for uri in (self._uri(2), self._uri(2).replace(
+                    "/repos/" + fr.REPOSITORY,
+                    "/repositories/" + fr.REPOSITORY_ID, 1)):
+                with self.subTest(rel=rel, numeric="1416703228" in uri):
+                    sent = []
+                    def sender(req):
+                        sent.append(req.url)
+                        pg = int(urllib.parse.parse_qs(
+                            urllib.parse.urlsplit(req.url).query)["page"][0])
+                        body = {"artifacts": [{"id": str(pg)}], "total_count": 2}
+                        link = f'<{uri}>; {rel}' if pg == 1 else ""
+                        return ga.Response(200, {"Link": link} if link else {},
+                                           json.dumps(body).encode(), req.url)
+                    rows = ga.Client(sender, credential=lambda: sim.READ_TOKEN).pages(
+                        self.PATH, "artifacts")
+                    self.assertEqual([r["id"] for r in rows], ["1", "2"])
+                    self.assertEqual(len(sent), 2)
+                    self.assertIn(self.PATH, sent[1])
+                    self.assertNotIn("1416703228", sent[1])

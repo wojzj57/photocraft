@@ -627,9 +627,13 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
     if r.get("triggering_actor_id", ACTOR_ID) != ACTOR_ID \
             or r.get("triggering_actor_type", ACTOR_TYPE) != ACTOR_TYPE:
         raise Refuse("triggering actor ID or type is not the reviewed original operator")
-    if task.mode == "same-run-write" and (
+    # ONLY the frozen historical read-only sample may use the old unlabelled
+    # shape. Every NEW_TASK_JOB_SET checkpoint (same-run write AND the
+    # completed-run PUBLISHER_FINAL final check) requires BOTH exact facts;
+    # a single missing value or a conflict value is never trusted evidence.
+    if task.job_set is NEW_TASK_JOB_SET and (
             "triggering_actor_id" not in r or "triggering_actor_type" not in r):
-        raise Refuse("retry-source identity is absent from the same-run read-back")
+        raise Refuse("retry-source identity is absent from the new contract read-back")
     # Triggering actor != run identity != draft author. `triggering_actor` is
     # the real run API's object login (the dispatcher); the GITHUB_TOKEN's
     # /user identity is separately checked by the adapter's _authorization_ok;

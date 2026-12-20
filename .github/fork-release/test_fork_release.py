@@ -1387,3 +1387,101 @@ class TestIssue26OperatorIdentity(unittest.TestCase):
             bad["run"].pop(key)
             with self.subTest(key=key), self.assertRaises(fr.Refuse):
                 fr.validate_source(s, bad, fr.SAME_RUN_DRAFT)
+
+
+class TestIssue26R2NewContractIdentity(unittest.TestCase):
+    """Every NEW_TASK_JOB_SET checkpoint needs both labelled retry facts."""
+
+    def _new_contract(self, J="2"):
+        import sys
+        from importlib.machinery import SourceFileLoader
+        # Reuse the already-loaded adapter/simulator: load_module() would
+        # replace ga in sys.modules and cross-contaminate the other suite.
+        ga = sys.modules.get("github_api")
+        sim = sys.modules.get("offline_simulator")
+        if ga is None or sim is None:
+            ga = SourceFileLoader("github_api", str(
+                Path(__file__).with_name("github_api.py"))).load_module()
+            sim = SourceFileLoader("offline_simulator", str(
+                Path(__file__).with_name("offline_simulator.py"))).load_module()
+        f = sim.Fixture()
+        s = f.completed_new_task(J=J)
+        c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+        snap = ga.build_snapshot(c, s, lite_outputs=f.lite_outputs,
+                                 write_attempts=int(J), provenance=f.provenance,
+                                 task=fr.PUBLISHER_FINAL,
+                                 trusted_record=f.trusted_record)
+        self.assertIs(fr.PUBLISHER_FINAL.job_set, fr.NEW_TASK_JOB_SET)
+        self.assertIs(fr.SAME_RUN_DRAFT.job_set, fr.NEW_TASK_JOB_SET)
+        self.assertIs(fr.INVENTORY_COLLECTION.job_set, fr.NEW_TASK_JOB_SET)
+        self.assertIs(fr.COMPLETED_RUN_TASK.job_set, fr.HISTORICAL_JOB_SET)
+        return s, snap
+
+    def _variants(self, snap):
+        good = json.loads(json.dumps(snap))
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            good["run"][key] = (fr.ACTOR_ID if key.endswith("id")
+                                else fr.ACTOR_TYPE)
+        out = [("complete", good)]
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            missing = json.loads(json.dumps(good))
+            missing["run"].pop(key)
+            out.append(("missing " + key, missing))
+        both = json.loads(json.dumps(good))
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            both["run"].pop(key)
+        out.append(("missing both", both))
+        for key, bad in (("triggering_actor_id", fr.DRAFT_AUTHOR_ID),
+                         ("triggering_actor_type", fr.DRAFT_AUTHOR_TYPE)):
+            wrong = json.loads(json.dumps(good))
+            wrong["run"][key] = bad
+            out.append(("wrong " + key, wrong))
+        return out
+
+    def test_publisher_final_requires_exact_both_facts_and_history_stays_legacy(self):
+        for J in ("1", "2"):
+            s, snap = self._new_contract(J=J)
+            for name, variant in self._variants(snap):
+                with self.subTest(J=J, variant=name):
+                    if name == "complete":
+                        out = fr.validate_source(s, variant, fr.PUBLISHER_FINAL)
+                        self.assertEqual(out["task-mode"], "completed-run-readonly")
+                        self.assertEqual(out["task-phase"], "publisher-final")
+                    else:
+                        with self.assertRaises(fr.Refuse):
+                            fr.validate_source(s, variant, fr.PUBLISHER_FINAL)
+            # The same new-contract check must also hold at the same-run draft
+            # checkpoint, which uses the identical NEW_TASK_JOB_SET.
+            for name, variant in self._variants(snap):
+                if name != "complete":
+                    with self.subTest(J=J, same_run=name), self.assertRaises(fr.Refuse):
+                        fr.validate_source(s, variant, fr.SAME_RUN_DRAFT)
+            # ONLY the historical read-only sample keeps the old shape.
+            legacy = json.loads(json.dumps(snap))
+            for key in ("triggering_actor_id", "triggering_actor_type"):
+                legacy["run"].pop(key, None)
+            with self.assertRaises(fr.Refuse):
+                fr.validate_source(s, legacy, fr.PUBLISHER_FINAL)
+
+
+class TestIssue26R2HistoricalIsolation(unittest.TestCase):
+    """The unlabelled historical shape stays with COMPLETED_RUN_TASK only."""
+
+    def test_historical_read_only_snapshot_accepts_both_actor_fact_shapes(self):
+        host = TestSourceBinding(
+            methodName="test_wrong_repository_event_or_tag_is_refused")
+        host.setUp()
+        s, snap = host.source, json.loads(json.dumps(host.snapshot))
+        # The frozen historical sample has no triggering_actor_id/type.
+        self.assertEqual(fr.validate_source(s, snap)["task-mode"],
+                         "completed-run-readonly")
+        labelled = json.loads(json.dumps(snap))
+        labelled["run"].update(triggering_actor_id=fr.ACTOR_ID,
+                               triggering_actor_type=fr.ACTOR_TYPE)
+        self.assertEqual(fr.validate_source(s, labelled)["task-mode"],
+                         "completed-run-readonly")
+        # A conflict value is never trusted, even in the read-only sample.
+        for key, bad in (("triggering_actor_id", fr.DRAFT_AUTHOR_ID),
+                         ("triggering_actor_type", fr.DRAFT_AUTHOR_TYPE)):
+            with self.subTest(key=key), self.assertRaises(fr.Refuse):
+                fr.validate_source(s, {**snap, "run": {**snap["run"], key: bad}})
