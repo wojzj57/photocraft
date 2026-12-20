@@ -604,29 +604,65 @@ def urllib_sender(request: Request, *, timeout: float = 20.0) -> Response:
 # ---------------------------------------------------------------------------
 
 def _deref_tag(client, tag, *, root, purpose="tag-ref"):
-    """Resolve refs/tags/<tag> -> annotated tag -> commit, bounded and typed."""
+    """Resolve refs/tags/<tag> -> annotated tag -> one real commit.
+
+    Every response object must have an exact ref/type and a canonical 40-hex
+    SHA of positive length; an annotated tag's own returned `sha` must equal
+    the SHA it was fetched by. Loops, over-limit chains, missing objects,
+    wrong types and wrong-pointing refs are explicit ApiRefuse. The GET range
+    and the 4-hop bound are unchanged.
+    """
+    if not isinstance(tag, str) or not fr.TAG_RE.fullmatch(tag):
+        raise ApiRefuse("tag is not a reviewed version tag")
     ref = client.get(f"{root}/git/ref/tags/{tag}", purpose)
+    if not isinstance(ref, dict) or ref.get("ref") not in (None, "refs/tags/" + tag) \
+            or not isinstance(ref.get("object"), dict):
+        raise ApiRefuse("tag ref is not the exact reviewed ref object")
     seen = set()
-    obj = ref.get("object") or {}
-    kind, sha = obj.get("type"), str(obj.get("sha", ""))
+    obj = ref["object"]
     for _ in range(4):
+        kind, sha = obj.get("type"), obj.get("sha")
+        if not isinstance(kind, str) or not isinstance(sha, str) \
+                or not fr.SHA1_RE.fullmatch(sha):
+            raise ApiRefuse("tag does not dereference to one commit")
         if kind == "commit":
-            fr._check_sha(sha)
             return sha
-        if kind != "tag" or sha in seen or not fr.SHA1_RE.fullmatch(sha):
+        if kind != "tag" or sha in seen:
             raise ApiRefuse("tag does not dereference to one commit")
         seen.add(sha)
-        t = client.get(f"{root}/git/tags/{sha}", purpose + "-annotated")
-        obj = t.get("object") or {}
-        kind, sha = obj.get("type"), str(obj.get("sha", ""))
+        obj_data = client.get(f"{root}/git/tags/{sha}", purpose + "-annotated")
+        if not isinstance(obj_data, dict) \
+                or str(obj_data.get("sha")) != sha \
+                or not isinstance(obj_data.get("object"), dict):
+            raise ApiRefuse("annotated tag object ID or target does not agree")
+        obj = obj_data["object"]
     raise ApiRefuse("tag dereference loop")
 
 
 def _trailers(message: str) -> dict:
-    """Four exact trailer lines from the read-only commit object; no duplicates."""
+    """Four exact trailer lines from the read-only commit's FINAL trailer block.
+
+    Only the trailing contiguous block of `Key: value` lines is considered;
+    body text that merely looks like a trailer is data, not evidence. The four
+    required keys must appear exactly once with canonical spacing. Other
+    normal signed-off lines in the trailer block are allowed.
+    """
     want = ("Upstream-Release-ID", "Upstream-Tag", "Upstream-Commit", "Fork-Main-Commit")
+    lines = str(message).splitlines()
+    end = len(lines)
+    while end and not lines[end - 1].strip():
+        end -= 1
+    start = end
+    while start:
+        line = lines[start - 1]
+        if not line or ":" not in line or line != line.strip() \
+                or line.split(":", 1)[0].strip() != line.split(":", 1)[0] \
+                or "  " in line.split(":", 1)[0]:
+            break
+        start -= 1
+    block = lines[start:end]
     found = {}
-    for line in str(message).splitlines():
+    for line in block:
         for key in want:
             prefix = key + ": "
             if line.startswith(prefix):
@@ -638,13 +674,22 @@ def _trailers(message: str) -> dict:
     return found
 
 
-def _upstream(client, s) -> dict:
+def _upstream(client, s, *, frozen: dict | None = None) -> dict:
+    """GET the upstream Release + tag, then verify EVERY frozen field twice.
+
+    `frozen` is the independently sealed initial read-back for this batch;
+    a later GET may never replace it. No synthetic fallback is given for a
+    missing new-source field; an invalid read is an explicit ApiRefuse.
+    """
     u = client.get(f"{UPSTREAM}/releases/{s.upstream_release_id}", "upstream-release")
+    if not isinstance(u, dict) or not u:
+        raise ApiRefuse("upstream Release read-back is missing or malformed")
     sha = _deref_tag(client, s.tag, root=UPSTREAM, purpose="upstream-tag-ref")
-    return {"id": str(u.get("id")), "draft": u.get("draft"), "tag_name": u.get("tag_name"),
-            "published_at": u.get("published_at"), "prerelease": u.get("prerelease"),
-            "repository": fr.UPSTREAM_REPOSITORY, "tag_commit": sha,
-            "name": u.get("name", ""), "body": u.get("body", "")}
+    out = {**u, "tag_commit": sha}
+    try:
+        return fr.verify_upstream_release(out, s, frozen=frozen)
+    except fr.Refuse as e:
+        raise ApiRefuse(redact(str(e), client._secrets())) from None
 
 
 def _operator_identity(obj, label: str) -> dict:
@@ -1675,8 +1720,13 @@ def _asset(a, release_id: str | None = None) -> dict:
     return out
 
 
-def read_view(client, s, *, trusted_record: dict | None = None) -> fr.ReadView:
-    """A COMPLETE view. Read/page errors are never turned into absence."""
+def read_view(client, s, *, trusted_record: dict | None = None,
+              frozen_upstream: dict | None = None) -> fr.ReadView:
+    """A COMPLETE view. Read/page errors are never turned into absence.
+
+    `frozen_upstream` is the independently sealed initial upstream read-back
+    of THIS batch; every later read-back must equal it field by field.
+    """
     errors = []
 
     def guarded(label, fn, default):
@@ -1695,7 +1745,9 @@ def read_view(client, s, *, trusted_record: dict | None = None) -> fr.ReadView:
         client.get(f"{REPO}/releases/{did}", "release-by-id")) if did else None, None)
     assets = guarded("assets", lambda: [_asset(a, did) for a in
                      client.pages(f"{REPO}/releases/{did}/assets", "assets")] if did else [], [])
-    upstream_ok = guarded("upstream-recheck", lambda: _upstream(client, s) and True, False)
+    upstream_ok = guarded(
+        "upstream-recheck",
+        lambda: _upstream(client, s, frozen=frozen_upstream) and True, False)
     tags_ok = guarded("tag-recheck", lambda:
                       _deref_tag(client, s.tag, root=REPO, purpose="fork-tag-ref") == s.source_sha,
                       False)
@@ -1773,16 +1825,20 @@ def _attempt_record_ok(s, rec: dict) -> bool:
 class ReadTransport:
     """`apply_draft_plan` recheck transport: GET-only, no write entry."""
 
-    def __init__(self, client, s, *, trusted_record=None):
+    def __init__(self, client, s, *, trusted_record=None,
+                 frozen_upstream=None):
         self.client, self.s = client, s
         self.trusted_record = trusted_record
+        self.frozen_upstream = frozen_upstream
         self.views = []
         self.writes = []   # dry-run guard reads this; a GET-only adapter never appends
 
     def read(self, kind, key=None):
         if kind != "state":
             return fr.ReadResult(False, error=f"unsupported read kind: {kind}")
-        view = read_view(self.client, self.s, trusted_record=self.trusted_record)
+        view = read_view(self.client, self.s,
+                         trusted_record=self.trusted_record,
+                         frozen_upstream=self.frozen_upstream)
         self.views.append(view)
         if view.read_errors or not (view.upstream_ok and view.tags_ok and
                                    view.authorization_ok and view.concurrency_ok):
@@ -1842,9 +1898,10 @@ def check_authorization(s, auth: WriteAuthorization, *, client) -> None:
         raise ApiRefuse("trusted config does not match this candidate")
     if s.enabled_since != auth.enabled_since or set(s.excluded_history) != set(auth.excluded_history):
         raise ApiRefuse("trusted enable bound or historical exclusion differs")
-    published = _upstream(client, s)["published_at"]
-    if _utc(published) <= _utc(auth.enabled_since):
-        raise ApiRefuse("candidate is not strictly after the approved enable time")
+    # A5/B1: the ONLY time source is the real upstream read-back, which is
+    # now verified field-by-field against the frozen Source, not just its
+    # published_at string.
+    _upstream(client, s)
     if _version_tuple(s.version) <= (0, 24, 6):
         raise ApiRefuse("only a new version after the approved enable time is in scope")
     if not fr.SHA1_RE.fullmatch(auth.writer_commit) or not isinstance(auth.trusted_record, dict):
@@ -1912,6 +1969,9 @@ class WriteTransport(ReadTransport):
         rec = auth.trusted_record
         self.draft_id = str(rec["draft-id"]) if rec.get("draft-id") else None
         self.persist = None
+        # The upstream read-back is FROZEN once here; every later read and
+        # the create payload must equal it, so a title/body/tag drift after
+        # authorization cannot silently change the draft body.
         self.upstream = _upstream(read_client, s)
         self.attempt_store = AttemptStore()   # DEFAULT: no durable store, keep OFF
 
@@ -1968,6 +2028,8 @@ class WriteTransport(ReadTransport):
                     not isinstance(confirmed, dict) or \
                     confirmed.get("create-attempted") is not True:
                 raise ApiRefuse("create attempt was not durably confirmed for this plan")
+            # Last read BEFORE the create POST: bind to the frozen source.
+            _upstream(self.read_client, self.s, frozen=self.upstream)
             body = _body(self.s, self.upstream, intent["body-flag"])
             payload = json.dumps({"tag_name": self.s.tag,
                                   "target_commitish": self.s.source_sha,

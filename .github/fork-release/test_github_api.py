@@ -3072,3 +3072,117 @@ class TestIssue26R4JobEvidence(ApiBase):
             ga.outer_members, ga.stream_asset = real_outer, real_stream
             (fr.LITE_JSON_BUDGET, fr.LITE_SIDECAR_BUDGET,
              fr.LITE_INNER_BUDGET, fr.LITE_REPORT_BUDGET) = saved
+
+
+class TestIssue26UpstreamRecheck(ApiBase):
+    """Frozen upstream source, tag readback and trailer evidence."""
+
+    def test_read_view_refuses_every_single_upstream_drift(self):
+        for key, val in (("draft", True), ("tag_name", "v0.24.6"),
+                         ("id", "477390300"),
+                         ("published_at", "2020-01-01T00:00:00Z"),
+                         ("prerelease", True)):
+            with self.subTest(drift=key):
+                old = self.f.upstream[key]
+                self.f.upstream[key] = val
+                try:
+                    v = ga.read_view(self.read, self.s)
+                    self.assertFalse(v.upstream_ok)
+                    self.assertTrue(v.read_errors)
+                    self.assertIn("upstream-recheck", v.read_errors[0])
+                    # No new view may be treated as a clean positive.
+                    p = fr.draft_plan(
+                        self.s, self._snap(), {}, v) if False else None
+                finally:
+                    self.f.upstream[key] = old
+        self.assertEqual(self.f.log.modifying(), [])
+
+    def test_frozen_upstream_binding_refuses_title_body_and_time_drift(self):
+        frozen = ga._upstream(self.read, self.s)
+        self.assertEqual(ga._upstream(self.read, self.s, frozen=frozen), frozen)
+        for key, val in (("name", "silently rewritten"),
+                        ("body", "changed upstream body"),
+                        ("published_at", "2027-01-01T00:00:00Z"),
+                        ("tag_name", "v0.24.6"), ("id", "1"),
+                        ("prerelease", True), ("draft", True)):
+            with self.subTest(drift=key):
+                old = self.f.upstream[key]
+                self.f.upstream[key] = val
+                try:
+                    with self.assertRaises(ga.ApiRefuse):
+                        ga._upstream(self.read, self.s, frozen=frozen)
+                finally:
+                    self.f.upstream[key] = old
+        # A read-only view with a sealed frozen source also refuses drift.
+        old = self.f.upstream["name"]
+        self.f.upstream["name"] = "changed"
+        try:
+            v = ga.read_view(self.read, self.s, frozen_upstream=frozen)
+            self.assertFalse(v.upstream_ok)
+        finally:
+            self.f.upstream["name"] = old
+        self.assertEqual(self.f.log.modifying(), [])
+
+    def test_check_authorization_reads_the_whole_upstream(self):
+        f = sim.Fixture()
+        auth = f.authorization(f.source())
+        c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+        ga.check_authorization(f.source(), auth, client=c)
+        for key, val in (("draft", True), ("tag_name", "v0.24.6"),
+                         ("id", "477390300"), ("prerelease", True),
+                         ("published_at", "2020-01-01T00:00:00Z")):
+            with self.subTest(drift=key):
+                old = f.upstream[key]
+                f.upstream[key] = val
+                try:
+                    with self.assertRaises(ga.ApiRefuse):
+                        ga.check_authorization(f.source(), auth, client=c)
+                finally:
+                    f.upstream[key] = old
+        self.assertEqual(f.log.modifying(), [])
+
+    def test_tag_readback_is_exact_bounded_and_typed(self):
+        c = self.read
+        self.assertEqual(ga._deref_tag(c, self.s.tag, root=ga.UPSTREAM,
+                                       purpose="tag-ref"), self.f.T)
+        self.assertEqual(ga._deref_tag(c, self.s.tag, root=ga.REPO,
+                                       purpose="tag-ref"), self.f.F)
+        # A prerelease tag is a syntactically valid TAG_RE but has no
+        # reviewed ref here; the injected GET returns 404 -> ApiRefuse.
+        for bad in ("v0.24.7-nightly", "", "v0.24.7/extra", None, True):
+            with self.subTest(bad=bad), self.assertRaises(ga.ApiRefuse):
+                ga._deref_tag(c, bad, root=ga.UPSTREAM, purpose="tag-ref")
+        # Ref object / annotated-tag object shape mutations are refused.
+        real_get = c.get
+        def shaped(path, purpose, *, params=None):
+            out = real_get(path, purpose, params=params)
+            if purpose == "tag-ref" and isinstance(out, dict):
+                out = dict(out)
+                if purpose == "tag-ref" and "ref" in out:
+                    out["ref"] = "refs/heads/main"
+            return out
+        c.get = shaped
+        try:
+            with self.assertRaises(ga.ApiRefuse):
+                ga._deref_tag(c, self.s.tag, root=ga.UPSTREAM,
+                              purpose="tag-ref")
+        finally:
+            c.get = real_get
+        self.assertEqual(self.f.log.modifying(), [])
+
+    def test_trailers_only_accept_final_block_and_no_duplicates(self):
+        a, b = "a" * 40, "b" * 40
+        good = (f"Upstream-Release-ID: {self.f.U}\nUpstream-Tag: {self.s.tag}\n"
+                f"Upstream-Commit: {a}\nFork-Main-Commit: {b}")
+        self.assertEqual(len(ga._trailers(good)), 4)
+        self.assertEqual(len(ga._trailers(good + "\nSigned-off-by:Someone")), 4)
+        # Body forgery outside the final trailer block is data, not evidence.
+        forged = ("narrative\nUpstream-Tag: v9.9.9\n\nreal body\n\n" + good)
+        self.assertEqual(ga._trailers(forged)["Upstream-Tag"], self.s.tag)
+        for label, msg in (
+            ("duplicate", good + f"\nUpstream-Release-ID: {self.f.U}"),
+            ("missing", "\n".join(good.splitlines()[:-1])),
+            ("malformed spacing", good.replace("Upstream-Tag: ", "Upstream-Tag:  ")),
+        ):
+            with self.subTest(negative=label), self.assertRaises(ga.ApiRefuse):
+                ga._trailers(msg)

@@ -621,11 +621,17 @@ class Fixture:
         if path.startswith("/repos/" + fr.UPSTREAM_REPOSITORY + "/releases/"):
             return reply(self.upstream)
         if path.startswith("/repos/" + fr.UPSTREAM_REPOSITORY + "/git/ref/tags/"):
-            return reply({"object": {"type": "commit", "sha": self.T}})
+            tag = path.rsplit("/", 1)[1]
+            if tag != self.TAG:
+                return reply({"message": "not found"}, 404)
+            return reply({"ref": "refs/tags/" + tag,
+                          "object": {"type": "commit", "sha": self.T}})
         if path == ga.REPO + "/git/ref/tags/" + self.TAG:
-            return reply({"object": {"type": "tag", "sha": self.WSHA}})
+            return reply({"ref": "refs/tags/" + self.TAG,
+                          "object": {"type": "tag", "sha": self.WSHA}})
         if path == ga.REPO + "/git/tags/" + self.WSHA:
-            return reply({"object": {"type": "commit", "sha": self.F}})
+            return reply({"sha": self.WSHA, "object": {
+                "type": "commit", "sha": self.F}})
         if path == ga.REPO + "/git/commits/" + self.F:
             msg = "\n".join([f"Upstream-Release-ID: {self.U}", f"Upstream-Tag: {self.TAG}",
                              f"Upstream-Commit: {self.T}", f"Fork-Main-Commit: {self.M}"])

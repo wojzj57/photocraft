@@ -684,6 +684,55 @@ def observed_verdicts(snapshot: dict, task: TaskContext) -> tuple:
     return out
 
 
+def verify_upstream_release(u: dict, s: Source, *, frozen: dict | None = None) -> dict:
+    """Pure, exact recheck of one upstream Release read-back.
+
+    Every fact is bound to the independently frozen `Source` (U/tag/T/M/F/V,
+    enable time, prerelease) and, when supplied, to the frozen initial
+    read-back of THIS batch. A later response may NEVER rewrite the frozen
+    values. Returns the verified plain mapping; an invalid or empty result is
+    an explicit Refuse, never a truthy dict standing in for success.
+    """
+    if not isinstance(u, dict) or not u:
+        raise Refuse("upstream Release read-back is missing or malformed")
+    if str(u.get("id")) != s.upstream_release_id:
+        raise Refuse("upstream Release ID mismatch")
+    if u.get("draft") is not False:
+        raise Refuse("upstream Release is a draft, withdrawn or has the wrong tag")
+    if u.get("tag_name") != s.tag:
+        raise Refuse("upstream Release is a draft, withdrawn or has the wrong tag")
+    if not u.get("published_at"):
+        raise Refuse("upstream Release has no published_at")
+    published = _utc(u["published_at"])
+    if published <= _utc(s.enabled_since):
+        raise Refuse("upstream Release is not strictly after the approved enable time")
+    if s.published_at and s.published_at != u["published_at"]:
+        raise Refuse("handoff published_at differs from the upstream API value")
+    if u.get("prerelease") is not s.prerelease:
+        raise Refuse("prerelease must come from the upstream API value")
+    if u.get("repository") not in (None, UPSTREAM_REPOSITORY):
+        raise Refuse("upstream Release is from the wrong repository")
+    if u.get("tag_commit") != s.upstream_commit:
+        raise Refuse("upstream tag does not dereference to T")
+    # Exact types: bool must not stand in for the prerelease flag.
+    if type(u.get("prerelease")) is not bool or type(u.get("draft")) is not bool:
+        raise Refuse("upstream Release draft/prerelease flags are not booleans")
+    for key in ("name", "body"):
+        if key in u and not isinstance(u[key], str):
+            raise Refuse(f"upstream Release {key} is not a string")
+    if frozen is not None:
+        if not isinstance(frozen, dict):
+            raise Refuse("no frozen upstream read-back for this batch")
+        for key in ("id", "draft", "tag_name", "published_at", "prerelease",
+                    "tag_commit", "name", "body"):
+            if u.get(key) != frozen.get(key):
+                raise Refuse(f"upstream Release drifted from the frozen value: {key}")
+    return {"id": str(u["id"]), "draft": u["draft"], "tag_name": u["tag_name"],
+            "published_at": u["published_at"], "prerelease": u["prerelease"],
+            "repository": UPSTREAM_REPOSITORY, "tag_commit": u["tag_commit"],
+            "name": u.get("name", ""), "body": u.get("body", "")}
+
+
 def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN_TASK) -> dict:
     """Bind every identity field to one approved attempt or raise Refuse.
 
@@ -745,22 +794,7 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
 
     # Upstream Release by decimal ID: public, non-draft, same tag, same T.
     u = snapshot["upstream"]
-    if not isinstance(u, dict) or str(u.get("id")) != s.upstream_release_id:
-        raise Refuse("upstream Release ID mismatch")
-    if u.get("draft") is not False or u.get("tag_name") != s.tag:
-        raise Refuse("upstream Release is a draft, withdrawn or has the wrong tag")
-    if not u.get("published_at"):
-        raise Refuse("upstream Release has no published_at")
-    if _utc(u["published_at"]) <= _utc(s.enabled_since):
-        raise Refuse("upstream Release is not strictly after the approved enable time")
-    if s.published_at and s.published_at != u["published_at"]:
-        raise Refuse("handoff published_at differs from the upstream API value")
-    if u.get("prerelease") is not s.prerelease:
-        raise Refuse("prerelease must come from the upstream API value")
-    if u.get("repository") not in (None, UPSTREAM_REPOSITORY):
-        raise Refuse("upstream Release is from the wrong repository")
-    if u.get("tag_commit") != s.upstream_commit:
-        raise Refuse("upstream tag does not dereference to T")
+    verify_upstream_release(u, s)
 
     # Exact run read-back.
     r = snapshot["run"]
