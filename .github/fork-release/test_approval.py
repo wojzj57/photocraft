@@ -2148,8 +2148,10 @@ class IntegrationTests(unittest.TestCase):
         """Explicit started_at must not conflict with the role window."""
         fx, rv, anchor = self.writer_pair()
         j = dict(fx.github.jobs[1], started_at="2026-12-20T10:09:20Z",
-                 completed_at="2026-12-20T10:09:25Z")
+                 completed_at="2026-12-20T10:09:20Z")
         jobs = (fx.github.jobs[0], j) + fx.github.jobs[2:]
+        draft = dict(fx.github.jobs[2], started_at="2026-12-20T10:09:20Z")
+        jobs = (fx.github.jobs[0], j, draft)
         obs = fx._observation("writer", ap.challenge_digest(fx.early),
                               ap.build_stage_digest(fx.early, fx.pending),
                               jobs, fx.hproof)
@@ -2186,8 +2188,13 @@ class IntegrationTests(unittest.TestCase):
                          ap.stable_verdict_bytes(dataclasses.asdict(fx.verify())))
         self.assertTrue(fx.originals_unchanged())
 
-    def test_same_second_job_relations_accepted(self):
-        """Same-second completion/verdict and draft start remain lawful."""
+    def test_old_same_second_positive_inconsistent_is_refused(self):
+        """The old same-second positive left earlier evidence in the past.
+
+        It moved only the review job's start to 10:09:00 while the running
+        review produced the appendix at 10:06 and the review observation was
+        10:08; the new relation refuses that explicit start.
+        """
         fx, rv, anchor = self.writer_pair()
         j = dict(fx.github.jobs[1],
                  started_at="2026-12-20T10:09:00Z",
@@ -2198,7 +2205,132 @@ class IntegrationTests(unittest.TestCase):
                               jobs, fx.hproof)
         fx.github = fx.github_with(phase="writer", jobs=jobs,
                                    observation=obs)
+        self.assertGreater(j["started_at"].replace("-", "")
+                           .replace(":", ""), T_PROOF)
+        self.assertGreater(j["started_at"].replace("-", "")
+                           .replace(":", ""), T_REVIEW_OBS)
+        self.refuse_reason(
+            fx, "review job started after the immutable review proof")
+
+    def test_true_same_second_job_relations_accepted(self):
+        """Proof follows (or shares) the job start; verdict, completion and
+        draft start may all share one second; no start becomes strictly earlier.
+        """
+        fx, rv, anchor = self.writer_pair()
+        # Appendix is produced while the review job runs: proof at the job's
+        # start second.  Reseal the late appendix for this same chain only.
+        rp = dict(fx.github.review_proof, observed_at=T_PROOF)
+        body = {k: v for k, v in rp.items() if k != "review_result_digest"}
+        body["stage_digest"] = ap.build_stage_digest(fx.early, fx.pending)
+        body["prior_history_digest"] = fx.hprior
+        fx.hproof = ap.canonical_hash(body)
+        rp["review_result_digest"] = fx.hproof
+        j = dict(fx.github.jobs[1],
+                 started_at="2026-12-20T10:06:00Z",
+                 completed_at="2026-12-20T10:09:00Z")
+        draft = dict(fx.github.jobs[2], started_at="2026-12-20T10:09:00Z")
+        jobs = (fx.github.jobs[0], j, draft)
+        obs = fx._observation("writer", ap.challenge_digest(fx.early),
+                              ap.build_stage_digest(fx.early, fx.pending),
+                              jobs, fx.hproof)
+        prev = ap.prior_review_observation_digest(
+            dataclasses.replace(obs, review_output=fx.review_output,
+                                review_output_anchor=fx.review_output_anchor),
+            fx.early, ap.build_stage_digest(fx.early, fx.pending))
+        obs = dataclasses.replace(obs, previous_digest=prev)
+        obs = dataclasses.replace(
+            obs, evidence_package=dict(obs.evidence_package,
+                                       previous_digest=prev))
+        obs = dataclasses.replace(obs, observation_digest=ap.observation_digest(
+            dataclasses.replace(obs, review_output=fx.review_output,
+                                review_output_anchor=fx.review_output_anchor)))
+        fx.github = fx.github_with(phase="writer", jobs=jobs,
+                                   observation=obs)
+        fx.github = dataclasses.replace(fx.github, review_proof=rp)
+        self.assertEqual(rp["observed_at"], T_PROOF)
+        self.assertEqual(j["started_at"], "2026-12-20T10:06:00Z")
+        self.assertEqual(j["completed_at"], draft["started_at"])
         self.assertEqual(fx.verify().phase, "writer")
+        self.assertTrue(fx.originals_unchanged())
+
+    def test_explicit_review_start_after_proof_writer_refused(self):
+        """Single variable: explicit started_at later than proof.observed_at."""
+        fx, rv, anchor = self.writer_pair()
+        j = dict(fx.github.jobs[1], started_at="2026-12-20T10:06:30Z")
+        jobs = (fx.github.jobs[0], j) + fx.github.jobs[2:]
+        obs = fx._observation("writer", ap.challenge_digest(fx.early),
+                              ap.build_stage_digest(fx.early, fx.pending),
+                              jobs, fx.hproof)
+        fx.github = fx.github_with(phase="writer", jobs=jobs,
+                                   observation=obs)
+        self.assertGreater(j["started_at"].replace("-", "")
+                           .replace(":", ""), T_PROOF)
+        self.refuse_reason(
+            fx, "review job started after the immutable review proof")
+
+    def test_explicit_review_start_after_proof_review_refused(self):
+        """The same relation is checked in the review phase (running role)."""
+        fx = Fixture()
+        fx.now = T_REVIEW_VERDICT
+        j = dict(fx.github.jobs[1], started_at="2026-12-20T10:06:30Z")
+        jobs = (fx.github.jobs[0], j)
+        obs = fx._observation("review", ap.challenge_digest(fx.early),
+                              ap.build_stage_digest(fx.early, fx.pending),
+                              jobs, fx.hproof)
+        fx.github = fx.github_with(phase="review", jobs=jobs,
+                                   observation=obs)
+        self.refuse_reason(
+            fx, "review job started after the immutable review proof")
+
+    def test_review_completion_after_observed_completion_refused(self):
+        """obs bound the role as completed; completion cannot be later."""
+        fx, rv, anchor = self.writer_pair()
+        j = dict(fx.github.jobs[1], completed_at="2026-12-20T10:09:24Z",
+                 started_at="2026-12-20T10:06:00Z")
+        jobs = (fx.github.jobs[0], j) + fx.github.jobs[2:]
+        draft = dict(fx.github.jobs[2], started_at="2026-12-20T10:09:24Z")
+        jobs = (fx.github.jobs[0], j, draft)
+        obs = fx._observation("writer", ap.challenge_digest(fx.early),
+                              ap.build_stage_digest(fx.early, fx.pending),
+                              jobs, fx.hproof)
+        fx.github = fx.github_with(phase="writer", jobs=jobs,
+                                   observation=obs)
+        self.assertGreater(j["completed_at"].replace("-", "")
+                           .replace(":", ""), T_WRITER_OBS)
+        self.assertLess(j["completed_at"].replace("-", "")
+                        .replace(":", ""), T_WRITER_HISTORY)
+        self.refuse_reason(
+            fx, "review job completion postdates the observation that bound it")
+
+    def test_draft_start_between_obs_and_get_refused(self):
+        """obs already saw draft running; its start cannot wait for GET."""
+        fx, rv, anchor = self.writer_pair()
+        j = dict(fx.github.jobs[2], started_at="2026-12-20T10:09:24Z")
+        jobs = fx.github.jobs[:2] + (j,)
+        obs = fx._observation("writer", ap.challenge_digest(fx.early),
+                              ap.build_stage_digest(fx.early, fx.pending),
+                              jobs, fx.hproof)
+        fx.github = fx.github_with(phase="writer", jobs=jobs,
+                                   observation=obs)
+        self.assertGreater(j["started_at"].replace("-", "")
+                           .replace(":", ""), T_WRITER_OBS)
+        self.assertLess(j["started_at"].replace("-", "")
+                        .replace(":", ""), T_WRITER_HISTORY)
+        self.refuse_reason(
+            fx, "writer role started after the observation that bound it")
+
+    def test_default_start_when_optional_field_absent_still_lawful(self):
+        """Absent started_at defaults to the observation bound, not a new rule."""
+        fx, rv, anchor = self.writer_pair()
+        j = dict(fx.github.jobs[2], started_at=None)
+        jobs = fx.github.jobs[:2] + (j,)
+        obs = fx._observation("writer", ap.challenge_digest(fx.early),
+                              ap.build_stage_digest(fx.early, fx.pending),
+                              jobs, fx.hproof)
+        fx.github = fx.github_with(phase="writer", jobs=jobs,
+                                   observation=obs)
+        self.assertEqual(fx.verify().phase, "writer")
+        self.assertTrue(fx.originals_unchanged())
 
     def test_stable_projection_anchor_and_early_originals_still_proved(self):
         """The new relations do not weaken the original r6 guarantees."""

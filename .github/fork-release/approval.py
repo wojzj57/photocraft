@@ -561,7 +561,8 @@ class StageObservation:
     producer_job_set: tuple          # separately reviewed B=1 baseline names
     pending_observed_at: str
     review_output: dict             # writer-only: immutable first review verdict
-    review_output_anchor: str       # writer-only: external fixed success anchor
+    review_output_anchor: object    # empty at the review phase; writer gets
+                                    # the trusted caller's sealed anchor dict
     evidence_package: dict
     observation_digest: str
 
@@ -1229,6 +1230,13 @@ def _check_run_and_jobs(g: GithubReturns, p: Policy, f: LiveFacts,
             raise Refuse(f"jobs[{i}]: completed job has no completion time")
         if j["status"] != "completed" and completed is not None:
             raise Refuse(f"jobs[{i}]: running job has a completion time")
+        # A running review job produces the immutable appendix; an explicit
+        # start later than that appendix is a contradiction in BOTH phases.
+        # Same second is lawful; optional started_at stays optional.
+        if started and j["name"] == p.review_job_name \
+                and started > _utc(_ReviewProof(g.review_proof).observed_at,
+                                    "review_proof.observed_at"):
+            raise Refuse("review job started after the immutable review proof")
         rows.append(j)
     if len({str(x["id"]) for x in rows}) != len(rows) \
             or len({x["name"] for x in rows}) != len(rows):
@@ -1555,7 +1563,7 @@ def _check_review_proof(rp: ReviewProof, c: EarlyChallenge,
 
 
     No field here may be derived from the writer's own new facts.  Its digest
-    must be supplied by the caller (LiveFacts.review_result_digest), so the
+    must be supplied by the caller (ReviewProof.review_result_digest), so the
     early frozen bytes are never self-certified by a later object.
     """
     if rp.kind != "pc26-review-proof-v5" or rp.schema != SCHEMA \
@@ -1812,11 +1820,14 @@ def _check_writer_handoff(obs: StageObservation, c: EarlyChallenge,
         raise Refuse("prior review output job/check differs from the live appendix")
     # For the ALREADY APPROVED same review job/check, the first judgement
     # cannot postdate that job's completion, and that job cannot finish after
-    # this writer's run observation.  Optional REST timestamps are used only
-    # when explicitly present; an external independent seal is neither assumed
+    # the observation that bound its control-job state (with a later GET as a
+    # separate upper bound).  Optional REST timestamps are used only when
+    # explicitly present; an external independent seal is neither assumed
     # inside nor outside the job, so only event relations are required.
     t_vo = _utc(vo["verified_at"], "prior.verified_at")
     t_run_obs = _api_utc(g.observed_at, "github.observed_at", current)
+    t_state_obs = _utc(obs.observed_at, "observation.observed_at")
+    bound = min(t_state_obs, t_run_obs)
     for j in g.jobs:
         if type(j) is not dict or str(j.get("name")) != p.review_job_name:
             continue
@@ -1836,20 +1847,28 @@ def _check_writer_handoff(obs: StageObservation, c: EarlyChallenge,
                 raise Refuse("first review verdict postdates the review job completion")
             if completed > t_run_obs:
                 raise Refuse("review job completion postdates the writer run observation")
+            if completed > t_state_obs:
+                raise Refuse("review job completion postdates the observation that bound it")
         if started is not None:
             if started > t_vo:
                 raise Refuse("review job started after the first review verdict")
             if started > t_anchor:
                 raise Refuse("review job started after the review output anchor")
-        # The writer's own role can only start after the review role ended.
+            if started > t_state_obs:
+                raise Refuse("review job started after the observation that bound it")
+        # The writer's own role can only start after the review role ended;
+        # its explicit start cannot postdate the observation that saw it
+        # running, and defaults to that bound when the optional field is absent.
         for w in g.jobs:
-            if type(w) is dict and str(w.get("name")) == "draft" \
-                    and w.get("started_at"):
-                t_draft = _api_utc(w["started_at"], "draft.started_at", current)
+            if type(w) is dict and str(w.get("name")) == "draft":
+                t_draft = _api_utc(w["started_at"], "draft.started_at", current) \
+                    if w.get("started_at") else bound
                 if completed is not None and t_draft < completed:
                     raise Refuse("writer role started before the review job completed")
                 if t_draft < t_vo:
                     raise Refuse("writer role started before the first review verdict")
+                if t_draft > t_state_obs:
+                    raise Refuse("writer role started after the observation that bound it")
     # Note fields are also checked against this round's recomputed values in
     # _check_writer_output_consistency AFTER the full writer verification.
     if vo["note_bytes"] != vo_note_bytes(vo):

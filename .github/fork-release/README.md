@@ -24,7 +24,7 @@ isolated offline test double exist.
 | `test_fork_release.py` | 41 behaviour tests of the pure logic. |
 | `test_github_api.py` | 40 adapter, receipt, streaming, three-checkpoint, publisher-final, parts.txt, persistence, write-boundary and rehearsal tests. |
 | `approval.py` | Pure, offline per-round approval judgement: one `necessary-condition-only` verdict from six trust slots, no socket, CLI, sender, credential or file access. |
-| `test_approval.py` | Offline std-lib-only tests of the approval judgement with synthetic data and the network blocked before import. |
+| `test_approval.py` | Offline std-lib-only tests of the approval judgement with synthetic data and a socket test double during execution. |
 
 ## Approval module: offline necessary condition only
 
@@ -49,12 +49,17 @@ or batch/attempt strategy, and it does not choose a handoff/environment
 strategy. Nothing here is wired into a workflow, enabled for production, or
 given any real write capability; no reviewer/approval choice is made here.
 
-Local offline test command (Python 3.11+, isolated mode, network blocked by
-the tests before import):
+Local offline test command (Python 3.11+, isolated mode): the cases are pure
+offline tests with synthetic data; `test_approval.py` imports `approval` first
+and replaces `socket.socket` with a test double in `setUp` for the duration of
+each case. Do not read `-I` as a pre-import network block, and no global patch
+is installed here.
 
 ```sh
 python -I -S -B -m unittest discover -s .github/fork-release -p "test_approval.py" -v
 ```
+
+## Read and write endpoint shapes
 
 `READ_ENDPOINTS` has 18 GET entries and `WRITE_ENDPOINTS` exactly two POST
 entries: `POST /repos/{repo}/releases` (create draft) and
