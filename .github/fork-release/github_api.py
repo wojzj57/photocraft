@@ -983,6 +983,150 @@ def stream_asset(zf, info, dest: Path) -> tuple[int, str]:
     return size, h.hexdigest()
 
 
+def _cleanup_owned(paths: list) -> None:
+    """Delete ONLY files this call created; never touch foreign names/links."""
+    seen = set()
+    for p in list(paths):
+        try:
+            if p.is_symlink():
+                p.unlink(missing_ok=True)
+            elif p.is_file():
+                p.unlink(missing_ok=True)
+            seen.add(p)
+        except OSError:
+            pass
+    for p in seen:
+        while p in paths:
+            paths.remove(p)
+
+
+def collect_first_handles(client, snapshot, s, *, workdir: Path,
+                          task: fr.TaskContext = fr.INVENTORY_COLLECTION) -> dict:
+    """First-pass STREAMING inventory: 14 producing carriers -> 29 handles.
+
+    An explicit reviewed task is required; the historical COMPLETED_RUN_TASK
+    is never a default. There is no inventory carrier, no prior plan/sums/
+    inventory ID or outer SHA. Each carrier is downloaded ONCE by real ID and
+    only its already-verified members are streamed to disk; the 29th sums
+    handle is generated from those verified digests without reading assets.
+    Returns (handles, evidence) where evidence holds the real canonical plan
+    bytes and the 29 fingerprints, ready for independent publisher sealing.
+    """
+    if task is not fr.INVENTORY_COLLECTION:
+        raise ApiRefuse("first streaming collection needs the reviewed task")
+    if s.plan_sha256 is not None or s.inventory_id or s.inventory_outer_sha256:
+        raise ApiRefuse("first collection must not carry a prior inventory receipt")
+    fr.validate_source(s, snapshot, task)
+    groups = fr.expected_groups(s.version)
+    lite_name = fr.lite_artifact_name(s.version, s.source_sha, s.run_id, s.run_attempt)
+    par_name = fr.parity_artifact_name(s.run_id)
+    inv_name = fr.inventory_artifact_name(s.run_id)
+    wanted = set(groups) | {lite_name, par_name}
+    if any(a.get("name") == inv_name for a in snapshot["artifacts"]):
+        raise ApiRefuse("an inventory carrier already exists before first collection")
+    metas = {}
+    for name in sorted(wanted):
+        rows = [a for a in snapshot["artifacts"] if a["name"] == name]
+        if len(rows) != 1:
+            raise ApiRefuse("archive name is not unique in REST metadata")
+        metas[name] = rows[0]
+    # 15 REST carriers: 14 producing + one contributor snapshot INPUT only.
+    contributor = "contributor-snapshot-" + s.run_id + "-1"
+    if len(snapshot["artifacts"]) != 15 or contributor not in {
+            a.get("name") for a in snapshot["artifacts"]}:
+        raise ApiRefuse("first collection needs exactly the 15 REST carriers")
+    handles = {}
+    for name in sorted(wanted):
+        path, digest = download_archive(client, snapshot, s, name, workdir=workdir)
+        declared = None
+        if name == lite_name:
+            try:
+                with zipfile.ZipFile(path, "r") as zf:
+                    declared = {i.filename: i.file_size for i in zf.infolist()}
+                fr.check_lite_declared_sizes(declared)
+            except (ApiRefuse, fr.Refuse, OSError, ValueError,
+                    zipfile.BadZipFile) as e:
+                path.unlink(missing_ok=True)
+                raise ApiRefuse("Lite declared-size check failed: "
+                                + redact(str(e), client._secrets())) from None
+            members = outer_members(path, max_uncompressed=fr.LITE_REPORT_BUDGET)
+        else:
+            members = outer_members(path)
+        a = metas[name]
+        wr = a["workflow_run"]
+        if digest != str(a["digest"]).removeprefix("sha256:") \
+                or str(wr.get("id")) != s.run_id or wr.get("head_sha") != s.source_sha \
+                or wr.get("head_branch") != s.tag \
+                or str(wr.get("repository_id")) != s.repository_id \
+                or str(wr.get("head_repository_id")) != s.repository_id:
+            raise ApiRefuse(f"artifact {name}: REST or workflow_run mismatch")
+        expect = set(groups[name]) if name in groups else (
+            {f"photocraft-lite-{s.version}.zip", f"photocraft-lite-{s.version}.zip.sha256",
+             "ci-provenance.json", "verification.json"} if name == lite_name else
+            {"parity.json"})
+        if set(members) != expect:
+            raise ApiRefuse(f"artifact {name}: exact flat member set mismatch")
+        if name == lite_name:
+            # Reuse the SAME shared verifier; bounded reads of ONLY the four
+            # Lite members, in a new private directory. Product content and
+            # independent source check use the explicit reviewed task.
+            got, owned = {}, []
+            try:
+                import tempfile as _tempfile
+                private = Path(_tempfile.mkdtemp(prefix="lite-first-", dir=str(workdir)))
+                with zipfile.ZipFile(path, "r") as zf:
+                    infos = zf.infolist()
+                    for info in infos:
+                        dest = private / ("semantic-" + info.filename)
+                        fd = dest.open("xb"); fd.close()
+                        owned.append(dest)
+                    for info, dest in zip(infos, list(owned)):
+                        size, sha = stream_asset(zf, info, dest)
+                        if size != declared[info.filename] \
+                                or size != members[info.filename][0] \
+                                or sha != members[info.filename][1]:
+                            raise ApiRefuse("semantic member differs from its hash")
+                        got[info.filename] = dest.read_bytes()
+                fr.verify_lite_report(s, got, snapshot["lite_outputs"], snapshot,
+                                      task=task, declared_sizes=declared)
+            except (ApiRefuse, fr.Refuse, OSError, ValueError) as e:
+                _cleanup_owned(owned)
+                path.unlink(missing_ok=True)
+                raise ApiRefuse(f"Lite semantic check failed: "
+                                + redact(str(e), client._secrets())) from None
+            finally:
+                _cleanup_owned(owned)
+                try:
+                    private.rmdir()
+                except OSError:
+                    pass
+        with zipfile.ZipFile(path, "r") as zf:
+            for info in zf.infolist():
+                key = info.filename
+                if name in groups or key in (
+                        f"photocraft-lite-{s.version}.zip",
+                        f"photocraft-lite-{s.version}.zip.sha256"):
+                    dest = workdir / (str(a["id"]) + "-" + key)
+                    if dest.exists() or dest.is_symlink() or key in handles:
+                        raise ApiRefuse(f"asset destination conflict: {key}")
+                    size, sha = stream_asset(zf, info, dest)
+                    if size != members[key][0] or sha != members[key][1]:
+                        raise ApiRefuse(f"streamed member differs from its hash: {key}")
+                    handles[key] = AssetHandle(key, dest, size, sha)
+        path.unlink()
+    if tuple(sorted(handles)) != tuple(sorted(set(
+            fr.expected_asset_names(s.version)) - {fr.SHA256SUMS_NAME})):
+        raise ApiRefuse("streamed handles are not the reviewed 28-file matrix")
+    sums = fr.sums_from_fingerprints({n: h.sha256 for n, h in handles.items()})
+    sums_path = workdir / "SHA256SUMS.txt"
+    with sums_path.open("xb") as f:
+        f.write(sums)
+    handles[fr.SHA256SUMS_NAME] = AssetHandle(
+        fr.SHA256SUMS_NAME, sums_path, len(sums), hashlib.sha256(sums).hexdigest())
+    canonical_fingerprints(handles)
+    return handles
+
+
 def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
     """The ONE production inventory path: 29 disk handles, never 4 GB in RAM.
 
@@ -1039,47 +1183,76 @@ def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
             raise ApiRefuse(f"artifact {name}: exact flat member set mismatch")
         if name == lite_name:
             # The SAME bounded semantic verifier as the in-memory inventory
-            # pass. Each of the four members is streamed ONCE to an exclusive
-            # scratch file and read ONCE; the two publishable members are
-            # later adopted as handles by rename, never written or read again.
-            # A failure removes every scratch file, so no temporary evidence
-            # leaks from a refused Lite semantic check.
-            got, scratch = {}, {}
+            # pass. Every scratch and final path belongs to a NEW private
+            # directory created by this call, so no foreign name, dangling
+            # link or concurrent placeholder can be overwritten by "wb" or
+            # by POSIX rename. Ownership is acquired only AFTER exclusive
+            # creation succeeds; all owned paths are cleaned on any failure,
+            # including a failure between the two adoptions.
+            got, owned, adopted = {}, [], {}
+            publish = (f"photocraft-lite-{s.version}.zip",
+                       f"photocraft-lite-{s.version}.zip.sha256")
+            private = None
             try:
+                import tempfile as _tempfile
+                private = Path(_tempfile.mkdtemp(
+                    prefix="lite-semantic-", dir=str(workdir)))
                 with zipfile.ZipFile(path, "r") as zf:
-                    for info in zf.infolist():
-                        dest = workdir / (str(a["id"]) + "-semantic-" + info.filename)
+                    infos = zf.infolist()
+                    for info in infos:
+                        dest = private / ("semantic-" + info.filename)
+                        # Exclusive create, then register ownership before
+                        # stream_asset can write a single byte.
+                        fd = dest.open("xb")
+                        fd.close()
+                        owned.append(dest)
+                    for key in publish:
+                        if key in handles:
+                            raise ApiRefuse(f"asset streamed twice: {key}")
+                    for info, dest in zip(infos, owned):
                         size, sha = stream_asset(zf, info, dest)
                         if size != declared[info.filename] \
                                 or size != members[info.filename][0] \
                                 or sha != members[info.filename][1]:
                             raise ApiRefuse("semantic member differs from its hash")
-                        scratch[info.filename] = dest
                         got[info.filename] = dest.read_bytes()
                 fr.verify_lite_report(s, got, snapshot["lite_outputs"], snapshot,
                                       task=fr.COMPLETED_RUN_TASK,
                                       declared_sizes=declared)
+                # Adopt publishable members by rename into the workdir, with
+                # exclusive-create ("x") destinations: no overwrite of a
+                # foreign placeholder, no POSIX rename clobber.
+                for key, f in zip((i.filename for i in infos), list(owned)):
+                    if key in publish:
+                        final = workdir / (str(a["id"]) + "-" + key)
+                        with final.open("xb") as out_f:
+                            out_f.write(f.read_bytes())
+                        f.unlink()
+                        owned.remove(f)
+                        adopted[key] = final
+                        handles[key] = AssetHandle(key, final, members[key][0], members[key][1])
+                    else:
+                        f.unlink()
+                        owned.remove(f)
             except (ApiRefuse, fr.Refuse, OSError, ValueError) as e:
-                for f in scratch.values():
-                    f.unlink(missing_ok=True)
+                _cleanup_owned(owned)
+                # Also remove any already-adopted final file of THIS call.
+                for key in publish:
+                    if key in adopted:
+                        try:
+                            adopted[key].unlink(missing_ok=True)
+                            handles.pop(key, None)
+                        except OSError:
+                            pass
+                path.unlink(missing_ok=True)
                 raise ApiRefuse(f"Lite semantic check failed: "
                                 + redact(str(e), client._secrets())) from None
-            # Success: adopt the two publishable members as handles by rename
-            # (no second write/read), and drop the two report/provenance files.
-            for key, f in scratch.items():
-                if key in (f"photocraft-lite-{s.version}.zip",
-                           f"photocraft-lite-{s.version}.zip.sha256"):
-                    dest = workdir / (str(a["id"]) + "-" + key)
-                    if dest.exists():
-                        raise ApiRefuse(f"asset destination already exists: {key}")
-                    f.rename(dest)
-                    size, sha = members[key]
-                    if key in handles:
-                        raise ApiRefuse(f"asset streamed twice: {key}")
-                    handles[key] = AssetHandle(key, dest, size, sha)
-                else:
-                    f.unlink(missing_ok=True)
-            scratch.clear()
+            finally:
+                if private is not None:
+                    try:
+                        private.rmdir()
+                    except OSError:
+                        pass
         if name != lite_name:
             with zipfile.ZipFile(path, "r") as zf:
                 for info in zf.infolist():
@@ -1104,6 +1277,101 @@ def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
         fr.SHA256SUMS_NAME, sums_path, len(sums), hashlib.sha256(sums).hexdigest())
     canonical_fingerprints(handles)   # the shared 29-row view, no asset reads
     return handles
+
+
+def verify_first_pass_carrier(client, s, snapshot, carrier: dict,
+                              handles: dict, *, workdir: Path,
+                              task: fr.TaskContext = fr.INVENTORY_COLLECTION,
+                              metadata_only: bool = False) -> dict:
+    """OFFLINE read-back of the simulated 16th carrier against first-pass data.
+
+    Re-reads the carrier by its real immutable ID from the injected offline
+    client, verifies its outer digest, then compares its plan.json and
+    SHA256SUMS.txt bytes with the generated first-pass evidence, the 29 real
+    disk handles and the independent parity raw bytes. `metadata_only` never
+    reports a complete result. No write authorization or approval is given.
+    """
+    if task is not fr.INVENTORY_COLLECTION:
+        raise ApiRefuse("first-pass carrier needs the reviewed collection task")
+    if not isinstance(carrier, dict) or not isinstance(handles, dict):
+        raise ApiRefuse("first-pass carrier needs real evidence and 29 handles")
+    inv_id = str(carrier.get("inventory-id", ""))
+    outer = carrier.get("inventory-outer-sha256")
+    if not fr.DECIMAL_RE.fullmatch(inv_id) \
+            or not isinstance(outer, str) or not fr.SHA256_RE.fullmatch(outer):
+        raise ApiRefuse("16th carrier has no real immutable ID or outer SHA")
+    name = fr.inventory_artifact_name(s.run_id)
+    a = client.get(f"{REPO}/actions/artifacts/{inv_id}", "first-pass-carrier")
+    if str(a.get("id")) != inv_id or a.get("name") != name \
+            or a.get("digest") != "sha256:" + outer:
+        raise ApiRefuse("16th carrier does not match one real offline artifact")
+    ev = carrier.get("evidence")
+    if not isinstance(ev, dict):
+        raise ApiRefuse("16th carrier has no first-pass evidence")
+    path, _ = download_archive(client, snapshot, s, name, workdir=workdir)
+    try:
+        members = outer_members(path)
+        if set(members) != {"plan.json", "SHA256SUMS.txt"}:
+            raise ApiRefuse("16th carrier has unexpected members")
+        got, owned = {}, []
+        import tempfile as _tempfile
+        cdir = Path(_tempfile.mkdtemp(prefix="carrier-first-", dir=str(workdir)))
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    dest = cdir / info.filename
+                    fd = dest.open("xb"); fd.close()
+                    owned.append(dest)
+                    size, sha = stream_asset(zf, info, dest)
+                    if size != members[info.filename][0] \
+                            or sha != members[info.filename][1]:
+                        raise ApiRefuse("carrier member differs from its hash")
+                    got[info.filename] = dest.read_bytes()
+        finally:
+            _cleanup_owned(owned)
+            try:
+                cdir.rmdir()
+            except OSError:
+                pass
+        if got["plan.json"] != ev["plan-bytes"] \
+                or got["SHA256SUMS.txt"] != ev["sums-bytes"]:
+            raise ApiRefuse("16th carrier bytes differ from the first-pass evidence")
+        fps = canonical_fingerprints(handles)
+        if tuple(sorted(fps, key=lambda r: r["name"])) != ev["fingerprints"]:
+            raise ApiRefuse("29 handles differ from the first-pass fingerprints")
+        if any(r["name"] == fr.SHA256SUMS_NAME and r["sha256"] != ev["sums-sha256"]
+               for r in fps):
+            raise ApiRefuse("global sums handle differs from first-pass evidence")
+        if metadata_only:
+            return {"carrier-verified": False, "metadata-only": True,
+                    "inventory-id": inv_id, "plan-assets": 29}
+        # Real disk handles, each re-read once in bounded chunks; the
+        # independent parity raw bytes are bound by the frozen plan.
+        for n, h in handles.items():
+            if not isinstance(h, AssetHandle) or h.name != n or not h.path.is_file() \
+                    or h.path.stat().st_size != h.bytes:
+                raise ApiRefuse(f"first-pass handle is not a real file: {n}")
+            digest, size = hashlib.sha256(), 0
+            with h.path.open("rb") as src:
+                while (piece := src.read(DOWNLOAD_CHUNK)):
+                    size += len(piece)
+                    digest.update(piece)
+            if size != h.bytes or digest.hexdigest() != h.sha256:
+                raise ApiRefuse(f"first-pass handle changed on disk: {n}")
+        plan = fr._json(got["plan.json"].decode("utf-8"))
+        rows = plan.get("assets")
+        if not isinstance(rows, list) or len(rows) != 29 \
+                or tuple(sorted(rows, key=lambda r: r["name"])) != fps:
+            raise ApiRefuse("carrier plan does not reproduce the 29 fingerprints")
+        if hashlib.sha256(got["plan.json"]).hexdigest() != ev["plan-sha256"]:
+            raise ApiRefuse("carrier plan SHA differs from first-pass evidence")
+        return {"carrier-verified": True, "inventory-id": inv_id,
+                "inventory-outer-sha256": outer, "plan-assets": 29,
+                "streamed-handles": len(handles),
+                "sums-sha256": ev["sums-sha256"],
+                "parity-sha256": ev["parity-sha256"]}
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def verify_inventory_receipt(client, s, snapshot, *, workdir: Path,

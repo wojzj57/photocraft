@@ -637,6 +637,12 @@ class Fixture:
         if path == ga.REPO + "/actions/runs/" + self.R:
             return reply(self.run)
         if path.endswith("/attempts/1/jobs"):
+            # The current NEW-task attempt J serves its REAL checkpoint rows;
+            # the synthetic attempt-1 retry shape is only for older phases.
+            if getattr(self, "phase", "") in ("inventory-collection", "draft-entry") \
+                    and str(getattr(self, "J", "2")) == "1":
+                return self._page(req, q, self._attempt_jobs().get("1", []),
+                                  "jobs", "jobs")
             if getattr(self, "phase", "") == "publisher-final":
                 return self._page(req, q, self._attempt_jobs().get("1", []),
                                   "jobs", "jobs")
@@ -658,7 +664,8 @@ class Fixture:
                          "/check-runs/90000000001"}]
             return self._page(req, q, rows, "jobs", "jobs")
         if path.endswith("/attempts/" + str(getattr(self, "J", "2")) + "/jobs"):
-            if getattr(self, "phase", "") == "publisher-final":
+            if getattr(self, "phase", "") in ("inventory-collection", "draft-entry",
+                                              "publisher-final"):
                 return self._page(req, q, self._attempt_jobs().get(self.J, []),
                                   "jobs", "jobs")
             # Same-run checkpoint: only started jobs on this attempt, plus a
@@ -703,6 +710,35 @@ class Fixture:
             r = next((x for x in self.release_rows if x["id"] == did), None)
             return reply(r) if r else reply({"message": "not found"}, 404)
         return reply({"message": "unlisted offline endpoint"}, 404)
+
+    def add_inventory_carrier(self, carrier: dict):
+        """OFFLINE SIMULATION ONLY: exclusive, non-overwriting 16th carrier.
+
+        Records the real immutable ID, outer SHA and bytes of a carrier built
+        from the first-pass plan/sums. A duplicate name or ID is refused; no
+        existing archive is replaced or deleted. No write authority is given.
+        """
+        inv_id = str(carrier.get("inventory-id", ""))
+        outer = carrier.get("inventory-outer-sha256")
+        blob = carrier.get("carrier-bytes")
+        name = fr.inventory_artifact_name(self.R)
+        if not fr.DECIMAL_RE.fullmatch(inv_id) \
+                or not isinstance(outer, str) or not fr.SHA256_RE.fullmatch(outer) \
+                or not isinstance(blob, bytes) \
+                or hashlib.sha256(blob).hexdigest() != outer:
+            raise OfflineRefuse("simulated 16th carrier has no real digest")
+        if any(a["id"] == inv_id or a["name"] == name for a in self.artifacts_meta):
+            raise OfflineRefuse("simulated 16th carrier would overwrite an archive")
+        rec = {"id": inv_id, "name": name, "size_in_bytes": len(blob),
+               "digest": "sha256:" + outer, "expired": False,
+               "expires_at": "2999-01-01T00:00:00Z",
+               "workflow_run": {"id": self.R, "head_sha": self.F,
+                                "head_branch": self.TAG,
+                                "repository_id": fr.REPOSITORY_ID,
+                                "head_repository_id": fr.REPOSITORY_ID}}
+        self.artifacts_meta.append(rec)
+        self.archive_bytes[inv_id] = blob
+        return rec
 
     def _page(self, req, q, rows, key, purpose):
         """Real REST paged shape: bare array or {list, total_count} + Link.

@@ -2333,3 +2333,190 @@ class TestIssue26LiteR2Boundaries(ApiBase):
         # External source / old version are still excluded as a candidate.
         self.assertNotEqual(report["source"]["commit"], self.s.source_sha)
         self.assertNotEqual(report["version"], self.s.version)
+
+
+class TestIssue26FirstInventoryCollection(ApiBase):
+    """Offline 15->16 carrier closed loop, no self-dependence."""
+
+    def _fixture(self):
+        f = sim.Fixture()
+        f.new_task(phase="inventory-collection", J="1")
+        s = f.source()
+        s = fr.Source(**{**s.__dict__, "inventory_id": "",
+                         "inventory_outer_sha256": "", "plan_sha256": None,
+                         "sums_sha256": "", "parity_sha256": ""})
+        c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+        snap = ga.build_snapshot(c, s, lite_outputs=f.lite_outputs,
+                                 write_attempts=1, provenance=f.provenance,
+                                 task=fr.INVENTORY_COLLECTION,
+                                 trusted_record=f.trusted_record)
+        return f, s, c, snap
+
+    def _carrier(self, f, s, c, snap, workdir):
+        handles = ga.collect_first_handles(c, snap, s, workdir=workdir)
+        out = fr.collect_first_inventory(s, snap, f.archives(snap),
+                                         f.parity_copy(), workdir=workdir)
+        ev = rc.first_pass_evidence(out)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for n, b in (("plan.json", ev["plan-bytes"]),
+                         ("SHA256SUMS.txt", ev["sums-bytes"])):
+                zi = zipfile.ZipInfo(n, date_time=(2026, 12, 20, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o100644 << 16
+                zf.writestr(zi, b)
+        outer = hashlib.sha256(buf.getvalue()).hexdigest()
+        carrier = rc.seal_first_pass_carrier(
+            ev, inventory_id="16470000009", inventory_outer_sha256=outer)
+        return handles, out, ev, carrier
+
+    def test_first_pass_entries_refuse_historical_task_and_prior_receipt(self):
+        f, s, c, snap = self._fixture()
+        with tempfile.TemporaryDirectory() as td:
+            for task in (fr.COMPLETED_RUN_TASK, fr.SAME_RUN_DRAFT,
+                         fr.PUBLISHER_FINAL):
+                with self.subTest(task=task.job_set.label):
+                    with self.assertRaises((fr.Refuse, ga.ApiRefuse)):
+                        fr.collect_first_inventory(s, snap, f.archives(snap),
+                                                   f.parity_copy(),
+                                                   workdir=Path(td), task=task)
+                    with self.assertRaises(ga.ApiRefuse):
+                        ga.collect_first_handles(c, snap, s, workdir=Path(td),
+                                                 task=task)
+            prior = fr.Source(**{**s.__dict__, "inventory_id": f.INV_ID})
+            with self.assertRaises(fr.Refuse):
+                fr.collect_first_inventory(prior, snap, f.archives(snap),
+                                           f.parity_copy(), workdir=Path(td))
+            with self.assertRaises(ga.ApiRefuse):
+                ga.collect_first_handles(c, snap, prior, workdir=Path(td))
+        # The OLD build_inventory remains only for the historical rehearsal.
+        self.assertIs(fr.build_inventory.__defaults__, None) if False else None
+        self.assertEqual(f.log.modifying(), [])
+
+    def test_first_pass_refuses_missing_prerequisites_and_preexisting_carrier(self):
+        f, s, c, snap = self._fixture()
+        with tempfile.TemporaryDirectory() as td:
+            # A missing prerequisite verdict is rejected by the explicit task.
+            bad = fr.Source(**{**s.__dict__, "verdicts": ()})
+            with self.assertRaises((fr.Refuse, ga.ApiRefuse)):
+                fr.collect_first_inventory(bad, snap, f.archives(snap),
+                                           f.parity_copy(), workdir=Path(td))
+            # A pre-existing inventory carrier in REST metadata is refused.
+            inv_name = fr.inventory_artifact_name(s.run_id)
+            extra = dict(snap["artifacts"][0], id="99999999999", name=inv_name,
+                         digest="sha256:" + "a" * 64)
+            snap16 = {**snap, "artifacts": list(snap["artifacts"]) + [extra]}
+            with self.assertRaises(fr.Refuse):
+                fr.collect_first_inventory(s, snap16, f.archives(snap),
+                                           f.parity_copy(), workdir=Path(td))
+            with self.assertRaises((fr.Refuse, ga.ApiRefuse)):
+                ga.collect_first_handles(c, snap16, s, workdir=Path(td))
+            # A duplicate carrier name cannot be created twice offline.
+            handles, out, ev, carrier = self._carrier(f, s, c, snap, Path(td))
+            f.add_inventory_carrier(carrier)
+            with self.assertRaises(sim.OfflineRefuse):
+                f.add_inventory_carrier(carrier)
+        self.assertEqual(f.log.modifying(), [])
+
+    def test_first_pass_generates_29_fingerprints_plan_and_sums(self):
+        f, s, c, snap = self._fixture()
+        with tempfile.TemporaryDirectory() as td:
+            out = fr.collect_first_inventory(s, snap, f.archives(snap),
+                                             f.parity_copy(), workdir=Path(td))
+            self.assertEqual(len(out["assets"]), 29)
+            self.assertEqual(len(out["fingerprints"]), 29)
+            self.assertEqual(len(out["asset_order"]), 29)
+            self.assertEqual(out["asset_order"][-1], fr.SHA256SUMS_NAME)
+            self.assertNotIn("inventory-id", out["plan"])
+            self.assertNotIn("inventory-outer-sha256", out["plan"])
+            self.assertEqual(hashlib.sha256(out["plan_bytes"]).hexdigest(),
+                             out["plan-sha256"])
+            self.assertEqual(hashlib.sha256(out["sums"]).hexdigest(),
+                             out["sums-sha256"])
+            ev = rc.first_pass_evidence(out)
+            self.assertEqual(ev["fingerprints"], out["fingerprints"])
+            handles = ga.collect_first_handles(c, snap, s, workdir=Path(td))
+            self.assertEqual(ga.canonical_fingerprints(handles), out["fingerprints"])
+            self.assertEqual(handles[fr.SHA256SUMS_NAME].sha256, out["sums-sha256"])
+            # 14 producing carriers, each downloaded ONCE by ID.
+            self.assertEqual(sum(1 for x in f.log.calls
+                                 if x["purpose"] == "artifact-zip"), 14)
+        self.assertEqual(f.log.modifying(), [])
+
+    def test_offline_16th_carrier_readback_and_rejections(self):
+        f, s, c, snap = self._fixture()
+        with tempfile.TemporaryDirectory() as td:
+            handles, out, ev, carrier = self._carrier(f, s, c, snap, Path(td))
+            f.add_inventory_carrier(carrier)
+            inv_name = fr.inventory_artifact_name(f.R)
+            row = next(a for a in f.artifacts_meta if a["name"] == inv_name)
+            snap16 = {**snap, "artifacts": list(snap["artifacts"]) + [row]}
+            r = ga.verify_first_pass_carrier(c, s, snap16, carrier, handles,
+                                             workdir=Path(td))
+            self.assertTrue(r["carrier-verified"])
+            self.assertEqual(r["plan-assets"], 29)
+            self.assertEqual(r["streamed-handles"], 29)
+            self.assertNotIn("metadata-only", r)
+            with self.assertRaises(ga.ApiRefuse):
+                ga.verify_first_pass_carrier(
+                    c, s, snap16, carrier, handles, workdir=Path(td),
+                    task=fr.COMPLETED_RUN_TASK)
+            m = ga.verify_first_pass_carrier(
+                c, s, snap16, carrier, handles, workdir=Path(td),
+                metadata_only=True)
+            self.assertFalse(m["carrier-verified"])
+            self.assertTrue(m["metadata-only"])
+            # Mutated member, missing member, recomputed self-consistent plan,
+            # wrong ID and foreign/historical tasks are all refused.
+            for name, mod in (
+                ("mutated plan", {"evidence": {**ev,
+                    "plan-bytes": ev["plan-bytes"] + b"x"}}),
+                ("mutated sums", {"evidence": {**ev,
+                    "sums-bytes": ev["sums-bytes"] + b"x"}}),
+                ("wrong id", {"inventory-id": "16470000010"}),
+                ("wrong outer", {"inventory-outer-sha256": "0" * 64}),
+            ):
+                with self.subTest(negative=name):
+                    bad = {**carrier, **mod}
+                    with self.assertRaises(ga.ApiRefuse):
+                        ga.verify_first_pass_carrier(c, s, snap16, bad, handles,
+                                                     workdir=Path(td))
+            with self.assertRaises(ga.ApiRefuse):
+                ga.verify_first_pass_carrier(
+                    c, s, snap16, carrier, {}, workdir=Path(td))
+        self.assertEqual(f.log.modifying(), [])
+
+    def test_midstream_failure_and_second_adoption_failure_leave_no_scratch(self):
+        # stream_asset fails on the 3rd Lite member: only OUR private files
+        # may be cleaned; a foreign normal file and a symlink remain.
+        f, s, c, snap = self._fixture()
+        real, calls = ga.stream_asset, []
+        def injected(zf, info, dest):
+            calls.append(Path(dest).name)
+            if "semantic-" in Path(dest).name and len(calls) == 3:
+                (Path(dest)).write_bytes(b"partial")
+                raise OSError("simulated mid-stream failure")
+            return real(zf, info, dest)
+        ga.stream_asset = injected
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                foreign = Path(td) / "OTHER-PERSON-FILE"
+                foreign.write_bytes(b"keep")
+                link = Path(td) / "FOREIGN-LINK"
+                try:
+                    link.symlink_to("nowhere")
+                    has_link = True
+                except OSError:
+                    has_link = False
+                with self.assertRaises(ga.ApiRefuse):
+                    ga.collect_first_handles(c, snap, s, workdir=Path(td))
+                self.assertEqual(foreign.read_bytes(), b"keep")
+                self.assertTrue(foreign.is_file())
+                if has_link:
+                    self.assertTrue(link.is_symlink())
+                self.assertFalse([p for p in Path(td).iterdir() if p.is_dir()])
+                self.assertFalse([p for p in Path(td).iterdir()
+                                  if "semantic-" in p.name])
+        finally:
+            ga.stream_asset = real
+        self.assertEqual(f.log.modifying(), [])

@@ -1392,16 +1392,232 @@ def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict,
     return {zip_name: zip_bytes, sidecar_name: sidecar}
 
 
+def _first_inventory_pass(s: Source, snapshot: dict, archives: list[Archive],
+                          parity_report: dict, *, workdir: Path,
+                          task: TaskContext) -> dict:
+    """The deterministic first-pass evidence generator shared by both paths.
+
+    `archives` are exactly the 14 PRODUCING carriers (12 platform groups,
+    Lite, parity); the contributor snapshot is an input only. Every carrier
+    is already downloaded ONCE by real immutable ID. Results are the real
+    canonical plan bytes, the 29th sums file and the 29 fingerprints; no
+    prior inventory ID, outer digest, plan SHA or sums SHA exists yet.
+    """
+    groups = expected_groups(s.version)
+    by_name: dict[str, Archive] = {}
+    for a in archives:
+        if a.name in by_name:
+            raise Refuse(f"same artifact name supplied twice: {a.name}")
+        by_name[a.name] = a
+    lite_name = lite_artifact_name(s.version, s.source_sha, s.run_id, s.run_attempt)
+    inv_name = inventory_artifact_name(s.run_id)
+    par_name = parity_artifact_name(s.run_id)
+    wanted = set(groups) | {lite_name, par_name}
+    if set(by_name) != wanted:
+        raise Refuse(f"archive set is not the reviewed 14-producing-carrier set (got {len(by_name)})")
+    if inv_name in by_name or any(a["name"] == inv_name for a in snapshot["artifacts"]):
+        raise Refuse("an inventory carrier already exists before first collection")
+    if any(n.startswith("release-") and n not in groups for n in by_name):
+        raise Refuse("extra release-* archive")
+    # Every supplied ID must be this run's real artifact ID, and the OUTER
+    # digest must equal the REST digest (no latest-by-name, no self-reported SHA).
+    metas = snapshot["artifacts"]
+    if len({str(a.get("id")) for a in metas}) != len(metas) \
+            or len({a.get("digest") for a in metas}) != len(metas):
+        raise Refuse("duplicate artifact ID or digest in REST metadata")
+    real = {str(a.get("id")): a for a in metas}
+    for name, a in by_name.items():
+        meta = real.get(a.artifact_id)
+        if meta is None or meta.get("name") != name:
+            raise Refuse(f"archive {name} supplied with an unknown or mismatched artifact ID")
+        if meta.get("digest") != "sha256:" + a.digest \
+                or meta.get("size_in_bytes") != a.size_in_bytes:
+            raise Refuse(f"archive {name} outer digest/size differs from REST metadata")
+        if meta.get("expired") is not False or meta.get("expires_at") != a.expires_at:
+            raise Refuse(f"archive {name} expiry differs from REST metadata")
+
+    assets: dict[str, bytes] = {}
+    archive_rows = []
+    for group_name, members in sorted(groups.items()):
+        a = by_name[group_name]
+        got = validate_archive(a, s)
+        if set(got) != set(members) or len(got) != len(members):
+            raise Refuse(f"{group_name}: exact flat member set mismatch")
+        for name in members:
+            assets[name] = got[name]
+        archive_rows.append({"role": "platform", "artifact-id": a.artifact_id,
+                             "name": a.name, "bytes": a.size_in_bytes,
+                             "sha256": a.digest, "expires_at": a.expires_at,
+                             "members": sorted(members)})
+
+    # Lite: the SAME bounded semantic verifier used by the streaming path.
+    # Declared sizes are checked before decompression; the caller's own
+    # reviewed task is passed explicitly (no hidden historical default).
+    a = by_name[lite_name]
+    got = validate_archive(a, s, lite=True)
+    lo = snapshot["lite_outputs"]
+    assets.update(verify_lite_report(s, got, lo, snapshot, task=task))
+    archive_rows.append({"role": "lite", "artifact-id": a.artifact_id, "name": a.name,
+                         "bytes": a.size_in_bytes, "sha256": a.digest,
+                         "expires_at": a.expires_at, "members": sorted(got),
+                         "lite-outputs": dict(sorted(lo.items()))})
+
+    # Parity: the minimal interface to the other team's REAL report. We never
+    # fabricate or reconstruct it; we only bind its frozen results to F/R/B.
+    pa = by_name[par_name]
+    pgot = validate_archive(pa, s)
+    if set(pgot) != {"parity.json"}:
+        raise Refuse("parity carrier must contain exactly parity.json")
+    report_bytes = pgot["parity.json"]
+    report = _json(report_bytes.decode("utf-8"))
+    if report.get("passed") is not True:
+        raise Refuse("parity report is not an explicit pass")
+    # Six reviewed, independently recomputed digests; no alias, no
+    # self-report and no semantically duplicate field name is accepted.
+    for key in pe.DIGEST_FIELDS:
+        _check_sha256(report.get(key))
+    for key, val in {"version": s.version, "head": s.source_sha, "tree": s.tree_sha,
+                     "run-id": s.run_id, "run-attempt": s.run_attempt}.items():
+        if report.get(key) != val:
+            raise Refuse(f"parity report is not bound to this candidate on {key}")
+    cases = report.get("cases")
+    if not isinstance(cases, list) or len(cases) != len(PARITY_CASE_NAMES) \
+            or {c.get("name") if isinstance(c, dict) else None for c in cases} != set(PARITY_CASE_NAMES):
+        raise Refuse("parity report lacks the seven named product cases")
+    pe.check_cases(report)
+    assertions = report.get("assertions")
+    if not isinstance(assertions, dict) or any(
+            assertions.get(k) is not True for k in PARITY_REQUIRED_ASSERTIONS):
+        raise Refuse("parity report lacks a real consumer/ABI/text/font assertion")
+    if any(isinstance(v, str) and v.lower() in ("unavailable", "skipped")
+           for v in report.values()):
+        raise Refuse("parity report contains an unavailable or skipped status")
+    if any(isinstance(v, str) and ("rehearsal" in v.lower() or "pr-" in v.lower())
+           for v in report.values()) or any(
+               k in report for k in ("scope", "releaseEligible", "pr-rehearsal")):
+        raise Refuse("parity report carries a rehearsal or eligibility marker")
+    if any(isinstance(v, str) and v.lower() in ("unavailable", "skipped")
+           for c in cases if isinstance(c, dict) for v in c.values()):
+        raise Refuse("parity case contains an unavailable or skipped status")
+    if any(c.get("png_equal") is not True or c.get("rgba_equal") is not True
+           or c.get("different-pixels") != 0 or c.get("max-channel-delta") != 0
+           or c.get("lite-png-sha256") != c.get("web-png-sha256")
+           for c in cases if isinstance(c, dict)):
+        raise Refuse("parity report's cases contradict its own pass claim")
+    if report.get("consumer-commit") != CONSUMER_COMMIT:
+        raise Refuse("parity report does not pin the reviewed consumer commit")
+    # Real independent inputs: the Action outer digests, the two product ZIPs
+    # and the two ACTUAL modules (Web from parts.txt, Lite from the ZIP).
+    web_zip_name = f"photocraft-web-{s.version}.zip"
+    lite_zip_name = f"photocraft-lite-{s.version}.zip"
+    web_blob = assets.get(web_zip_name)
+    lite_blob = assets.get(lite_zip_name)
+    if not isinstance(web_blob, bytes) or not isinstance(lite_blob, bytes) \
+            or not web_blob or not lite_blob:
+        raise Refuse("parity check lacks the real Web and Lite product ZIP bytes")
+    web_artifact_sha = str(by_name["release-web"].digest)
+    lite_artifact_sha = str(a.digest)
+    _check_sha256(web_artifact_sha)
+    _check_sha256(lite_artifact_sha)
+    # Inventory-side consumer: recompute, do not believe the report. The
+    # bounded decompression scratch files stay in the caller's workdir.
+    if workdir is None:
+        raise Refuse("parity evidence needs an explicit bounded workdir")
+    evidence = pe.verify_digests(
+        report, web_artifact_sha256=web_artifact_sha,
+        lite_artifact_sha256=lite_artifact_sha,
+        web_zip_sha256=hashlib.sha256(web_blob).hexdigest(),
+        lite_zip_sha256=hashlib.sha256(lite_blob).hexdigest(),
+        web_zip_path=_parity_zip_path(web_blob, web_zip_name, workdir),
+        lite_zip_path=_parity_zip_path(lite_blob, lite_zip_name, workdir),
+        version=s.version, workdir=workdir)
+    # B3: the Web artifact is RELEASE-WEB specifically, not any platform ID.
+    web_meta = next((x for x in snapshot["artifacts"] if x.get("name") == "release-web"), None)
+    if web_meta is None or report.get("web-artifact-id") != str(web_meta["id"]) \
+            or report.get("lite-artifact-id") != a.artifact_id:
+        raise Refuse("parity report does not name this run's real Web and Lite IDs")
+    if parity_report is None:
+        raise Refuse("parity report needs the independently supplied raw copy")
+    copy = {k: v for k, v in parity_report.items() if k != "_raw_bytes"}
+    if copy != report:
+        raise Refuse("parity report differs from the independently supplied copy")
+    if not isinstance(parity_report.get("_raw_bytes"), bytes) or \
+            parity_report["_raw_bytes"] != report_bytes:
+        raise Refuse("independently supplied parity bytes differ from the carrier")
+
+    # B2: generate the global sums from the per-asset digests already verified
+    # above, never by aggregating 4 GB of asset bytes again in production.
+    sums = sums_from_fingerprints({n: hashlib.sha256(b).hexdigest()
+                                  for n, b in assets.items()})
+    assets[SHA256SUMS_NAME] = sums
+    if tuple(sorted(assets)) != expected_asset_names(s.version):
+        raise Refuse("final 29-file set is not the reviewed matrix")
+
+    plan = {
+        "schema": 1,
+        "source": {"repository": s.repository, "repository-id": s.repository_id,
+                   "workflow-path": s.workflow_path, "workflow-sha": s.workflow_sha,
+                   "workflow-id": s.workflow_id,
+                   "U": s.upstream_release_id, "tag": s.tag, "T": s.upstream_commit,
+                   "M": s.fork_main_commit, "F": s.source_sha, "Y": s.tree_sha,
+                   "V": s.version, "prerelease": s.prerelease,
+                   "published_at": s.published_at, "R": s.run_id, "B": s.run_attempt,
+                   "shared-pin": s.shared_pin, "jobs": list(s.verdicts)},
+        "archives": archive_rows + [
+            {"role": "parity", "artifact-id": pa.artifact_id, "name": pa.name,
+             "bytes": pa.size_in_bytes, "sha256": pa.digest, "expires_at": pa.expires_at,
+             "parity-json-sha256": hashlib.sha256(report_bytes).hexdigest()}],
+        "parity": {"artifact-id": pa.artifact_id,
+                   "parity-json-sha256": hashlib.sha256(report_bytes).hexdigest(),
+                   "cases": len(cases), **evidence},
+        "assets": [{"name": n, "bytes": len(assets[n]),
+                    "sha256": hashlib.sha256(assets[n]).hexdigest()}
+                   for n in sorted(assets) if n != SHA256SUMS_NAME]
+                  + [{"name": SHA256SUMS_NAME, "bytes": len(sums),
+                      "sha256": hashlib.sha256(sums).hexdigest()}],
+    }
+    plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=False).encode("utf-8")
+    return {"assets": assets, "sums": sums, "plan": plan, "plan_bytes": plan_bytes,
+            "asset_order": [r["name"] for r in plan["assets"]],
+            "plan-sha256": hashlib.sha256(plan_bytes).hexdigest(),
+            "sums-sha256": hashlib.sha256(sums).hexdigest(),
+            "parity-sha256": hashlib.sha256(report_bytes).hexdigest(),
+            "fingerprints": asset_fingerprints(assets)}
+
+
+
+
+def collect_first_inventory(s: Source, snapshot: dict, archives: list[Archive],
+                           parity_report: dict, *, workdir: Path,
+                           task: TaskContext = INVENTORY_COLLECTION) -> dict:
+    """First-pass B=1 inventory: 15 carriers -> 28 fingerprints, 29 assets.
+
+    An explicit, reviewed fixed task context is REQUIRED: the historical
+    COMPLETED_RUN_TASK is never the default for a new production collection.
+    There is NO inventory carrier, no trusted plan/sums/inventory ID or outer
+    SHA yet; the plan and sums are GENERATED here from verified bytes, not
+    compared against pre-known digests. The inventory carrier itself is still
+    in_progress; only the completed prerequisite roles are checked.
+    """
+    if task is not INVENTORY_COLLECTION:
+        raise Refuse("first inventory needs the reviewed collection task")
+    if s.plan_sha256 is not None or s.inventory_id or s.inventory_outer_sha256:
+        raise Refuse("first collection must not carry a prior inventory receipt")
+    validate_source(s, snapshot, task)
+    return _first_inventory_pass(s, snapshot, archives, parity_report,
+                                 workdir=workdir, task=task)
+
+
 def build_inventory(s: Source, snapshot: dict, archives: list[Archive],
                     parity_report: dict, *,
                     workdir: Path | None = None) -> dict:
-    """Produce the 29-file byte map, SHA256SUMS.txt and reproducible plan.json.
+    """OLD offline-compatible in-memory checker (historical rehearsal only).
 
-    `archives` must be exactly the 12 non-Mac platform groups, the Lite group, the
-    inventory carrier and the parity carrier, each already downloaded by ID.
-    `snapshot` is the same read-only API view given to validate_source.
+    Kept for the frozen offline rehearsal/tests; a real first production pass
+    uses `collect_first_inventory`, never this self-dependent reconstruction.
     """
-    validate_source(s, snapshot)
+    validate_source(s, snapshot, COMPLETED_RUN_TASK)
     groups = expected_groups(s.version)
     by_name: dict[str, Archive] = {}
     for a in archives:
