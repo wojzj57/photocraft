@@ -738,7 +738,15 @@ def verify_upstream_release(u: dict, s: Source, *, frozen: dict | None = None) -
     """
     if not isinstance(u, dict) or not u:
         raise Refuse("upstream Release read-back is missing or malformed")
-    if str(u.get("id")) != s.upstream_release_id:
+    # Official REST Release.id is a positive integer; the historical offline
+    # fixture also uses its canonical decimal string. Validate the REST input
+    # strictly ONCE here and compare canonical decimal IDs everywhere else,
+    # so an int re-read of the same Release is not mistaken for drift.
+    try:
+        cid = canonical_positive_id(u.get("id"), "upstream Release ID")
+    except Refuse as e:
+        raise Refuse("upstream Release ID mismatch") from e
+    if cid != s.upstream_release_id:
         raise Refuse("upstream Release ID mismatch")
     if u.get("draft") is not False:
         raise Refuse("upstream Release is a draft, withdrawn or has the wrong tag")
@@ -769,9 +777,16 @@ def verify_upstream_release(u: dict, s: Source, *, frozen: dict | None = None) -
             raise Refuse("no frozen upstream read-back for this batch")
         for key in ("id", "draft", "tag_name", "published_at", "prerelease",
                     "tag_commit", "name", "body"):
-            if key not in sealed or u.get(key) != sealed[key]:
+            if key not in sealed:
                 raise Refuse(f"upstream Release drifted from the frozen value: {key}")
-    return {"id": str(u["id"]), "draft": u["draft"], "tag_name": u["tag_name"],
+            # Canonical ID comparison: int 477390301 == "477390301".
+            want = sealed[key]
+            got = cid if key == "id" else u.get(key)
+            if key == "id":
+                want = canonical_positive_id(want, "frozen Release ID")
+            if got != want:
+                raise Refuse(f"upstream Release drifted from the frozen value: {key}")
+    return {"id": cid, "draft": u["draft"], "tag_name": u["tag_name"],
             "published_at": u["published_at"], "prerelease": u["prerelease"],
             "repository": UPSTREAM_REPOSITORY, "tag_commit": u["tag_commit"],
             "name": u.get("name", ""), "body": u.get("body", "")}

@@ -3302,3 +3302,171 @@ class TestIssue26UpstreamR2Threading(ApiBase):
         finally:
             self.f.upstream["draft"] = False
         self.assertEqual(len(self.f.log.modifying()), before)
+
+
+class TestIssue26UpstreamR3TruePath(ApiBase):
+    """Official integer Release ID and event-timed pre-write drift gates."""
+
+    @staticmethod
+    def _official(f, s):
+        """Caller-side seal from FIRST successful GET (official int ID)."""
+        f.upstream["id"] = 477390301
+        read = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+        first = ga._upstream(read, s)
+        return read, first, fr.freeze_upstream(first, s)
+
+    def test_official_int_id_reaches_every_real_entry(self):
+        f = sim.Fixture(); s = f.source()
+        read, first, frozen = self._official(f, s)
+        self.assertEqual(first["id"], "477390301")
+        self.assertIsInstance(f.upstream["id"], int)
+        self.assertEqual(frozen.id, "477390301")
+        # Same int REST value at every later read-back is NOT drift.
+        self.assertEqual(ga._upstream(read, s, frozen=frozen), first)
+        self.assertTrue(ga.read_view(read, s, frozen_upstream=frozen).upstream_ok)
+        self.assertTrue(ga.ReadTransport(read, s,
+                        frozen_upstream=frozen).read("state").ok)
+        ga.check_authorization(s, f.authorization(s), client=read,
+                               frozen_upstream=frozen)
+        r = rh._rehearsal(f, s=s, fail=f.fail, store=None,
+                          with_offline_authorization=True)
+        self.assertEqual(r["offline-write-outcome"], "complete")
+        self.assertEqual(r["final-assets"], 29)
+        self.assertEqual(r["replay-writes"], [])
+        self.assertEqual(r["real-writes"], 0)
+
+    def test_invalid_release_ids_are_refused_and_old_shape_isolated(self):
+        f = sim.Fixture(); s = f.source()
+        read, first, frozen = self._official(f, s)
+        for bad in (True, 477390301.0, 0, -1, "0477390301", "", None, "477390300"):
+            with self.subTest(bad=repr(bad)):
+                f.upstream["id"] = bad
+                with self.assertRaises(ga.ApiRefuse):
+                    ga._upstream(read, s)
+                with self.assertRaises(ga.ApiRefuse):
+                    ga._upstream(read, s, frozen=frozen)
+        f.upstream["id"] = "477390301"   # historical canonical string
+        self.assertEqual(ga._upstream(read, s, frozen=frozen), first)
+
+    def test_frozen_record_does_not_hold_external_mutable_dict(self):
+        f = sim.Fixture(); s = f.source()
+        read, first, frozen = self._official(f, s)
+        self.assertIsInstance(frozen, fr.FrozenUpstream)
+        self.assertIsNot(frozen.as_mapping(), first)
+        self.assertIsNot(frozen.as_mapping(), f.upstream)
+        # Mutating the original GET dict cannot move the frozen baseline.
+        first["name"] = "MUTATED AFTER SEAL"
+        self.assertEqual(frozen.name, "v0.24.7 upstream")
+        self.assertEqual(ga._upstream(read, s, frozen=frozen)["name"],
+                         "v0.24.7 upstream")
+        self.assertEqual(fr.frozen_upstream_mapping(frozen)["name"],
+                         "v0.24.7 upstream")
+
+    def _timed(self, trigger, change):
+        """Deterministic pre-response injection on the TRUE wrapper path."""
+        f = sim.Fixture()
+        f.upstream["id"] = 477390301
+        s = f.source()
+        seen, injected, real = {}, [None], f.sender
+        def hooked(req):
+            seen[req.purpose] = seen.get(req.purpose, 0) + 1
+            before = len(f.log.modifying())
+            if (injected[0] is None and req.purpose == trigger[0]
+                    and seen[req.purpose] == trigger[1]):
+                change(f)
+                injected[0] = (req.purpose, req.method, before,
+                               seen[req.purpose])
+            return real(req)
+        f.sender = hooked
+        try:
+            r = rh._rehearsal(f, s=s, fail=f.fail, store=None,
+                              with_offline_authorization=True)
+            out = {"outcome": r.get("offline-write-outcome"),
+                   "conflicts": r.get("offline-write-conflicts"),
+                   "final-assets": r.get("final-assets"),
+                   "modifying": r.get("offline-modifying-requests")}
+        except (ga.ApiRefuse, fr.Refuse) as e:
+            out = {"error": str(e)}
+        return injected[0], out, len(f.log.modifying())
+
+    def test_pre_write_drifts_stop_before_any_modifying_request(self):
+        cases = (
+            ("title after seal, before writer", ("upstream-release", 3),
+             lambda f: f.upstream.__setitem__("name", "LATE TITLE"),
+             "drifted from the frozen value: name"),
+            ("withdrawn before create recheck", ("upstream-release", 4),
+             lambda f: f.upstream.__setitem__("draft", True),
+             "draft, withdrawn or has the wrong tag"),
+            ("body before first upload recheck", ("upstream-release", 5),
+             lambda f: f.upstream.__setitem__("body", "LATE BODY"),
+             "drifted from the frozen value: body"),
+        )
+        for label, trigger, change, expect in cases:
+            with self.subTest(case=label):
+                inj, out, mods = self._timed(trigger, change)
+                self.assertIsNotNone(inj)
+                self.assertEqual(inj[1], "GET")        # a read, not a POST
+                self.assertEqual(inj[2], 0)            # no POST yet
+                self.assertEqual(mods, 0)              # zero net new modifying
+                self.assertIn(expect, str(out.get("error", "")) +
+                              str(out.get("conflicts", "")))
+        # Fork tag moved at a later GET readback: refuse after confirmed D,
+        # with no further modifying request from the change point.
+        inj, out, mods = self._timed(
+            ("fork-tag-ref", 6), lambda f: setattr(f, "F", "d" * 40))
+        self.assertIsNotNone(inj)
+        self.assertEqual(inj[1], "GET")
+        self.assertEqual(out["outcome"], "conflict")
+        self.assertEqual(out["modifying"] - inj[2], 0)
+
+    def test_body_drift_after_d_confirmed_before_first_upload(self):
+        """Event-conditioned, not a guessed GET index."""
+        f = sim.Fixture(); f.upstream["id"] = 477390301
+        s = f.source()
+        real, seen, fired = f.sender, {}, [None]
+        seen.update({"create-201": False, "create-readback": False,
+                     "upload-post": False})
+        def hooked(req):
+            mods = len(f.log.modifying())
+            resp = real(req)
+            if req.purpose == "create-draft" and resp.status == 201:
+                seen["create-201"] = True
+            if req.purpose == "create-readback" and resp.status == 200:
+                seen["create-readback"] = True
+            if req.purpose == "upload-asset" and req.method == "POST":
+                seen["upload-post"] = True
+            if (fired[0] is None and req.method == "GET"
+                    and req.purpose == "upstream-release"
+                    and seen["create-201"] and seen["create-readback"]
+                    and not seen["upload-post"] and mods == 1):
+                f.upstream["body"] = "LATE BODY"
+                fired[0] = mods
+            return resp
+        f.sender = hooked
+        with self.assertRaises((fr.Refuse, ga.ApiRefuse)) as e:
+            rh._rehearsal(f, s=s, fail=f.fail, store=None,
+                          with_offline_authorization=True)
+        self.assertIsNotNone(fired[0])
+        self.assertEqual(fired[0], 1)
+        self.assertIn("drifted from the frozen value: body", str(e.exception))
+        self.assertFalse(seen["upload-post"])
+        self.assertEqual(len(f.log.modifying()) - fired[0], 0)
+
+    def test_clean_chain_and_post_sent_then_changed_are_separate(self):
+        # No drift: one complete simulated round, replay 0 new requests.
+        f = sim.Fixture(); f.upstream["id"] = 477390301
+        s = f.source()
+        r = rh._rehearsal(f, s=s, fail=f.fail, store=None,
+                          with_offline_authorization=True)
+        self.assertEqual(r["offline-write-outcome"], "complete")
+        self.assertEqual(r["offline-modifying-requests"], 30)
+        self.assertEqual(r["replay-writes"], [])
+        self.assertEqual(r["real-writes"], 0)
+        # Change AFTER the create POST reached the transport is a separate
+        # group: refusal is real but must not be claimed as pre-write.
+        inj, out, mods = self._timed(
+            ("create-draft", 1), lambda f: f.upstream.__setitem__("draft", True))
+        self.assertEqual(inj[1], "POST")
+        self.assertEqual(inj[2], 1)
+        self.assertEqual(out["outcome"], "conflict")
+        self.assertEqual(out["modifying"] - inj[2], 0)
