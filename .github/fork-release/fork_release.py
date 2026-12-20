@@ -919,7 +919,8 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
             row = rows.get(n)
             if n == task.phase_job:
                 continue   # the current in-progress checkpoint itself
-            if row is not None and row.get("conclusion") != "success":
+            if row is None or row.get("conclusion") != "success" \
+                    or row.get("status") != "completed":
                 raise Refuse("a required upstream task has not completed successfully")
         if task.phase == "draft-entry":
             if rows.get("inventory", {}).get("conclusion") != "success":
@@ -1547,12 +1548,70 @@ def _first_inventory_pass(s: Source, snapshot: dict, archives: list[Archive],
 
     # B2: generate the global sums from the per-asset digests already verified
     # above, never by aggregating 4 GB of asset bytes again in production.
-    sums = sums_from_fingerprints({n: hashlib.sha256(b).hexdigest()
-                                  for n, b in assets.items()})
-    assets[SHA256SUMS_NAME] = sums
-    if tuple(sorted(assets)) != expected_asset_names(s.version):
-        raise Refuse("final 29-file set is not the reviewed matrix")
+    fingerprints = {n: {"bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
+                    for n, b in assets.items() if n != SHA256SUMS_NAME}
+    out = generate_first_pass(s, snapshot, fingerprints, archive_rows,
+                              pa, report_bytes, report, cases, evidence,
+                              task=task)
+    assets[SHA256SUMS_NAME] = out["sums"]
+    out["assets"] = assets
+    return out
 
+
+def generate_first_pass(s: Source, snapshot: dict, fingerprints: dict,
+                        archive_rows: list, pa, report_bytes: bytes,
+                        report: dict, cases: list, evidence: dict, *,
+                        task: TaskContext) -> dict:
+    """PURE deterministic first-pass evidence generator, shared by BOTH paths.
+
+    `fingerprints` maps the 28 already-verified asset names to
+    {"bytes": int, "sha256": str} rows (from in-memory bytes OR streamed disk
+    handles); NO asset bytes are read here. `archive_rows` carry the 14
+    producing carriers' real IDs, outer digests, sizes and expiry;
+    `report_bytes` is the REAL parity carrier's raw bytes and `evidence` its
+    six independently recomputed digests. Everything is checked against the
+    reviewed task and REST view; the canonical plan, 29th sums file, 29
+    fingerprints and their SHA256 values are GENERATED, never supplied as a
+    pre-known answer. This function has no I/O and no network access.
+    """
+    if task is not INVENTORY_COLLECTION:
+        raise Refuse("first-pass generator needs the reviewed collection task")
+    want = set(expected_asset_names(s.version)) - {SHA256SUMS_NAME}
+    if not isinstance(fingerprints, dict) or set(fingerprints) != want \
+            or len(fingerprints) != 28:
+        raise Refuse("first-pass fingerprints are not the reviewed 28-file matrix")
+    for name, row in fingerprints.items():
+        _check_asset_name(name)
+        if not isinstance(row, dict) or type(row.get("bytes")) is not int \
+                or row["bytes"] <= 0 or not isinstance(row.get("sha256"), str) \
+                or not SHA256_RE.fullmatch(row["sha256"]):
+            raise Refuse(f"first-pass fingerprint is not a real row: {name}")
+    if not isinstance(report_bytes, bytes) or not report_bytes:
+        raise Refuse("first-pass needs the real parity carrier bytes")
+    if not isinstance(report, dict) or report.get("passed") is not True \
+            or not isinstance(cases, list) or len(cases) != len(PARITY_CASE_NAMES):
+        raise Refuse("first-pass parity report is not a real seven-case pass")
+    if not isinstance(evidence, dict):
+        raise Refuse("first-pass parity evidence is not the reviewed six digests")
+    for k in pe.DIGEST_FIELDS:
+        _check_sha256(evidence.get(k))
+    # The same strict parity semantics as the carrier check, without bytes.
+    pe.check_cases(report)
+    assertions = report.get("assertions")
+    if not isinstance(assertions, dict) or any(
+            assertions.get(k) is not True for k in PARITY_REQUIRED_ASSERTIONS):
+        raise Refuse("first-pass parity lacks the 20 real assertions")
+    if report.get("consumer-commit") != CONSUMER_COMMIT:
+        raise Refuse("first-pass parity does not pin the reviewed consumer commit")
+    for key, val in {"version": s.version, "head": s.source_sha, "tree": s.tree_sha,
+                     "run-id": s.run_id, "run-attempt": s.run_attempt}.items():
+        if report.get(key) != val:
+            raise Refuse(f"first-pass parity is not bound to this candidate on {key}")
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("artifacts"), list) \
+            or not isinstance(archive_rows, list) or len(archive_rows) != 13:
+        raise Refuse("first-pass needs the real REST view and 13 carrier rows")
+    sums = sums_from_fingerprints(
+        {n: r["sha256"] for n, r in fingerprints.items()})
     plan = {
         "schema": 1,
         "source": {"repository": s.repository, "repository-id": s.repository_id,
@@ -1563,29 +1622,72 @@ def _first_inventory_pass(s: Source, snapshot: dict, archives: list[Archive],
                    "V": s.version, "prerelease": s.prerelease,
                    "published_at": s.published_at, "R": s.run_id, "B": s.run_attempt,
                    "shared-pin": s.shared_pin, "jobs": list(s.verdicts)},
-        "archives": archive_rows + [
+        "archives": sorted(archive_rows, key=lambda r: r["name"]) + [
             {"role": "parity", "artifact-id": pa.artifact_id, "name": pa.name,
-             "bytes": pa.size_in_bytes, "sha256": pa.digest, "expires_at": pa.expires_at,
+             "bytes": pa.size_in_bytes, "sha256": pa.digest,
+             "expires_at": pa.expires_at,
              "parity-json-sha256": hashlib.sha256(report_bytes).hexdigest()}],
         "parity": {"artifact-id": pa.artifact_id,
                    "parity-json-sha256": hashlib.sha256(report_bytes).hexdigest(),
                    "cases": len(cases), **evidence},
-        "assets": [{"name": n, "bytes": len(assets[n]),
-                    "sha256": hashlib.sha256(assets[n]).hexdigest()}
-                   for n in sorted(assets) if n != SHA256SUMS_NAME]
+        "assets": [{"name": n, "bytes": fingerprints[n]["bytes"],
+                    "sha256": fingerprints[n]["sha256"]}
+                   for n in sorted(fingerprints)]
                   + [{"name": SHA256SUMS_NAME, "bytes": len(sums),
                       "sha256": hashlib.sha256(sums).hexdigest()}],
     }
     plan_bytes = json.dumps(plan, sort_keys=True, separators=(",", ":"),
                             ensure_ascii=False).encode("utf-8")
-    return {"assets": assets, "sums": sums, "plan": plan, "plan_bytes": plan_bytes,
+    return {"sums": sums, "plan": plan, "plan_bytes": plan_bytes,
             "asset_order": [r["name"] for r in plan["assets"]],
             "plan-sha256": hashlib.sha256(plan_bytes).hexdigest(),
             "sums-sha256": hashlib.sha256(sums).hexdigest(),
             "parity-sha256": hashlib.sha256(report_bytes).hexdigest(),
-            "fingerprints": asset_fingerprints(assets)}
+            "fingerprints": tuple(sorted(plan["assets"], key=lambda r: r["name"]))}
 
 
+def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> None:
+    """Strict B=J=1 first-collection job rows, from the trusted REST view.
+
+    All 5 completed upstream roles (validate, credits/refresh, Lite build,
+    Lite verify, parity) must be real successful rows; inventory alone is
+    in_progress with no conclusion; the write job and any real Mac row are
+    absent; the three reviewed skipped rows stay exact completed/skipped.
+    The plan itself must never list inventory as a successful verdict.
+    """
+    if task is not INVENTORY_COLLECTION:
+        raise Refuse("first-collection job check needs the reviewed task")
+    js = task.job_set
+    jobs = snapshot.get("jobs")
+    if not isinstance(jobs, list) or not jobs:
+        raise Refuse("first collection has no real job rows")
+    rows = {}
+    for j in jobs:
+        if not isinstance(j, dict) or str(j.get("run_attempt")) != "1":
+            raise Refuse("first collection has a job from another attempt")
+        name = j.get("name")
+        if name in rows:
+            raise Refuse("duplicate job in the first-collection attempt")
+        rows[name] = j
+    if set(rows) != js.upstream | js.skipped:
+        raise Refuse("first collection does not list the exact reviewed roles")
+    for name, j in rows.items():
+        if name in js.skipped:
+            if j.get("conclusion") != "skipped" or j.get("status") != "completed":
+                raise Refuse("a reviewed skipped job is not completed/skipped")
+            continue
+        if name == task.phase_job:
+            if j.get("conclusion") is not None or j.get("status") != "in_progress":
+                raise Refuse("inventory is not the sole in-progress checkpoint")
+            continue
+        if j.get("conclusion") != "success" or j.get("status") != "completed":
+            raise Refuse(f"a reviewed upstream job is not successful: {name}")
+    if js.write_job in rows or "platforms / macOS universal" in rows and \
+            rows["platforms / macOS universal"].get("conclusion") != "skipped":
+        raise Refuse("first collection ran a write job or a real Mac job")
+    # `task.job_set.verdicts` is the reviewed FUTURE final contract, not a
+    # claim that the current in_progress inventory already succeeded. The
+    # generated plan records this contract, never a self-reported success.
 
 
 def collect_first_inventory(s: Source, snapshot: dict, archives: list[Archive],
@@ -1602,9 +1704,11 @@ def collect_first_inventory(s: Source, snapshot: dict, archives: list[Archive],
     """
     if task is not INVENTORY_COLLECTION:
         raise Refuse("first inventory needs the reviewed collection task")
-    if s.plan_sha256 is not None or s.inventory_id or s.inventory_outer_sha256:
+    if s.plan_sha256 is not None or s.inventory_id or s.inventory_outer_sha256 \
+            or s.sums_sha256 or s.parity_sha256:
         raise Refuse("first collection must not carry a prior inventory receipt")
     validate_source(s, snapshot, task)
+    check_first_collection_jobs(snapshot, task)
     return _first_inventory_pass(s, snapshot, archives, parity_report,
                                  workdir=workdir, task=task)
 
