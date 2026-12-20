@@ -23,6 +23,38 @@ isolated offline test double exist.
 | `parity_evidence.py` | Std-lib-only inventory-side parity parser: six reviewed top-level digest fields, strict case equality and a bounded single-gzip `app/parts.txt` reader for the real Web module. |
 | `test_fork_release.py` | 41 behaviour tests of the pure logic. |
 | `test_github_api.py` | 40 adapter, receipt, streaming, three-checkpoint, publisher-final, parts.txt, persistence, write-boundary and rehearsal tests. |
+| `approval.py` | Pure, offline per-round approval judgement: one `necessary-condition-only` verdict from six trust slots, no socket, CLI, sender, credential or file access. |
+| `test_approval.py` | Offline std-lib-only tests of the approval judgement with synthetic data and the network blocked before import. |
+
+## Approval module: offline necessary condition only
+
+`approval.py` verifies ONE necessary condition for a later, separately reviewed
+state machine. It checks the fixed early challenge, pending snapshot, publisher
+facts, commitments, independently supplied GET returns, the appended review
+appendix and the stage observation; the writer stage additionally depends on
+the immutable FIRST successful review verdict and a success-output anchor
+independently sealed by the trusted caller from that fixed review job's real
+output. Stable verdict fields are recomputed from this round and compared
+through a canonical projection; seal order and explicit job timing relations
+are verified by event relations, with same-second boundaries allowed. The
+returned verdict is one digest-bound condition: no verdict authorises a write,
+grants a lease, or claims a release may be published. The atomic one-time
+lease, writer DAG dependency, pre-POST recheck, real write token, read-back and
+exclusive consumption all remain `requires` or external proofs.
+
+Replay and consumption boundary: the pure judgement is replayable — verifying
+the same inputs again returns the same digest and never consumes the verdict or
+proves external execution. It does not decide the reviewer, self-review policy
+or batch/attempt strategy, and it does not choose a handoff/environment
+strategy. Nothing here is wired into a workflow, enabled for production, or
+given any real write capability; no reviewer/approval choice is made here.
+
+Local offline test command (Python 3.11+, isolated mode, network blocked by
+the tests before import):
+
+```sh
+python -I -S -B -m unittest discover -s .github/fork-release -p "test_approval.py" -v
+```
 
 `READ_ENDPOINTS` has 18 GET entries and `WRITE_ENDPOINTS` exactly two POST
 entries: `POST /repos/{repo}/releases` (create draft) and
