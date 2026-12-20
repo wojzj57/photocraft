@@ -172,9 +172,20 @@ def inner_lite(version=V, head=F, tree=Y) -> bytes:
     blobs = {n: (b"\x00asm\x01\x00\x00\x00" + (n + "-bytes").encode())
              if n == "ag-psd-photocraft_bg.wasm" else (n + "-bytes").encode()
              for n in names + cli}
+    source = {"kind": "git", "commit": head, "tree": tree,
+              "recipeId": fr.LITE_RECIPE_ID,
+              "adaptedLockSha256": "3" * 64,
+              "adaptedSourceSha256": "4" * 64}
+    packager = {"version": fr.LITE_TOOL_VERSION,
+                "kitSha256": fr.LITE_KIT_SHA256,
+                "recipeSha256": fr.LITE_RECIPE_SHA256,
+                "adaptedLockSha256": "3" * 64,
+                "adaptedSourceSha256": "4" * 64,
+                "recipeId": fr.LITE_RECIPE_ID}
     blobs["manifest.json"] = json.dumps({
         "product": "photocraft-lite", "schema": 1, "interface": 1, "version": version,
-        "target": "wasm32-unknown-unknown", "source": {"commit": head, "tree": tree},
+        "target": "wasm32-unknown-unknown", "source": source,
+        "packager": packager,
         "limits": {"export": "flat PNG only", "gui": False, "import": "PSD bytes only",
                    "renderer": "CPU"},
         "cli": {"schema": 1, "version": version, "entry": "photocraft-lite.mjs",
@@ -271,7 +282,7 @@ class Base(unittest.TestCase):
                        "adaptedSourceSha256": "4" * 64},
             "packager": {"version": fr.LITE_TOOL_VERSION,
                           "kitSha256": fr.LITE_KIT_SHA256,
-                          "recipeSha256": "5" * 64,
+                          "recipeSha256": fr.LITE_RECIPE_SHA256,
                           "adaptedLockSha256": "3" * 64,
                           "adaptedSourceSha256": "4" * 64,
                           "recipeId": fr.LITE_RECIPE_ID},

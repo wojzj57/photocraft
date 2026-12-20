@@ -50,7 +50,26 @@ def zip_bytes(members: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
-def inner_lite(version, head, tree) -> bytes:
+def lite_facts(version, head, tree):
+    """The frozen source/packager facts shared by report and inner manifest.
+
+    Real verification.json and the inner manifest carry the SAME source and
+    packager objects; the kit/recipe digests are the reviewed compat.toml
+    values, never a self-reported external trust anchor.
+    """
+    locksha, sourcesha = "3" * 64, "4" * 64
+    source = {"kind": "git", "commit": head, "tree": tree,
+              "recipeId": fr.LITE_RECIPE_ID,
+              "adaptedLockSha256": locksha, "adaptedSourceSha256": sourcesha}
+    packager = {"version": fr.LITE_TOOL_VERSION,
+                "kitSha256": fr.LITE_KIT_SHA256,
+                "recipeSha256": fr.LITE_RECIPE_SHA256,
+                "adaptedLockSha256": locksha, "adaptedSourceSha256": sourcesha,
+                "recipeId": fr.LITE_RECIPE_ID}
+    return source, packager
+
+
+def inner_lite(version, head, tree, *, source=None, packager=None) -> bytes:
     """Synthetic 17-member CLI+WASM Lite ZIP (ba484022 contract, no real bytes).
 
     Four plain CLI members join the original 13 under the same root; the
@@ -69,9 +88,11 @@ def inner_lite(version, head, tree) -> bytes:
     blobs = {n: (b"\x00asm\x01\x00\x00\x00" + (n + "-bytes").encode())
              if n == "ag-psd-photocraft_bg.wasm" else (n + "-bytes").encode()
              for n in names + cli}
+    source, packager = lite_facts(version, head, tree)
     blobs["manifest.json"] = json.dumps({
         "product": "photocraft-lite", "schema": 1, "interface": 1, "version": version,
-        "target": "wasm32-unknown-unknown", "source": {"commit": head, "tree": tree},
+        "target": "wasm32-unknown-unknown", "source": source,
+        "packager": packager,
         "limits": {"export": "flat PNG only", "gui": False, "import": "PSD bytes only",
                    "renderer": "CPU"},
         "cli": {"schema": 1, "version": version, "entry": "photocraft-lite.mjs",
@@ -275,21 +296,13 @@ class Fixture:
         self.inner = fr._zip_members(z, root=f"photocraft-lite-{self.V}",
                                      subdirs=("licenses",))
         # Real verification.json shape: the packager is the TOOL (version
-        # 0.1.0, four digests + recipeId, NO packager.sha256); the product
-        # version is kept only at the top level / cliAcceptance / manifest.
-        locksha, sourcesha = "3" * 64, "4" * 64
+        # 0.1.0, four digests + recipeId, NO packager.sha256); source and
+        # packager objects are EXACTLY the same as the inner manifest's.
+        source, packager = lite_facts(self.V, self.F, self.Y)
         self.verification = {"schema": 1, "version": self.V, "head": self.F,
                              "tree": self.Y,
-                             "source": {"kind": "git", "commit": self.F, "tree": self.Y,
-                                        "recipeId": fr.LITE_RECIPE_ID,
-                                        "adaptedLockSha256": locksha,
-                                        "adaptedSourceSha256": sourcesha},
-                             "packager": {"version": fr.LITE_TOOL_VERSION,
-                                          "kitSha256": fr.LITE_KIT_SHA256,
-                                          "recipeSha256": "5" * 64,
-                                          "adaptedLockSha256": locksha,
-                                          "adaptedSourceSha256": sourcesha,
-                                          "recipeId": fr.LITE_RECIPE_ID},
+                             "source": source,
+                             "packager": packager,
                              "zip": {"sha256": zipsha, "bytes": len(z)},
                              "abi": {"interfaceVersion": 1, "engineVersion": 1,
                                      "hasLiteMarker": True},

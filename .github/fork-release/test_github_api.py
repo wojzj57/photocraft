@@ -2132,3 +2132,204 @@ class TestIssue26LiteSharedSemantics(ApiBase):
                 self.assertIn("REFUSED", a, name)
                 self.assertIn("REFUSED", b, name)
                 self.assertEqual(f.log.modifying(), [])
+
+
+class TestIssue26LiteR2Boundaries(ApiBase):
+    """Pre-read caps, exact report/manifest facts and explicit task/source."""
+
+    def _snap(self):
+        return ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs,
+                                 provenance=self.f.provenance)
+
+    def _lite_members(self):
+        return fr._zip_members(self.f.archive_bytes[self.f.LITE_ID])
+
+    def _rebuild(self, *, members=None):
+        blob = sim.zip_bytes(members if members is not None else self._lite_members())
+        a = next(x for x in self.f.artifacts_meta if x["id"] == self.f.LITE_ID)
+        a["digest"] = "sha256:" + hashlib.sha256(blob).hexdigest()
+        a["size_in_bytes"] = len(blob)
+        self.f.archive_bytes[self.f.LITE_ID] = blob
+        lo = dict(self.f.lite_outputs)
+        lo["artifact-digest"] = hashlib.sha256(blob).hexdigest()
+        return ga.build_snapshot(self.read, self.s, lite_outputs=lo,
+                                 provenance=self.f.provenance)
+
+    def test_declared_sizes_are_checked_before_any_member_read(self):
+        # Pure metadata gate: each individual cap and the cumulative cap.
+        base = {k: len(v) for k, v in self._lite_members().items()}
+        self.assertEqual(len(base), 4)
+        fr.check_lite_declared_sizes(base)
+        self.assertEqual(fr.lite_read_budgets(),
+                         {"zip": fr.LITE_INNER_BUDGET,
+                          "sidecar": fr.LITE_SIDECAR_BUDGET,
+                          "verification.json": fr.LITE_JSON_BUDGET,
+                          "ci-provenance.json": fr.LITE_JSON_BUDGET,
+                          "total": fr.LITE_REPORT_BUDGET})
+        for name, cap in (("verification.json", fr.LITE_JSON_BUDGET),
+                          ("ci-provenance.json", fr.LITE_JSON_BUDGET),
+                          (f"photocraft-lite-{self.s.version}.zip", fr.LITE_INNER_BUDGET),
+                          (f"photocraft-lite-{self.s.version}.zip.sha256",
+                           fr.LITE_SIDECAR_BUDGET)):
+            with self.subTest(over=name):
+                bad = dict(base); bad[name] = cap + 1
+                with self.assertRaises(fr.Refuse):
+                    fr.check_lite_declared_sizes(bad)
+        with self.assertRaises(fr.Refuse):
+            fr.check_lite_declared_sizes({**base, "extra.bin": 1})
+        with self.assertRaises(fr.Refuse):
+            fr.check_lite_declared_sizes({**base,
+                f"photocraft-lite-{self.s.version}.zip": fr.LITE_REPORT_BUDGET + 1})
+
+    def test_low_cap_refuses_before_streaming_and_leaves_no_scratch(self):
+        saved = (fr.LITE_INNER_BUDGET, fr.LITE_REPORT_BUDGET, fr.LITE_JSON_BUDGET)
+        reads, real = [], ga.stream_asset
+        def sentinel(*a, **k):
+            reads.append(a[1].name)
+            return real(*a, **k)
+        ga.stream_asset = sentinel
+        try:
+            fr.LITE_INNER_BUDGET, fr.LITE_REPORT_BUDGET, fr.LITE_JSON_BUDGET = \
+                1024, 4096, 512
+            snap = self._snap()
+            with tempfile.TemporaryDirectory() as td:
+                with self.assertRaisesRegex(ga.ApiRefuse,
+                                           "Lite declared-size check failed"):
+                    ga.build_handles(self.read, snap, self.s, workdir=Path(td))
+                self.assertEqual(reads, [])       # no decompression before refusal
+                self.assertEqual(list(Path(td).iterdir()), [])  # no leaked files
+        finally:
+            ga.stream_asset = real
+            fr.LITE_INNER_BUDGET, fr.LITE_REPORT_BUDGET, fr.LITE_JSON_BUDGET = saved
+        self.assertEqual(self.f.log.modifying(), [])
+
+    def test_packager_requires_real_tool_version_and_frozen_recipe(self):
+        f = sim.Fixture()
+        src, packager = sim.lite_facts(f.V, f.F, f.Y)
+        fr._check_packager(packager, src, version=f.V)
+        # Tool and product versions are independent: equality is allowed.
+        fr._check_packager(packager, src, version=fr.LITE_TOOL_VERSION)
+        for name, bad in (
+            ("missing tool version", {k: v for k, v in packager.items()
+                                     if k != "version"}),
+            ("product version as tool", {**packager, "version": f.V}),
+            ("forged recipe digest", {**packager, "recipeSha256": "0" * 64}),
+            ("forged kit digest", {**packager, "kitSha256": "0" * 64}),
+            ("self-reported sha256", {**packager, "sha256": "6" * 64}),
+        ):
+            with self.subTest(negative=name), self.assertRaises(fr.Refuse):
+                fr._check_packager(bad, src, version=f.V)
+        self.assertEqual(fr.LITE_RECIPE_SHA256,
+                         "0c7ff0d54573a8d9fe9e20b4a1d6eea3c3910fd5b631240971990882e57877d5")
+
+    def test_one_sided_report_or_manifest_replacement_refuses_both_paths(self):
+        # Report replaced on one side, with the other digest recomputed so the
+        # outer ZIP is self-consistent: both real call points must refuse.
+        for name in ("report source", "report packager", "manifest source",
+                     "manifest packager", "report version", "cli schema as bool"):
+            with self.subTest(negative=name):
+                f = sim.Fixture()
+                self.f, self.s, self.read = f, f.source(), ga.Client(
+                    f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+                got = dict(self._lite_members())
+                report = json.loads(got["verification.json"])
+                inner = fr._zip_members(got[f"photocraft-lite-{f.V}.zip"],
+                                        root=f"photocraft-lite-{f.V}",
+                                        subdirs=("licenses",))
+                manifest = json.loads(inner["manifest.json"])
+                if name == "report source":
+                    report["source"] = {**report["source"], "contentSha256": "0" * 64}
+                elif name == "report packager":
+                    report["packager"] = {**report["packager"], "recipeSha256": "0" * 64}
+                elif name == "manifest source":
+                    manifest["source"] = {**manifest["source"], "contentSha256": "0" * 64}
+                elif name == "manifest packager":
+                    manifest["packager"] = {**manifest["packager"], "recipeSha256": "0" * 64}
+                elif name == "report version":
+                    report["version"] = "0.24.6"
+                else:
+                    manifest["cli"] = {**manifest["cli"], "schema": True}
+                inner["manifest.json"] = json.dumps(manifest, sort_keys=True).encode()
+                inner["SHA256SUMS"] = "".join(
+                    f"{hashlib.sha256(b).hexdigest()}  {n}\n"
+                    for n, b in sorted(inner.items()) if n != "SHA256SUMS").encode()
+                root = f"photocraft-lite-{f.V}"
+                zb = sim.zip_bytes({root + "/" + n: b for n, b in inner.items()})
+                got[f"photocraft-lite-{f.V}.zip"] = zb
+                got[f"photocraft-lite-{f.V}.zip.sha256"] = (
+                    f"{hashlib.sha256(zb).hexdigest()}  "
+                    f"photocraft-lite-{f.V}.zip\n").encode()
+                got["verification.json"] = json.dumps(report).encode()
+                snap = self._rebuild(members=got)
+                lo = dict(f.lite_outputs)
+                lo["zip-sha256"] = hashlib.sha256(zb).hexdigest()
+                snap["lite_outputs"] = lo
+                with tempfile.TemporaryDirectory() as td:
+                    with self.assertRaises((fr.Refuse, ga.ApiRefuse)):
+                        fr.build_inventory(self.s, snap, self.f.archives(snap),
+                                           parity_report=self.f.parity_copy(),
+                                           workdir=Path(td))
+                    with self.assertRaises(ga.ApiRefuse):
+                        ga.build_handles(self.read, snap, self.s, workdir=Path(td))
+                self.assertEqual(f.log.modifying(), [])
+
+    def test_explicit_task_and_required_provenance_source_tree(self):
+        snap, got = self._snap(), self._lite_members()
+        # The shared verifier takes an explicit reviewed task; a different
+        # task is not swallowed or silently downgraded to the historical one.
+        fr.verify_lite_report(self.s, got, self.f.lite_outputs, snap,
+                              task=fr.COMPLETED_RUN_TASK)
+        for task in (fr.PUBLISHER_FINAL, fr.SAME_RUN_DRAFT):
+            with self.subTest(task=task.job_set.label), self.assertRaises(fr.Refuse):
+                fr.verify_lite_report(self.s, got, self.f.lite_outputs, snap,
+                                      task=task)
+        # lite.yml records source-tree explicitly; its absence must refuse.
+        prov = json.loads(got["ci-provenance.json"])
+        self.assertEqual(prov["source-tree"], self.s.tree_sha)
+        for name, change in (("missing", None), ("wrong", "f" * 40),
+                             ("boolean", True)):
+            with self.subTest(provenance=name):
+                p = dict(prov)
+                if change is None:
+                    p.pop("source-tree")
+                else:
+                    p["source-tree"] = change
+                bad = dict(got)
+                bad["ci-provenance.json"] = json.dumps(p).encode()
+                with self.assertRaises(fr.Refuse):
+                    fr.verify_lite_report(self.s, bad, self.f.lite_outputs, snap)
+
+    def test_real_three_files_pass_static_product_checks_as_data_only(self):
+        path = Path("D:/PhotoCraft/integration-reports/photocraft-lite-20261220.zip")
+        if not path.is_file():
+            self.skipTest("read-only local delivery archive not present")
+        base = ("candidate-evidence/lite-distribution-26/lite-one-pr-20261218/"
+                "winpath-check-514f1d30/out/")
+        with zipfile.ZipFile(path) as z:
+            report = json.loads(z.read(base + "verification.json"))
+            zb = z.read(base + "photocraft-lite-0.24.6.zip")
+            sb = z.read(base + "photocraft-lite-0.24.6.zip.sha256")
+        inner = fr._zip_members(zb, root="photocraft-lite-0.24.6",
+                                subdirs=("licenses",))
+        manifest = json.loads(inner["manifest.json"])
+        fr.check_lite_declared_sizes({
+            "photocraft-lite-0.24.6.zip": len(zb),
+            "photocraft-lite-0.24.6.zip.sha256": len(sb),
+            "verification.json": 47211, "ci-provenance.json": 1})
+        fr._check_packager(report["packager"], report["source"],
+                           version=report["version"])
+        fr._check_cli_acceptance(report, inner, report["version"])
+        fr._check_named_checks(report["verification"]["checks"],
+                               fr.LITE_WASM_CHECK_NAMES, "wasm")
+        self.assertEqual(manifest["source"], report["source"])
+        self.assertEqual(manifest["packager"], report["packager"])
+        self.assertEqual(manifest["packager"]["recipeSha256"], fr.LITE_RECIPE_SHA256)
+        self.assertEqual(manifest["cli"], {
+            "schema": 1, "version": "0.24.6", "entry": "photocraft-lite.mjs",
+            "requires": {"node": ">=22"},
+            "commands": ["render", "text-bounds"]})
+        self.assertIs(type(report["abi"]["interfaceVersion"]), int)
+        self.assertIs(type(report["abi"]["engineVersion"]), int)
+        # External source / old version are still excluded as a candidate.
+        self.assertNotEqual(report["source"]["commit"], self.s.source_sha)
+        self.assertNotEqual(report["version"], self.s.version)

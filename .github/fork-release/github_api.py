@@ -1006,7 +1006,23 @@ def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
     handles = {}
     for name in sorted(wanted):
         path, digest = download_archive(client, snapshot, s, name, workdir=workdir)
-        members = outer_members(path)
+        # Lite: check the central directory's DECLARED uncompressed sizes
+        # BEFORE outer_members decompresses anything. Other carriers keep
+        # their existing bounded budget (8 GiB) and one download per ID.
+        declared = None
+        if name == lite_name:
+            try:
+                with zipfile.ZipFile(path, "r") as zf:
+                    declared = {i.filename: i.file_size for i in zf.infolist()}
+                fr.check_lite_declared_sizes(declared)
+            except (ApiRefuse, fr.Refuse, OSError, ValueError,
+                    zipfile.BadZipFile) as e:
+                path.unlink(missing_ok=True)
+                raise ApiRefuse("Lite declared-size check failed: "
+                                + redact(str(e), client._secrets())) from None
+            members = outer_members(path, max_uncompressed=fr.LITE_REPORT_BUDGET)
+        else:
+            members = outer_members(path)
         a = metas[name][0]
         wr = a["workflow_run"]
         if digest != str(a["digest"]).removeprefix("sha256:") \
@@ -1023,44 +1039,59 @@ def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
             raise ApiRefuse(f"artifact {name}: exact flat member set mismatch")
         if name == lite_name:
             # The SAME bounded semantic verifier as the in-memory inventory
-            # pass. Only the four already-verified flat members of this one
-            # carrier are read, never the whole 4 GB matrix; the report, the
-            # 17-member product ZIP, packager/tool identity, manifest, CLI
-            # fingerprints, provenance and source are all checked before any
-            # handle from this carrier is accepted. No extra download.
-            got = {}
+            # pass. Each of the four members is streamed ONCE to an exclusive
+            # scratch file and read ONCE; the two publishable members are
+            # later adopted as handles by rename, never written or read again.
+            # A failure removes every scratch file, so no temporary evidence
+            # leaks from a refused Lite semantic check.
+            got, scratch = {}, {}
             try:
                 with zipfile.ZipFile(path, "r") as zf:
                     for info in zf.infolist():
-                        size, sha = stream_asset(zf, info,
-                                                 workdir / (str(a["id"]) + "-semantic-" +
-                                                            info.filename))
-                        if size != members[info.filename][0] \
+                        dest = workdir / (str(a["id"]) + "-semantic-" + info.filename)
+                        size, sha = stream_asset(zf, info, dest)
+                        if size != declared[info.filename] \
+                                or size != members[info.filename][0] \
                                 or sha != members[info.filename][1]:
                             raise ApiRefuse("semantic member differs from its hash")
-                        got[info.filename] = (workdir / (str(a["id"]) + "-semantic-" +
-                                                          info.filename)).read_bytes()
-                fr.verify_lite_report(s, got, snapshot["lite_outputs"], snapshot)
+                        scratch[info.filename] = dest
+                        got[info.filename] = dest.read_bytes()
+                fr.verify_lite_report(s, got, snapshot["lite_outputs"], snapshot,
+                                      task=fr.COMPLETED_RUN_TASK,
+                                      declared_sizes=declared)
             except (ApiRefuse, fr.Refuse, OSError, ValueError) as e:
+                for f in scratch.values():
+                    f.unlink(missing_ok=True)
                 raise ApiRefuse(f"Lite semantic check failed: "
                                 + redact(str(e), client._secrets())) from None
-            finally:
-                for key in got:
-                    (workdir / (str(a["id"]) + "-semantic-" + key)).unlink(
-                        missing_ok=True)
-        with zipfile.ZipFile(path, "r") as zf:
-            for info in zf.infolist():
-                key = info.filename
-                if name in groups or key in (
-                        f"photocraft-lite-{s.version}.zip",
-                        f"photocraft-lite-{s.version}.zip.sha256"):
+            # Success: adopt the two publishable members as handles by rename
+            # (no second write/read), and drop the two report/provenance files.
+            for key, f in scratch.items():
+                if key in (f"photocraft-lite-{s.version}.zip",
+                           f"photocraft-lite-{s.version}.zip.sha256"):
                     dest = workdir / (str(a["id"]) + "-" + key)
-                    size, sha = stream_asset(zf, info, dest)
-                    if size != members[key][0] or sha != members[key][1]:
-                        raise ApiRefuse(f"streamed member differs from its hash: {key}")
+                    if dest.exists():
+                        raise ApiRefuse(f"asset destination already exists: {key}")
+                    f.rename(dest)
+                    size, sha = members[key]
                     if key in handles:
                         raise ApiRefuse(f"asset streamed twice: {key}")
                     handles[key] = AssetHandle(key, dest, size, sha)
+                else:
+                    f.unlink(missing_ok=True)
+            scratch.clear()
+        if name != lite_name:
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    key = info.filename
+                    if name in groups:
+                        dest = workdir / (str(a["id"]) + "-" + key)
+                        size, sha = stream_asset(zf, info, dest)
+                        if size != members[key][0] or sha != members[key][1]:
+                            raise ApiRefuse(f"streamed member differs from its hash: {key}")
+                        if key in handles:
+                            raise ApiRefuse(f"asset streamed twice: {key}")
+                        handles[key] = AssetHandle(key, dest, size, sha)
         path.unlink()   # the outer ZIP is no longer needed; only verified files stay
     if tuple(sorted(handles)) != tuple(sorted(set(
             fr.expected_asset_names(s.version)) - {fr.SHA256SUMS_NAME})):

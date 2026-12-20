@@ -341,10 +341,14 @@ LITE_PACKAGER_DIGEST_KEYS = ("kitSha256", "recipeSha256",
 LITE_TOOL_VERSION = "0.1.0"
 LITE_RECIPE_ID = "io-bytes-v1"
 LITE_KIT_SHA256 = "e417c5ad6776dbcdf3120939f6d6a52e120f83bfda821001b18c3aac15b5c90a"
+# Reviewed from packaging/lite/compat.toml (recipeSha256), NOT from a report.
+LITE_RECIPE_SHA256 = "0c7ff0d54573a8d9fe9e20b4a1d6eea3c3910fd5b631240971990882e57877d5"
 # Bounded read of ONE Lite artifact's four flat members: the real product ZIP
-# is ~9 MiB; this cap keeps JSON/ZIP/decompression work strictly bounded.
+# is ~9 MiB; these caps are checked BEFORE any member is decompressed or read.
 LITE_REPORT_BUDGET = 64 * 1024 * 1024
 LITE_INNER_BUDGET = 64 * 1024 * 1024
+LITE_JSON_BUDGET = 1024 * 1024
+LITE_SIDECAR_BUDGET = 1024
 
 
 def _check_named_checks(checks, want: frozenset, label: str) -> None:
@@ -361,31 +365,32 @@ def _check_named_checks(checks, want: frozenset, label: str) -> None:
 
 
 def _check_packager(packager, source: dict, *, version: str) -> None:
-    """Bound tool identity: independent tool version, four digests, recipeId.
+    """Bound tool identity: exact tool version, four digests, recipeId.
 
     Real verification.json's packager.version is the TOOL version (0.1.0),
-    NOT the product version, and it has no packager.sha256. The four digests
-    must also equal the report's own source record and the frozen kit digest,
-    so a self-consistent forged packager cannot stand alone.
+    NOT the product version, and it has no packager.sha256. The kit and
+    recipe digests are frozen reviewed values from compat.toml, never a
+    report's self-reported digest as an external trust anchor; the two
+    adapted digests must also equal the report's own source record.
     """
     if not isinstance(packager, dict) or "sha256" in packager \
-            or "version" in packager and packager["version"] != LITE_TOOL_VERSION \
-            or not isinstance(packager.get("recipeId"), str) \
-            or packager["recipeId"] != LITE_RECIPE_ID:
+            or packager.get("version") != LITE_TOOL_VERSION \
+            or packager.get("recipeId") != LITE_RECIPE_ID:
         raise Refuse("verification.json has no bound packager tool identity")
     for key in LITE_PACKAGER_DIGEST_KEYS:
         val = packager.get(key)
         if not isinstance(val, str) or not SHA256_RE.fullmatch(val):
             raise Refuse(f"verification.json packager.{key} is not a bare SHA256")
-    if packager["kitSha256"] != LITE_KIT_SHA256:
-        raise Refuse("verification.json packager kit digest differs from the frozen kit")
+    if packager["kitSha256"] != LITE_KIT_SHA256 \
+            or packager["recipeSha256"] != LITE_RECIPE_SHA256:
+        raise Refuse("verification.json packager kit/recipe digest differs from compat.toml")
     if not isinstance(source, dict) or source.get("recipeId") != LITE_RECIPE_ID \
             or source.get("adaptedLockSha256") != packager["adaptedLockSha256"] \
             or source.get("adaptedSourceSha256") != packager["adaptedSourceSha256"]:
         raise Refuse("verification.json packager/source digests do not correspond")
-    # The tool version is independent: it need not equal the product version,
-    # and the product version is never pinned to one frozen value here.
-    if version == LITE_TOOL_VERSION or not isinstance(version, str):
+    # Tool and product versions are independently verified facts; equality is
+    # NOT required (and no product version is pinned to one frozen value).
+    if not isinstance(version, str) or not version:
         raise Refuse("product version is not an independent reviewed value")
 
 
@@ -1126,8 +1131,12 @@ def _zip_members(data: bytes, max_uncompressed: int = 8 * 1024**3,
         raise Refuse(f"invalid Actions archive: {e}") from e
 
 
-def validate_archive(a: Archive, s: Source) -> dict[str, bytes]:
-    """Check REST metadata plus actual outer bytes, return the flat member map."""
+def validate_archive(a: Archive, s: Source, *, lite: bool = False) -> dict[str, bytes]:
+    """Check REST metadata plus actual outer bytes, return the flat member map.
+
+    Lite carriers check the outer ZIP's DECLARED uncompressed sizes before
+    decompression, so no multi-GiB member is ever expanded into memory.
+    """
     _check_decimal(a.artifact_id)
     _check_sha256(a.digest)
     if a.expired is not False or not a.expires_at or a.size_in_bytes <= 0 \
@@ -1140,6 +1149,11 @@ def validate_archive(a: Archive, s: Source) -> dict[str, bytes]:
             or str(wr.get("repository_id")) != s.repository_id \
             or str(wr.get("head_repository_id")) != s.repository_id:
         raise Refuse(f"artifact {a.name}: cross-run, cross-commit or wrong-repository metadata")
+    if lite:
+        with zipfile.ZipFile(io.BytesIO(a.data), "r") as zf:
+            check_lite_declared_sizes({i.filename: i.file_size
+                                       for i in zf.infolist()})
+        return _zip_members(a.data, max_uncompressed=LITE_REPORT_BUDGET)
     return _zip_members(a.data)
 
 
@@ -1156,25 +1170,75 @@ def _parity_zip_path(blob: bytes, name: str, workdir: Path) -> Path:
     return path
 
 
-def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict) -> dict:
+def lite_read_budgets() -> dict:
+    """The declared, Lite-specific pre-read caps for the four flat members."""
+    return {
+        "zip": LITE_INNER_BUDGET, "sidecar": LITE_SIDECAR_BUDGET,
+        "verification.json": LITE_JSON_BUDGET,
+        "ci-provenance.json": LITE_JSON_BUDGET,
+        "total": LITE_REPORT_BUDGET,
+    }
+
+
+def check_lite_declared_sizes(sizes: dict) -> None:
+    """Reject BEFORE decompressing/reading: declared sizes and cumulative cap.
+
+    `sizes` is the outer archive's central-directory (name -> uncompressed
+    size) already read as metadata by the caller. A sidecar, each JSON and
+    the product ZIP have their own cap; their sum may never exceed the total.
+    """
+    if not isinstance(sizes, dict) or len(sizes) != 4:
+        raise Refuse("Lite artifact does not have exactly four declared members")
+    zip_name = None
+    for name, size in sizes.items():
+        if not isinstance(name, str) or type(size) is not int or size <= 0:
+            raise Refuse("Lite member has no positive integer declared size")
+        if name.endswith(".zip"):
+            if zip_name is not None or size > LITE_INNER_BUDGET:
+                raise Refuse("Lite product ZIP exceeds its declared budget")
+            zip_name = name
+        elif name.endswith(".zip.sha256"):
+            if size > LITE_SIDECAR_BUDGET:
+                raise Refuse("Lite sidecar exceeds its declared budget")
+        elif name in ("verification.json", "ci-provenance.json"):
+            if size > LITE_JSON_BUDGET:
+                raise Refuse("Lite report or provenance JSON exceeds its declared budget")
+        else:
+            raise Refuse("unlisted Lite artifact member in declared sizes")
+    if zip_name is None or (zip_name + ".sha256") not in sizes \
+            or sum(sizes.values()) > LITE_REPORT_BUDGET:
+        raise Refuse("Lite artifact declared members or total exceed the reviewed budget")
+
+
+def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict,
+                       *, task: TaskContext = COMPLETED_RUN_TASK,
+                       declared_sizes: dict | None = None) -> dict:
     """Bounded, shared semantic check of ONE already-verified Lite artifact.
 
     Both the in-memory `build_inventory` pass and the streaming `build_handles`
-    path call THIS function. Only the four flat members of an outer archive
-    whose REST digest/size were already verified are read; no downloaded
+    path call THIS function. `declared_sizes` (central-directory metadata)
+    MUST be checked before any member is decompressed or read; no downloaded
     content is executed. Returns the two publishable byte assets; a failed
     check raises Refuse, so no valid handles or inventory can be delivered.
+    Product content checks are kept separate from the independent provenance /
+    source task check, which uses an explicit reviewed fixed task context.
     """
+    if declared_sizes is None:
+        declared_sizes = {k: len(v) for k, v in got.items()}
+    check_lite_declared_sizes(declared_sizes)
     if len(got) != 4 or any(not isinstance(v, bytes) for v in got.values()) \
+            or set(got) != set(declared_sizes) \
+            or any(len(v) != declared_sizes[k] for k, v in got.items()) \
             or sum(len(v) for v in got.values()) > LITE_REPORT_BUDGET:
         raise Refuse("Lite artifact members are not a bounded byte map")
     zip_name = f"photocraft-lite-{s.version}.zip"
     sidecar_name = zip_name + ".sha256"
     if set(got) != {zip_name, sidecar_name, "ci-provenance.json", "verification.json"}:
         raise Refuse("Lite artifact does not have exactly the four reviewed files")
-    if len(got["verification.json"]) > 1024 * 1024 \
-            or len(got["ci-provenance.json"]) > 1024 * 1024:
-        raise Refuse("Lite report or provenance JSON exceeds its bounded size")
+    if len(got["verification.json"]) > LITE_JSON_BUDGET \
+            or len(got["ci-provenance.json"]) > LITE_JSON_BUDGET \
+            or len(got[sidecar_name]) > LITE_SIDECAR_BUDGET:
+        raise Refuse("Lite report, provenance or sidecar exceeds its bounded size")
     zip_bytes = got[zip_name]
     if len(zip_bytes) > LITE_INNER_BUDGET:
         raise Refuse("Lite product ZIP exceeds its bounded size")
@@ -1215,10 +1279,6 @@ def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict) -> dict:
     # The TOOL version (0.1.0) is independent of the product version, and the
     # real packager record has four digests + recipeId, never packager.sha256.
     _check_packager(verification.get("packager"), src, version=s.version)
-    # Compare provenance.source-tree (an integration fact) to Y.
-    prov_tree = (snapshot.get("provenance") or {}).get("source-tree", s.tree_sha)
-    if prov_tree != s.tree_sha:
-        raise Refuse("ci-provenance source-tree differs from Y")
     zrec = verification.get("zip")
     if not isinstance(zrec, dict) or zrec.get("sha256") != lo["zip-sha256"] \
             or zrec.get("bytes") != len(zip_bytes):
@@ -1301,8 +1361,34 @@ def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict) -> dict:
             or limits.get("renderer") != "CPU" or limits.get("export") != "flat PNG only" \
             or limits.get("import") != "PSD bytes only":
         raise Refuse("inner Lite manifest limits differ from the reviewed contract")
+    # The manifest's source, packager, cli, version, schema, interface and
+    # ABI facts must equal the report's own facts FIELD BY FIELD. A report or
+    # manifest replaced on one side, with the other side's digests recomputed,
+    # must not become a self-consistent pass; strict types reject True as 1.
+    for key in ("source", "packager"):
+        if manifest.get(key) != verification.get(key):
+            raise Refuse(f"inner Lite manifest {key} differs from the report")
+    if type(manifest.get("schema")) is not int or manifest["schema"] != 1 \
+            or type(manifest.get("interface")) is not int or manifest["interface"] != 1 \
+            or manifest.get("version") != verification.get("version") \
+            or verification.get("version") != s.version:
+        raise Refuse("inner Lite manifest schema/interface/version differs from the report")
+    if type(abi.get("interfaceVersion")) is not int or abi["interfaceVersion"] != 1 \
+            or type(abi.get("engineVersion")) is not int or abi["engineVersion"] != 1 \
+            or manifest["interface"] != abi["interfaceVersion"]:
+        raise Refuse("Lite ABI integer versions do not match the manifest interface")
+    if cli != {
+            "schema": 1, "version": s.version, "entry": "photocraft-lite.mjs",
+            "requires": {"node": ">=22"}, "commands": ["render", "text-bounds"]}:
+        raise Refuse("inner Lite manifest cli record is not the exact frozen contract")
+    if type(cli["schema"]) is not int:
+        raise Refuse("inner Lite manifest cli schema is not a real integer")
+    # Independent provenance/source check with an EXPLICIT reviewed task. No
+    # implicit historical default, no swallowed refusal, no fallback.
     provenance = _json(got["ci-provenance.json"].decode("utf-8"))
-    validate_source(s, {**snapshot, "provenance": provenance})
+    if provenance.get("source-tree") != s.tree_sha:
+        raise Refuse("ci-provenance source-tree is absent or differs from Y")
+    validate_source(s, {**snapshot, "provenance": provenance}, task)
     return {zip_name: zip_bytes, sidecar_name: sidecar}
 
 
@@ -1367,10 +1453,12 @@ def build_inventory(s: Source, snapshot: dict, archives: list[Archive],
                              "members": sorted(members)})
 
     # Lite: the SAME bounded semantic verifier used by the streaming path.
+    # Declared sizes are checked before decompression; the caller's own
+    # reviewed task is passed explicitly (no hidden historical default).
     a = by_name[lite_name]
-    got = validate_archive(a, s)
+    got = validate_archive(a, s, lite=True)
     lo = snapshot["lite_outputs"]
-    assets.update(verify_lite_report(s, got, lo, snapshot))
+    assets.update(verify_lite_report(s, got, lo, snapshot, task=COMPLETED_RUN_TASK))
     archive_rows.append({"role": "lite", "artifact-id": a.artifact_id, "name": a.name,
                          "bytes": a.size_in_bytes, "sha256": a.digest,
                          "expires_at": a.expires_at, "members": sorted(got),
