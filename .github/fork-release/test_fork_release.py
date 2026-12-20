@@ -61,9 +61,10 @@ def cli_acceptance(version, inner):
     locally built sample, never from a real product ZIP or a real attachment.
     The adapter's `_check_cli_acceptance` remains the production check.
     """
-    checks = [{"name": f"check-{i}", "pass": True} for i in range(32)]
-    cases = [{"label": f"case-{i}", "category": "usage", "exit": 1}
-             for i in range(15)]
+    checks = [{"name": n, "pass": True}
+              for n in sorted(fr.LITE_CLI_CHECK_NAMES)]
+    cases = [{"label": label, "category": category, "exit": exit}
+             for label, category, exit in sorted(fr.LITE_CLI_CASES)]
     return {"schema": 1, "version": version,
             "wasmSha256": hashlib.sha256(inner["ag-psd-photocraft_bg.wasm"]).hexdigest(),
             "packageJsonSha256": hashlib.sha256(inner["package.json"]).hexdigest(),
@@ -264,8 +265,16 @@ class Base(unittest.TestCase):
                                      subdirs=("licenses",))
         self.verification = {
             "schema": 1, "version": V, "head": F, "tree": Y,
-            "source": {"kind": "git", "commit": F, "tree": Y},
-            "packager": {"version": V, "sha256": "6" * 64},
+            "source": {"kind": "git", "commit": F, "tree": Y,
+                       "recipeId": fr.LITE_RECIPE_ID,
+                       "adaptedLockSha256": "3" * 64,
+                       "adaptedSourceSha256": "4" * 64},
+            "packager": {"version": fr.LITE_TOOL_VERSION,
+                          "kitSha256": fr.LITE_KIT_SHA256,
+                          "recipeSha256": "5" * 64,
+                          "adaptedLockSha256": "3" * 64,
+                          "adaptedSourceSha256": "4" * 64,
+                          "recipeId": fr.LITE_RECIPE_ID},
             "zip": {"sha256": real_zip_sha, "bytes": len(zip_blob)},
             "abi": {"interfaceVersion": 1, "engineVersion": 1,
                     "hasLiteMarker": True},
@@ -273,8 +282,10 @@ class Base(unittest.TestCase):
                 self.inner["ag-psd-photocraft_bg.wasm"]).hexdigest(),
                 "bytes": len(self.inner["ag-psd-photocraft_bg.wasm"])},
             "verification": {
-                "summary": {"total": 7, "passed": 7, "failed": 0},
-                "checks": [{"pass": True, "name": f"case-{i}"} for i in range(7)],
+                "summary": {"total": len(fr.LITE_WASM_CHECK_NAMES),
+                            "passed": len(fr.LITE_WASM_CHECK_NAMES), "failed": 0},
+                "checks": [{"pass": True, "name": n} for n in
+                           sorted(fr.LITE_WASM_CHECK_NAMES)],
                 "errors": [],
             },
             "cliAcceptance": cli_acceptance(V, self.inner),
@@ -687,7 +698,9 @@ class TestArchiveGroups(Base):
             v["verification"] = {**v["verification"], **changes}
             return with_lite(**{"verification.json": json.dumps(v).encode()})
         with self.assertRaises(fr.Refuse):
-            with_inner_report(summary={"total": 7, "passed": 6, "failed": 1})
+            with_inner_report(summary={"total": len(fr.LITE_WASM_CHECK_NAMES),
+                                  "passed": len(fr.LITE_WASM_CHECK_NAMES) - 1,
+                                  "failed": 1})
         with self.assertRaises(fr.Refuse):
             with_inner_report(checks=[{"pass": 1}])
         with self.assertRaises(fr.Refuse):

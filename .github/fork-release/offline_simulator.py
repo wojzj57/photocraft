@@ -92,16 +92,18 @@ def inner_lite(version, head, tree) -> bytes:
 
 
 def cli_acceptance(version, inner):
-    """Synthetic cliAcceptance record bound to the 17-member sample's own bytes.
+    """Synthetic cliAcceptance bound to the 17-member sample's own bytes.
 
-    Shape only: the ba484022 CLI contract's 32 checks and 15 negative cases
-    are read-only static data here; the five digests are computed from this
-    locally built sample, never from a real product ZIP or a real attachment.
-    The adapter's `_check_cli_acceptance` remains the production check.
+    The exact 32 check names, 15 (label, category, exit) negative cases and
+    summary come from the FROZEN contract in fork_release; the five digests
+    are computed from this locally built sample, never from a real product ZIP
+    or attachment. The adapter's `_check_cli_acceptance` is the production
+    check; this only builds a shape-correct offline fixture.
     """
-    checks = [{"name": f"check-{i}", "pass": True} for i in range(32)]
-    cases = [{"label": f"case-{i}", "category": "usage", "exit": 1}
-             for i in range(15)]
+    checks = [{"name": n, "pass": True}
+              for n in sorted(fr.LITE_CLI_CHECK_NAMES)]
+    cases = [{"label": label, "category": category, "exit": exit}
+             for label, category, exit in sorted(fr.LITE_CLI_CASES)]
     return {"schema": 1, "version": version,
             "wasmSha256": hashlib.sha256(inner["ag-psd-photocraft_bg.wasm"]).hexdigest(),
             "packageJsonSha256": hashlib.sha256(inner["package.json"]).hexdigest(),
@@ -272,10 +274,22 @@ class Fixture:
         self.assets[f"photocraft-lite-{self.V}.zip.sha256"] = sidecar
         self.inner = fr._zip_members(z, root=f"photocraft-lite-{self.V}",
                                      subdirs=("licenses",))
+        # Real verification.json shape: the packager is the TOOL (version
+        # 0.1.0, four digests + recipeId, NO packager.sha256); the product
+        # version is kept only at the top level / cliAcceptance / manifest.
+        locksha, sourcesha = "3" * 64, "4" * 64
         self.verification = {"schema": 1, "version": self.V, "head": self.F,
                              "tree": self.Y,
-                             "source": {"kind": "git", "commit": self.F, "tree": self.Y},
-                             "packager": {"version": self.V, "sha256": "6" * 64},
+                             "source": {"kind": "git", "commit": self.F, "tree": self.Y,
+                                        "recipeId": fr.LITE_RECIPE_ID,
+                                        "adaptedLockSha256": locksha,
+                                        "adaptedSourceSha256": sourcesha},
+                             "packager": {"version": fr.LITE_TOOL_VERSION,
+                                          "kitSha256": fr.LITE_KIT_SHA256,
+                                          "recipeSha256": "5" * 64,
+                                          "adaptedLockSha256": locksha,
+                                          "adaptedSourceSha256": sourcesha,
+                                          "recipeId": fr.LITE_RECIPE_ID},
                              "zip": {"sha256": zipsha, "bytes": len(z)},
                              "abi": {"interfaceVersion": 1, "engineVersion": 1,
                                      "hasLiteMarker": True},
@@ -283,9 +297,11 @@ class Fixture:
                                  self.inner["ag-psd-photocraft_bg.wasm"]).hexdigest(),
                                  "bytes": len(self.inner["ag-psd-photocraft_bg.wasm"])},
                              "verification": {
-                                 "summary": {"total": 7, "passed": 7, "failed": 0},
-                                 "checks": [{"pass": True, "name": f"case-{i}"}
-                                            for i in range(7)],
+                                 "summary": {"total": len(fr.LITE_WASM_CHECK_NAMES),
+                                             "passed": len(fr.LITE_WASM_CHECK_NAMES),
+                                             "failed": 0},
+                                 "checks": [{"pass": True, "name": n} for n in
+                                            sorted(fr.LITE_WASM_CHECK_NAMES)],
                                  "errors": []},
                              "cliAcceptance": cli_acceptance(self.V, self.inner)}
         self.provenance = {

@@ -1021,6 +1021,33 @@ def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
             {"parity.json"} if name == par_name else {"plan.json", "SHA256SUMS.txt"})
         if set(members) != expect:
             raise ApiRefuse(f"artifact {name}: exact flat member set mismatch")
+        if name == lite_name:
+            # The SAME bounded semantic verifier as the in-memory inventory
+            # pass. Only the four already-verified flat members of this one
+            # carrier are read, never the whole 4 GB matrix; the report, the
+            # 17-member product ZIP, packager/tool identity, manifest, CLI
+            # fingerprints, provenance and source are all checked before any
+            # handle from this carrier is accepted. No extra download.
+            got = {}
+            try:
+                with zipfile.ZipFile(path, "r") as zf:
+                    for info in zf.infolist():
+                        size, sha = stream_asset(zf, info,
+                                                 workdir / (str(a["id"]) + "-semantic-" +
+                                                            info.filename))
+                        if size != members[info.filename][0] \
+                                or sha != members[info.filename][1]:
+                            raise ApiRefuse("semantic member differs from its hash")
+                        got[info.filename] = (workdir / (str(a["id"]) + "-semantic-" +
+                                                          info.filename)).read_bytes()
+                fr.verify_lite_report(s, got, snapshot["lite_outputs"], snapshot)
+            except (ApiRefuse, fr.Refuse, OSError, ValueError) as e:
+                raise ApiRefuse(f"Lite semantic check failed: "
+                                + redact(str(e), client._secrets())) from None
+            finally:
+                for key in got:
+                    (workdir / (str(a["id"]) + "-semantic-" + key)).unlink(
+                        missing_ok=True)
         with zipfile.ZipFile(path, "r") as zf:
             for info in zf.infolist():
                 key = info.filename

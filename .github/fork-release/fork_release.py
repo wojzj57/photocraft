@@ -255,6 +255,140 @@ def _check_decimal(v) -> None:
         raise Refuse(f"invalid canonical decimal ID: {v!r}")
 
 
+# WIRING-26 §4 / §6.3: frozen Lite acceptance contract. The 49 WASM checks,
+# 32 CLI checks and 15 negative cases are exact, unique names/labels from the
+# reviewed packaging/lite/cli/contract.json and verify.mjs names. They are
+# static reviewed data, NEVER read from a candidate artifact or untrusted
+# source at runtime; an exact-set comparison prevents a shortened, duplicated
+# or same-count-substituted self-consistent report.
+LITE_WASM_CHECK_NAMES = frozenset({
+    "generated glue and both type files exist",
+    "glue imports the expected _bg.wasm namespace",
+    "final module has the Lite marker export",
+    "final module has only the three allowed imports",
+    "generated glue initSync succeeds", "interface_version() === 1",
+    "generated glue async default init succeeds", "Engine.version() === 1",
+    "built-in font set (Inter, unknown families)",
+    "register_font(Inter-Regular.ttf) returns non-empty families",
+    "register_font(Inter-Medium.ttf) returns non-empty families",
+    "register_font(Inter-SemiBold.ttf) returns non-empty families",
+    "register_font(JetBrainsMono-Regular.ttf) returns non-empty families",
+    "a second Engine has its own built-in set",
+    "non-built-in font probe registered on one Engine only",
+    "ordinary import error on the registered Engine is reported",
+    "font isolation survives an ordinary error",
+    "local legal sample fixtures available",
+    "blue is blue-dominant and red is red-dominant, RGBA differ",
+    "OLD vs NEW text redraw changes pixels",
+    "damaged input rejected by both entry points: truncated 11 bytes",
+    "damaged input rejected by both entry points: truncated 7 bytes",
+    "damaged input rejected by both entry points: truncated 6 bytes",
+    "damaged input rejected by both entry points: PNG magic",
+    "damaged input rejected by both entry points: garbage 8 bytes",
+    "damaged input rejected by both entry points: empty input",
+    "Engine reusable after ordinary errors", "disable() rejects further work",
+    *("render_png(%s) PNG bytes identical to reference" % n
+      for n in PARITY_CASE_NAMES),
+    *("render_png(%s) decoded RGBA identical to reference" % n
+      for n in PARITY_CASE_NAMES),
+    *("text_bounds(%s) JSON version 1" % n for n in PARITY_CASE_NAMES),
+})
+
+LITE_CLI_CHECK_NAMES = frozenset({
+    "--version prints the product version", "--help documents all public commands",
+    "text-bounds prints Engine JSON from any cwd",
+    "text-bounds accepts a repeatable --font", "text-bounds accepts repeated --font",
+    "render writes the PNG from any cwd", "render refuses an existing output",
+    "render refuses input == output", "render accepts repeated --font",
+    "platform launcher runs the CLI from another cwd",
+    "platform launcher forwards a nonzero exit",
+    "negative no arguments reports usage", "negative unknown command reports usage",
+    "negative unknown option reports usage", "negative missing -o reports usage",
+    "negative trailing -o reports usage", "negative missing -o value reports usage",
+    "negative missing --font value reports usage",
+    "negative single-dash option value reports usage",
+    "negative unknown single-dash option reports usage",
+    "negative extra argument reports usage", "negative missing input reports input",
+    "negative bad PSD reports input", "negative bad font reports font",
+    "negative missing font reports font",
+    "negative output in a missing directory reports output",
+    "no half-written output was left behind", "original inputs survived negative cases",
+    "node photocraft-lite.mjs works from the package directory",
+    "POSIX launcher uses its script directory",
+    "Windows wrapper forwards its exit code",
+    "package.json is private, ESM and version-bound",
+})
+
+# (label, category, nonzero exit) of the 15 fixed negative CLI cases.
+LITE_CLI_CASES = frozenset({
+    ("no arguments", "usage", 1), ("unknown command", "usage", 1),
+    ("unknown option", "usage", 1), ("missing -o", "usage", 1),
+    ("trailing -o", "usage", 1), ("missing -o value", "usage", 1),
+    ("missing --font value", "usage", 1),
+    ("single-dash option value", "usage", 1),
+    ("unknown single-dash option", "usage", 1),
+    ("extra argument", "usage", 1), ("missing input", "input", 1),
+    ("bad PSD", "input", 1), ("bad font", "font", 1),
+    ("missing font", "font", 1),
+    ("output in a missing directory", "output", 1),
+})
+
+# The packager is the TOOL, not the product: its version is a separate
+# independent fact (0.1.0 for the real 0.24.6 package), and its real identity
+# is four SHA256 digests plus a recipeId. There is NO packager.sha256.
+LITE_PACKAGER_DIGEST_KEYS = ("kitSha256", "recipeSha256",
+                             "adaptedLockSha256", "adaptedSourceSha256")
+LITE_TOOL_VERSION = "0.1.0"
+LITE_RECIPE_ID = "io-bytes-v1"
+LITE_KIT_SHA256 = "e417c5ad6776dbcdf3120939f6d6a52e120f83bfda821001b18c3aac15b5c90a"
+# Bounded read of ONE Lite artifact's four flat members: the real product ZIP
+# is ~9 MiB; this cap keeps JSON/ZIP/decompression work strictly bounded.
+LITE_REPORT_BUDGET = 64 * 1024 * 1024
+LITE_INNER_BUDGET = 64 * 1024 * 1024
+
+
+def _check_named_checks(checks, want: frozenset, label: str) -> None:
+    """Exact, unique, strictly-boolean all-pass check-name set."""
+    if not isinstance(checks, list) or len(checks) != len(want) or \
+            any(not isinstance(c, dict) or set(c) - {"name", "pass", "detail"}
+                or c.get("pass") is not True
+                or not isinstance(c.get("name"), str)
+                for c in checks):
+        raise Refuse(f"{label} checks are not a real all-pass list")
+    if {c["name"] for c in checks} != want \
+            or len({c["name"] for c in checks}) != len(checks):
+        raise Refuse(f"{label} checks are not the exact reviewed name set")
+
+
+def _check_packager(packager, source: dict, *, version: str) -> None:
+    """Bound tool identity: independent tool version, four digests, recipeId.
+
+    Real verification.json's packager.version is the TOOL version (0.1.0),
+    NOT the product version, and it has no packager.sha256. The four digests
+    must also equal the report's own source record and the frozen kit digest,
+    so a self-consistent forged packager cannot stand alone.
+    """
+    if not isinstance(packager, dict) or "sha256" in packager \
+            or "version" in packager and packager["version"] != LITE_TOOL_VERSION \
+            or not isinstance(packager.get("recipeId"), str) \
+            or packager["recipeId"] != LITE_RECIPE_ID:
+        raise Refuse("verification.json has no bound packager tool identity")
+    for key in LITE_PACKAGER_DIGEST_KEYS:
+        val = packager.get(key)
+        if not isinstance(val, str) or not SHA256_RE.fullmatch(val):
+            raise Refuse(f"verification.json packager.{key} is not a bare SHA256")
+    if packager["kitSha256"] != LITE_KIT_SHA256:
+        raise Refuse("verification.json packager kit digest differs from the frozen kit")
+    if not isinstance(source, dict) or source.get("recipeId") != LITE_RECIPE_ID \
+            or source.get("adaptedLockSha256") != packager["adaptedLockSha256"] \
+            or source.get("adaptedSourceSha256") != packager["adaptedSourceSha256"]:
+        raise Refuse("verification.json packager/source digests do not correspond")
+    # The tool version is independent: it need not equal the product version,
+    # and the product version is never pinned to one frozen value here.
+    if version == LITE_TOOL_VERSION or not isinstance(version, str):
+        raise Refuse("product version is not an independent reviewed value")
+
+
 def _check_cli_acceptance(verification: dict, inner: dict, version: str) -> None:
     """Bind the top-level cliAcceptance record to the real 17-member ZIP.
 
@@ -282,25 +416,21 @@ def _check_cli_acceptance(verification: dict, inner: dict, version: str) -> None
     if cli.get("errors") != []:
         raise Refuse("cliAcceptance has errors")
     checks, cases, summary = cli.get("checks"), cli.get("cases"), cli.get("summary")
-    if not isinstance(checks, list) or not checks or \
-            any(not isinstance(c, dict) or c.get("pass") is not True or
-                not isinstance(c.get("name"), str) or not c["name"].strip() or
-                (("detail" in c) and not isinstance(c["detail"], str))
-                for c in checks) or \
-            len({c["name"] for c in checks}) != len(checks):
-        raise Refuse("cliAcceptance checks are not a real all-pass list")
-    if not isinstance(cases, list) or not cases or \
+    _check_named_checks(checks, LITE_CLI_CHECK_NAMES, "cliAcceptance")
+    if not isinstance(cases, list) or len(cases) != len(LITE_CLI_CASES) or \
             any(not isinstance(c, dict) or
                 not isinstance(c.get("label"), str) or not c["label"].strip() or
                 not isinstance(c.get("category"), str) or not c["category"].strip() or
                 type(c.get("exit")) is not int or c["exit"] == 0
                 for c in cases) or \
-            len({c["label"] for c in cases}) != len(cases):
-        raise Refuse("cliAcceptance cases are not a real non-successful negative list")
+            {(c["label"], c["category"], c["exit"]) for c in cases} != LITE_CLI_CASES \
+            or len({c["label"] for c in cases}) != len(cases):
+        raise Refuse("cliAcceptance cases are not the exact reviewed negative set")
     total, passed, failed = (summary.get(k) if isinstance(summary, dict) else None
                              for k in ("total", "passed", "failed"))
     if any(type(x) is not int for x in (total, passed, failed)) or total <= 0 \
-            or total != len(checks) or passed != total or failed != 0:
+            or total != len(LITE_CLI_CHECK_NAMES) or total != len(checks) \
+            or passed != total or failed != 0:
         raise Refuse("cliAcceptance summary is not a real integer all-pass record")
 
 
@@ -1026,82 +1156,38 @@ def _parity_zip_path(blob: bytes, name: str, workdir: Path) -> Path:
     return path
 
 
-def build_inventory(s: Source, snapshot: dict, archives: list[Archive],
-                    parity_report: dict, *,
-                    workdir: Path | None = None) -> dict:
-    """Produce the 29-file byte map, SHA256SUMS.txt and reproducible plan.json.
+def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict) -> dict:
+    """Bounded, shared semantic check of ONE already-verified Lite artifact.
 
-    `archives` must be exactly the 12 non-Mac platform groups, the Lite group, the
-    inventory carrier and the parity carrier, each already downloaded by ID.
-    `snapshot` is the same read-only API view given to validate_source.
+    Both the in-memory `build_inventory` pass and the streaming `build_handles`
+    path call THIS function. Only the four flat members of an outer archive
+    whose REST digest/size were already verified are read; no downloaded
+    content is executed. Returns the two publishable byte assets; a failed
+    check raises Refuse, so no valid handles or inventory can be delivered.
     """
-    validate_source(s, snapshot)
-    groups = expected_groups(s.version)
-    by_name: dict[str, Archive] = {}
-    for a in archives:
-        if a.name in by_name:
-            raise Refuse(f"same artifact name supplied twice: {a.name}")
-        by_name[a.name] = a
-    lite_name = lite_artifact_name(s.version, s.source_sha, s.run_id, s.run_attempt)
-    inv_name = inventory_artifact_name(s.run_id)
-    par_name = parity_artifact_name(s.run_id)
-    wanted = set(groups) | {lite_name, inv_name, par_name}
-    if set(by_name) != wanted:
-        raise Refuse(f"archive set is not the reviewed 15-group set (got {len(by_name)})")
-    if any(n.startswith("release-") and n not in groups for n in by_name):
-        raise Refuse("extra release-* archive")
-    # Every supplied ID must be this run's real artifact ID, and the OUTER
-    # digest must equal the REST digest (no latest-by-name, no self-reported SHA).
-    metas = snapshot["artifacts"]
-    if len({str(a.get("id")) for a in metas}) != len(metas) \
-            or len({a.get("digest") for a in metas}) != len(metas):
-        raise Refuse("duplicate artifact ID or digest in REST metadata")
-    real = {str(a.get("id")): a for a in metas}
-    inv_meta = real.get(s.inventory_id)
-    inv_digest = "sha256:" + s.inventory_outer_sha256
-    if inv_meta is None or inv_meta.get("name") != inv_name \
-            or inv_meta.get("digest") != inv_digest:
-        raise Refuse("trusted inventory ID or outer SHA is not one real carrier")
-    for name, a in by_name.items():
-        meta = real.get(a.artifact_id)
-        if meta is None or meta.get("name") != name:
-            raise Refuse(f"archive {name} supplied with an unknown or mismatched artifact ID")
-        if meta.get("digest") != "sha256:" + a.digest \
-                or meta.get("size_in_bytes") != a.size_in_bytes:
-            raise Refuse(f"archive {name} outer digest/size differs from REST metadata")
-        if meta.get("expired") is not False or meta.get("expires_at") != a.expires_at:
-            raise Refuse(f"archive {name} expiry differs from REST metadata")
-
-    assets: dict[str, bytes] = {}
-    archive_rows = []
-    for group_name, members in sorted(groups.items()):
-        a = by_name[group_name]
-        got = validate_archive(a, s)
-        if set(got) != set(members) or len(got) != len(members):
-            raise Refuse(f"{group_name}: exact flat member set mismatch")
-        for name in members:
-            assets[name] = got[name]
-        archive_rows.append({"role": "platform", "artifact-id": a.artifact_id,
-                             "name": a.name, "bytes": a.size_in_bytes,
-                             "sha256": a.digest, "expires_at": a.expires_at,
-                             "members": sorted(members)})
-
-    # Lite artifact: exactly four files, only two published.
-    a = by_name[lite_name]
-    got = validate_archive(a, s)
+    if len(got) != 4 or any(not isinstance(v, bytes) for v in got.values()) \
+            or sum(len(v) for v in got.values()) > LITE_REPORT_BUDGET:
+        raise Refuse("Lite artifact members are not a bounded byte map")
     zip_name = f"photocraft-lite-{s.version}.zip"
     sidecar_name = zip_name + ".sha256"
     if set(got) != {zip_name, sidecar_name, "ci-provenance.json", "verification.json"}:
         raise Refuse("Lite artifact does not have exactly the four reviewed files")
-    lo = snapshot["lite_outputs"]
+    if len(got["verification.json"]) > 1024 * 1024 \
+            or len(got["ci-provenance.json"]) > 1024 * 1024:
+        raise Refuse("Lite report or provenance JSON exceeds its bounded size")
     zip_bytes = got[zip_name]
+    if len(zip_bytes) > LITE_INNER_BUDGET:
+        raise Refuse("Lite product ZIP exceeds its bounded size")
     if hashlib.sha256(zip_bytes).hexdigest() != lo["zip-sha256"]:
         raise Refuse("Lite product ZIP SHA does not match the verified output")
     sidecar = got[sidecar_name]
     if sidecar != f"{lo['zip-sha256']}  {zip_name}\n".encode("utf-8"):
         raise Refuse("Lite sidecar is not exactly one LF-terminated hash line")
     root = f"photocraft-lite-{s.version}"
-    inner = _zip_members(zip_bytes, root=root, subdirs=("licenses",))
+    inner = _zip_members(zip_bytes, max_uncompressed=LITE_INNER_BUDGET,
+                         root=root, subdirs=("licenses",))
+    if len(inner) != 17 or sum(len(b) for b in inner.values()) > LITE_INNER_BUDGET:
+        raise Refuse("inner Lite ZIP is not the bounded 17-file layout")
     # WIRING-26 §3: the real verification.json (9dfda80215 / 5b31bf33) puts
     # summary/checks/errors under `verification`, while the top level carries
     # schema/version/head/tree/zip/abi/finalWasm/source.kind/packager.
@@ -1115,8 +1201,9 @@ def build_inventory(s: Source, snapshot: dict, archives: list[Archive],
     total, passed, failed = (summary.get(k) for k in ("total", "passed", "failed"))
     if any(type(x) is not int for x in (total, passed, failed)) \
             or total <= 0 or failed != 0 or passed != total or passed != len(checks) \
-            or any(not isinstance(c, dict) or c.get("pass") is not True for c in checks):
+            or total != len(LITE_WASM_CHECK_NAMES):
         raise Refuse("verification.json summary is not a real all-passed result")
+    _check_named_checks(checks, LITE_WASM_CHECK_NAMES, "verification.json")
     for key, val in {"schema": 1, "version": s.version, "head": s.source_sha,
                      "tree": s.tree_sha}.items():
         if verification.get(key) != val:
@@ -1125,11 +1212,9 @@ def build_inventory(s: Source, snapshot: dict, archives: list[Archive],
     if not isinstance(src, dict) or src.get("kind") != "git" \
             or src.get("commit") != s.source_sha or src.get("tree") != s.tree_sha:
         raise Refuse("verification.json source.kind/commit/tree mismatch")
-    packager = verification.get("packager")
-    if not isinstance(packager, dict) or packager.get("version") != s.version \
-            or not isinstance(packager.get("sha256"), str) \
-            or not SHA256_RE.fullmatch(packager["sha256"]):
-        raise Refuse("verification.json has no bound packager identity")
+    # The TOOL version (0.1.0) is independent of the product version, and the
+    # real packager record has four digests + recipeId, never packager.sha256.
+    _check_packager(verification.get("packager"), src, version=s.version)
     # Compare provenance.source-tree (an integration fact) to Y.
     prov_tree = (snapshot.get("provenance") or {}).get("source-tree", s.tree_sha)
     if prov_tree != s.tree_sha:
@@ -1218,8 +1303,74 @@ def build_inventory(s: Source, snapshot: dict, archives: list[Archive],
         raise Refuse("inner Lite manifest limits differ from the reviewed contract")
     provenance = _json(got["ci-provenance.json"].decode("utf-8"))
     validate_source(s, {**snapshot, "provenance": provenance})
-    assets[zip_name] = zip_bytes
-    assets[sidecar_name] = sidecar
+    return {zip_name: zip_bytes, sidecar_name: sidecar}
+
+
+def build_inventory(s: Source, snapshot: dict, archives: list[Archive],
+                    parity_report: dict, *,
+                    workdir: Path | None = None) -> dict:
+    """Produce the 29-file byte map, SHA256SUMS.txt and reproducible plan.json.
+
+    `archives` must be exactly the 12 non-Mac platform groups, the Lite group, the
+    inventory carrier and the parity carrier, each already downloaded by ID.
+    `snapshot` is the same read-only API view given to validate_source.
+    """
+    validate_source(s, snapshot)
+    groups = expected_groups(s.version)
+    by_name: dict[str, Archive] = {}
+    for a in archives:
+        if a.name in by_name:
+            raise Refuse(f"same artifact name supplied twice: {a.name}")
+        by_name[a.name] = a
+    lite_name = lite_artifact_name(s.version, s.source_sha, s.run_id, s.run_attempt)
+    inv_name = inventory_artifact_name(s.run_id)
+    par_name = parity_artifact_name(s.run_id)
+    wanted = set(groups) | {lite_name, inv_name, par_name}
+    if set(by_name) != wanted:
+        raise Refuse(f"archive set is not the reviewed 15-group set (got {len(by_name)})")
+    if any(n.startswith("release-") and n not in groups for n in by_name):
+        raise Refuse("extra release-* archive")
+    # Every supplied ID must be this run's real artifact ID, and the OUTER
+    # digest must equal the REST digest (no latest-by-name, no self-reported SHA).
+    metas = snapshot["artifacts"]
+    if len({str(a.get("id")) for a in metas}) != len(metas) \
+            or len({a.get("digest") for a in metas}) != len(metas):
+        raise Refuse("duplicate artifact ID or digest in REST metadata")
+    real = {str(a.get("id")): a for a in metas}
+    inv_meta = real.get(s.inventory_id)
+    inv_digest = "sha256:" + s.inventory_outer_sha256
+    if inv_meta is None or inv_meta.get("name") != inv_name \
+            or inv_meta.get("digest") != inv_digest:
+        raise Refuse("trusted inventory ID or outer SHA is not one real carrier")
+    for name, a in by_name.items():
+        meta = real.get(a.artifact_id)
+        if meta is None or meta.get("name") != name:
+            raise Refuse(f"archive {name} supplied with an unknown or mismatched artifact ID")
+        if meta.get("digest") != "sha256:" + a.digest \
+                or meta.get("size_in_bytes") != a.size_in_bytes:
+            raise Refuse(f"archive {name} outer digest/size differs from REST metadata")
+        if meta.get("expired") is not False or meta.get("expires_at") != a.expires_at:
+            raise Refuse(f"archive {name} expiry differs from REST metadata")
+
+    assets: dict[str, bytes] = {}
+    archive_rows = []
+    for group_name, members in sorted(groups.items()):
+        a = by_name[group_name]
+        got = validate_archive(a, s)
+        if set(got) != set(members) or len(got) != len(members):
+            raise Refuse(f"{group_name}: exact flat member set mismatch")
+        for name in members:
+            assets[name] = got[name]
+        archive_rows.append({"role": "platform", "artifact-id": a.artifact_id,
+                             "name": a.name, "bytes": a.size_in_bytes,
+                             "sha256": a.digest, "expires_at": a.expires_at,
+                             "members": sorted(members)})
+
+    # Lite: the SAME bounded semantic verifier used by the streaming path.
+    a = by_name[lite_name]
+    got = validate_archive(a, s)
+    lo = snapshot["lite_outputs"]
+    assets.update(verify_lite_report(s, got, lo, snapshot))
     archive_rows.append({"role": "lite", "artifact-id": a.artifact_id, "name": a.name,
                          "bytes": a.size_in_bytes, "sha256": a.digest,
                          "expires_at": a.expires_at, "members": sorted(got),

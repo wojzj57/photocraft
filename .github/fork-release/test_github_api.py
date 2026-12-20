@@ -1965,3 +1965,170 @@ class TestIssue26R3RealSenderConversion(ApiBase):
                     ga._next_link([f'<{url}>; rel="next"'], self.PATH, 1)
         # An empty/whitespace-only Link header remains "no next page".
         self.assertIsNone(ga._next_link([""], self.PATH, 1))
+
+
+class TestIssue26LiteSharedSemantics(ApiBase):
+    """Real Lite report semantics: one bounded verifier, both call paths."""
+
+    def _snap(self):
+        return ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs,
+                                 provenance=self.f.provenance)
+
+    def _lite_members(self):
+        return fr._zip_members(self.f.archive_bytes[self.f.LITE_ID])
+
+    def _with_lite(self, *, changes=None, report=None, outputs=None):
+        """Rebuild ONLY the Lite carrier with real-format offline bytes."""
+        members = dict(self._lite_members())
+        if report is not None:
+            members["verification.json"] = json.dumps(report).encode()
+        members.update(changes or {})
+        blob = sim.zip_bytes(members)
+        a = next(x for x in self.f.artifacts_meta if x["id"] == self.f.LITE_ID)
+        a["digest"] = "sha256:" + hashlib.sha256(blob).hexdigest()
+        a["size_in_bytes"] = len(blob)
+        self.f.archive_bytes[self.f.LITE_ID] = blob
+        lo = dict(self.f.lite_outputs)
+        lo["artifact-digest"] = hashlib.sha256(blob).hexdigest()
+        lo.update(outputs or {})
+        snap = ga.build_snapshot(self.read, self.s, lite_outputs=lo,
+                                 provenance=self.f.provenance)
+        return snap, members
+
+    def _both(self, snap, members):
+        """Return (inventory outcome, streaming outcome); neither may succeed."""
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                inv = fr.build_inventory(self.s, snap, self.f.archives(snap),
+                                         parity_report=self.f.parity_copy(),
+                                         workdir=Path(td))
+                a = "ACCEPTED " + str(len(inv["assets"]))
+            except fr.Refuse as e:
+                a = "REFUSED " + str(e)
+            try:
+                handles = ga.build_handles(self.read, snap, self.s, workdir=Path(td))
+                b = "ACCEPTED " + str(len(handles))
+            except ga.ApiRefuse as e:
+                b = "REFUSED " + str(e)
+        return a, b
+
+    def test_real_format_fixture_passes_both_paths(self):
+        snap = self._snap()
+        got = self._lite_members()
+        self.assertEqual(set(got), {
+            f"photocraft-lite-{self.s.version}.zip",
+            f"photocraft-lite-{self.s.version}.zip.sha256",
+            "ci-provenance.json", "verification.json"})
+        self.assertEqual(sorted(fr.verify_lite_report(
+            self.s, got, self.f.lite_outputs, snap)),
+            sorted([f"photocraft-lite-{self.s.version}.zip",
+                    f"photocraft-lite-{self.s.version}.zip.sha256"]))
+        with tempfile.TemporaryDirectory() as td:
+            inv = fr.build_inventory(self.s, snap, self.f.archives(snap),
+                                     parity_report=self.f.parity_copy(),
+                                     workdir=Path(td))
+            self.assertEqual(len(inv["assets"]), 29)
+            handles = ga.build_handles(self.read, snap, self.s, workdir=Path(td))
+            self.assertEqual(len(handles), 29)
+        self.assertEqual(self.f.log.modifying(), [])
+
+    def test_real_product_report_gates_accept_the_old_baseline_as_data(self):
+        # Real local archive is read as DATA only (SHA checked in the report).
+        # The old 514f1d30 baseline is NOT a formal candidate: this proves
+        # format/product-version/tool-version compatibility, never admission.
+        path = Path("D:/PhotoCraft/integration-reports/photocraft-lite-20261220.zip")
+        if not path.is_file():
+            self.skipTest("read-only local delivery archive not present")
+        base = ("candidate-evidence/lite-distribution-26/lite-one-pr-20261218/"
+                "winpath-check-514f1d30/out/")
+        with zipfile.ZipFile(path) as z:
+            report = json.loads(z.read(base + "verification.json"))
+            zb = z.read(base + "photocraft-lite-0.24.6.zip")
+        inner = fr._zip_members(zb, root="photocraft-lite-0.24.6",
+                                subdirs=("licenses",))
+        self.assertEqual(report["packager"]["version"], "0.1.0")
+        self.assertNotEqual(report["packager"]["version"], report["version"])
+        self.assertNotIn("sha256", report["packager"])
+        self.assertEqual(set(report["packager"]) & {
+            "kitSha256", "recipeSha256", "adaptedLockSha256",
+            "adaptedSourceSha256", "recipeId"},
+            {"kitSha256", "recipeSha256", "adaptedLockSha256",
+             "adaptedSourceSha256", "recipeId"})
+        fr._check_packager(report["packager"], report["source"],
+                           version=report["version"])
+        fr._check_cli_acceptance(report, inner, report["version"])
+        fr._check_named_checks(report["verification"]["checks"],
+                               fr.LITE_WASM_CHECK_NAMES, "wasm")
+        fr._check_named_checks(report["cliAcceptance"]["checks"],
+                               fr.LITE_CLI_CHECK_NAMES, "cli")
+        self.assertEqual({c["name"] for c in report["verification"]["checks"]},
+                         fr.LITE_WASM_CHECK_NAMES)
+        self.assertEqual({c["name"] for c in report["cliAcceptance"]["checks"]},
+                         fr.LITE_CLI_CHECK_NAMES)
+        self.assertEqual({(c["label"], c["category"], c["exit"])
+                          for c in report["cliAcceptance"]["cases"]},
+                         fr.LITE_CLI_CASES)
+        # The real source commit is the OLD baseline, never this candidate's F.
+        self.assertNotEqual(report["source"]["commit"], self.s.source_sha)
+        self.assertNotEqual(report["version"], self.s.version)
+
+    def test_forged_old_or_wrong_packager_refused_by_both_paths(self):
+        cases = (
+            ("product-version packager", {"version": self.s.version,
+                                          "sha256": "6" * 64}),
+            ("tool version but fake kit", {"version": fr.LITE_TOOL_VERSION,
+                                           "kitSha256": "0" * 64,
+                                           "recipeSha256": "5" * 64,
+                                           "adaptedLockSha256": "3" * 64,
+                                           "adaptedSourceSha256": "4" * 64,
+                                           "recipeId": fr.LITE_RECIPE_ID}),
+            ("missing digest", {"version": fr.LITE_TOOL_VERSION,
+                                "kitSha256": fr.LITE_KIT_SHA256,
+                                "recipeSha256": "5" * 64,
+                                "adaptedLockSha256": "3" * 64,
+                                "recipeId": fr.LITE_RECIPE_ID}),
+        )
+        for name, packager in cases:
+            with self.subTest(negative=name):
+                f = sim.Fixture()
+                self.f, self.s, self.read = f, f.source(), ga.Client(
+                    f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+                report = dict(f.verification)
+                report["packager"] = packager
+                snap, members = self._with_lite(report=report)
+                a, b = self._both(snap, members)
+                self.assertIn("REFUSED", a)
+                self.assertIn("REFUSED", b)
+                self.assertIn("packager", a + b)
+                self.assertEqual(f.log.modifying(), [])
+
+    def test_forged_report_names_and_source_refused_by_both_paths(self):
+        negatives = (
+            ("drop one wasm check", lambda r: r["verification"].update(
+                checks=r["verification"]["checks"][:-1])),
+            ("duplicate wasm check", lambda r: r["verification"].update(
+                checks=r["verification"]["checks"] +
+                [r["verification"]["checks"][-1]])),
+            ("same-count renamed wasm check", lambda r: r["verification"].update(
+                checks=[{**r["verification"]["checks"][0], "name": "renamed"}] +
+                r["verification"]["checks"][1:])),
+            ("false pass", lambda r: r["verification"].update(
+                checks=[{**r["verification"]["checks"][0], "pass": 1}] +
+                r["verification"]["checks"][1:])),
+            ("drop one cli check", lambda r: r["cliAcceptance"].update(
+                checks=r["cliAcceptance"]["checks"][:-1])),
+            ("wrong source commit", lambda r: r["source"].update(commit="a" * 40)),
+            ("wrong product version", lambda r: r.update(version="0.24.6")),
+        )
+        for name, mutate in negatives:
+            with self.subTest(negative=name):
+                f = sim.Fixture()
+                self.f, self.s, self.read = f, f.source(), ga.Client(
+                    f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+                report = json.loads(json.dumps(f.verification))
+                mutate(report)
+                snap, members = self._with_lite(report=report)
+                a, b = self._both(snap, members)
+                self.assertIn("REFUSED", a, name)
+                self.assertIn("REFUSED", b, name)
+                self.assertEqual(f.log.modifying(), [])
