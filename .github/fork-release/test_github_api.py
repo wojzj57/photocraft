@@ -1796,3 +1796,172 @@ class TestIssue26R2LinkGrammar(ApiBase):
                     self.assertEqual(len(sent), 2)
                     self.assertIn(self.PATH, sent[1])
                     self.assertNotIn("1416703228", sent[1])
+
+
+class TestIssue26R3RealSenderConversion(ApiBase):
+    """The real urllib_sender -> Response -> Client.pages path keeps Link."""
+
+    PATH = ga.REPO + "/releases"          # real bare array, no total_count
+
+    @staticmethod
+    def _message(pairs=()):
+        from http.client import HTTPMessage
+        m = HTTPMessage()
+        for name, value in pairs:
+            m.add_header(name, value)
+        return m
+
+    def _link(self, pg, rel="next"):
+        return (f'<https://api.github.com{self.PATH}?per_page=100&page={pg}>; '
+                f'rel="{rel}"')
+
+    class _FakeResponse:
+        def __init__(self, status, headers, body, url):
+            self.status, self.headers, self.url = status, headers, url
+            self._body, self.closed = io.BytesIO(body), False
+        def read(self, n=-1):
+            return self._body.read(n)
+        def close(self):
+            self.closed = True
+
+    class _FakeOpener:
+        def __init__(self, replies):
+            self.replies, self.calls, self.made = replies, [], []
+        def open(self, req, timeout=None):
+            self.calls.append((req.full_url, timeout))
+            status, headers, body = self.replies[len(self.calls) - 1]
+            f = TestIssue26R3RealSenderConversion._FakeResponse(
+                status, headers, body, req.full_url)
+            self.made.append(f)
+            if status >= 400:
+                import urllib.error
+                raise urllib.error.HTTPError(req.full_url, status, "offline",
+                                             headers, io.BytesIO(body))
+            return f
+
+    def _run(self, replies):
+        """Patch the real sender's opener; network is never reachable."""
+        opener = self._FakeOpener(replies)
+        with patch.object(urllib.request, "build_opener", return_value=opener):
+            self.assertIs(urllib.request.build_opener(), opener)
+            # Escape the patch for this assertion only: the sender itself
+            # must see the SAME patched opener on its own build_opener call.
+            client = ga.Client(ga.urllib_sender, credential=lambda: sim.READ_TOKEN,
+                               log=ga.CallLog())
+            try:
+                return client.pages(self.PATH, "releases"), opener, client
+            except ga.ApiRefuse as e:
+                return e, opener, client
+
+    def test_mixed_case_and_same_name_link_lines_survive_conversion(self):
+        p1 = json.dumps([{"id": "1", "tag_name": "v0.24.7"}]).encode()
+        # second page repeats the ID: a conflict the real bare-array read
+        # must SEE, never a silently dropped second page.
+        p2 = json.dumps([{"id": "1", "tag_name": "v0.24.7"}]).encode()
+        for name, pairs in (
+            ("mixed case", (("Link", self._link(1, "prev")),
+                            ("lInK", self._link(2)))),
+            ("same name", (("Link", self._link(1, "prev")),
+                           ("Link", self._link(2)))),
+        ):
+            with self.subTest(headers=name):
+                m = self._message(pairs)
+                # Proof of the exact real HTTPMessage collapse we must fix.
+                self.assertEqual(len(m.get_all("Link")), 2)
+                self.assertEqual(set(dict(m).values()), {self._link(1, "prev")})
+                out, opener, client = self._run([
+                    (200, m, p1), (200, self._message(), p2)])
+                self.assertIsInstance(out, ga.ApiRefuse, out)
+                self.assertIn("duplicate or conflicting row", str(out))
+                self.assertEqual(len(opener.calls), 2)
+                # Second URI is rebuilt locally from the fixed path/filters.
+                self.assertIn("page=2", opener.calls[1][0])
+                self.assertIn("per_page=100", opener.calls[1][0])
+                self.assertIn(self.PATH, opener.calls[1][0])
+                self.assertTrue(all(f.closed for f in opener.made))
+                self.assertEqual(client.log.modifying(), [])
+
+    def test_real_releases_bare_array_positive_control_and_local_rebuild(self):
+        p1 = json.dumps([{"id": "1"}]).encode()
+        p2 = json.dumps([{"id": "2"}]).encode()
+        m = self._message((("Link", self._link(1, "prev")),
+                           ("lInK", self._link(2))))
+        out, opener, client = self._run([
+            (200, m, p1), (200, self._message(), p2)])
+        self.assertIsInstance(out, list, out)
+        self.assertEqual([r["id"] for r in out], ["1", "2"])
+        self.assertEqual(len(opener.calls), 2)
+        self.assertEqual(urllib.parse.urlsplit(opener.calls[1][0]).path, self.PATH)
+        self.assertTrue(all(f.closed for f in opener.made))
+        self.assertEqual(client.log.modifying(), [])
+
+    def test_same_name_double_next_and_legal_plus_malformed_are_refused(self):
+        p1 = json.dumps([{"id": "1"}]).encode()
+        cases = (
+            ("same-name double next", (("Link", self._link(2)),
+                                      ("Link", self._link(2))),
+             "repeated next page"),
+            ("legal prev + malformed next",
+             (("Link", self._link(1, "prev")),
+              ("lInK", self._link(2) + " broken")),
+             "malformed pagination link"),
+            ("legal next + truncated fragment",
+             (("Link", self._link(2)),
+              ("lInK", "<oops")),
+             "malformed pagination link"),
+        )
+        for name, pairs, expect in cases:
+            with self.subTest(negative=name):
+                out, opener, client = self._run([
+                    (200, self._message(pairs), p1)])
+                self.assertIsInstance(out, ga.ApiRefuse, out)
+                self.assertIn(expect, str(out))
+                # Refusal is due to the Link evidence, not a faked page-2 error.
+                self.assertEqual(len(opener.calls), 1)
+                self.assertTrue(all(f.closed for f in opener.made))
+                self.assertEqual(client.log.modifying(), [])
+
+    def test_http_error_branch_preserves_every_link_value(self):
+        m = self._message((("Link", self._link(1, "prev")),
+                           ("lInK", self._link(2))))
+        opener = self._FakeOpener([(404, m, b'{"message":"offline"}')])
+        with patch.object(urllib.request, "build_opener", return_value=opener):
+            req = ga.Request("GET", ga.API_ROOT + self.PATH +
+                             "?per_page=100&page=1", (), None, "offline")
+            resp = ga.urllib_sender(req)
+            try:
+                self.assertEqual(resp.status, 404)
+                self.assertIs(resp.headers, m)
+                self.assertEqual(ga._link_header_values(resp.headers),
+                                 m.get_all("Link"))
+            finally:
+                resp.close()
+
+    def test_location_handling_and_closing_still_work_with_real_headers(self):
+        m = self._message((
+            ("Location", f"https://api.github.com{self.PATH}?per_page=100&page=1"),
+            ("Link", self._link(2)),
+        ))
+        opener = self._FakeOpener([
+            (302, m, b""), (200, self._message(), b"[]")])
+        with patch.object(urllib.request, "build_opener", return_value=opener):
+            client = ga.Client(ga.urllib_sender,
+                               credential=lambda: sim.READ_TOKEN)
+            self.assertEqual(client.get(self.PATH, "releases"), [])
+            self.assertEqual(m.get("Location"),
+                             f"https://api.github.com{self.PATH}?per_page=100&page=1")
+            self.assertEqual(len(opener.calls), 2)
+            self.assertTrue(all(f.closed for f in opener.made))
+
+    def test_empty_netloc_port_or_missing_host_next_is_refused(self):
+        for url in (
+            f"https://api.github.com:{self.PATH}?per_page=100&page=2",
+            f"https://api.github.com:0{self.PATH}?per_page=100&page=2",
+            f"https://{self.PATH}?per_page=100&page=2",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(ga.ApiRefuse,
+                                           "untrusted pagination link"):
+                    ga._next_link([f'<{url}>; rel="next"'], self.PATH, 1)
+        # An empty/whitespace-only Link header remains "no next page".
+        self.assertIsNone(ga._next_link([""], self.PATH, 1))

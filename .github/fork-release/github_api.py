@@ -170,9 +170,14 @@ class Request:
 
 @dataclass(frozen=True)
 class Response:
-    """A real response is a status, headers and a bounded byte stream."""
+    """A real response is a status, headers and a bounded byte stream.
+
+    `headers` is an http.client.HTTPMessage (the real sender preserves all
+    repeated header names), or a plain offline dict. NEVER dict(r.headers):
+    that collapses repeated `Link` lines and loses pagination evidence.
+    """
     status: int
-    headers: dict
+    headers: object
     body: object = b""            # bytes (offline) or file-like stream (real)
     url: str = ""
 
@@ -526,7 +531,8 @@ def _next_link(header: str | list, path: str, page: int, q: dict | None = None):
             except ValueError:
                 raise ApiRefuse(f"read-page-{page}: untrusted pagination link") from None
             if p.scheme != "https" or p.hostname != "api.github.com" or port is not None \
-                    or p.username or p.password or p.fragment or not p.path.startswith("/") \
+                    or p.netloc != "api.github.com" or p.username or p.password \
+                    or p.fragment or not p.path.startswith("/") \
                     or "//" in p.path or any(c.isspace() for c in url):
                 raise ApiRefuse(f"read-page-{page}: untrusted pagination link")
             # Owner path, or the numeric-ID path of the SAME verified
@@ -587,9 +593,10 @@ def urllib_sender(request: Request, *, timeout: float = 20.0) -> Response:
                                  headers=dict(request.headers), method=request.method)
     try:
         r = opener.open(req, timeout=timeout)
-        return Response(r.status, dict(r.headers), r, r.url)
+        # Keep the real HTTPMessage: repeated Link/Location names survive.
+        return Response(r.status, r.headers, r, r.url)
     except urllib.error.HTTPError as e:
-        return Response(e.code, dict(e.headers), e, request.url)
+        return Response(e.code, e.headers, e, request.url)
 
 
 # ---------------------------------------------------------------------------
