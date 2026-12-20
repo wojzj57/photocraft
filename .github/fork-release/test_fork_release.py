@@ -1337,3 +1337,53 @@ class TestFormalReportStrictness(Base):
             with self.assertRaisesRegex(fr.Refuse, "independently supplied raw copy"):
                 fr.build_inventory(self.trusted, self.snapshot, self.archives,
                                    None, workdir=Path(td))
+
+
+class TestIssue26OperatorIdentity(unittest.TestCase):
+    """Frozen snapshot logic: two labelled, independent operator identities."""
+
+    def _snapshot(self):
+        # Reuse the existing fixture's plain read-only snapshot by class.
+        host = TestSourceBinding(methodName="test_wrong_repository_event_or_tag_is_refused")
+        host.setUp()
+        return host.source, json.loads(json.dumps(host.snapshot))
+
+    def test_triggering_actor_facts_are_exactly_the_reviewed_operator(self):
+        s, snap = self._snapshot()
+        ok = fr.validate_source(s, snap)
+        self.assertEqual(ok["task-mode"], "completed-run-readonly")
+        # The adapter's two labelled retry-source facts are never the bot's.
+        for key, value in (("triggering_actor_id", fr.ACTOR_ID),
+                           ("triggering_actor_type", fr.ACTOR_TYPE)):
+            with self.subTest(key=key):
+                good = {**snap, "run": {**snap["run"], key: value}}
+                fr.validate_source(s, good)
+                for bad in (fr.DRAFT_AUTHOR_ID, fr.DRAFT_AUTHOR_TYPE, "", None,
+                            True, 44139210):
+                    with self.subTest(bad=bad), self.assertRaises(fr.Refuse):
+                        fr.validate_source(
+                            s, {**snap, "run": {**snap["run"], key: bad}})
+
+    def test_same_run_write_requires_labelled_retry_source(self):
+        # A historical sample without the labelled facts stays read-only.
+        s, snap = self._snapshot()
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            legacy = json.loads(json.dumps(snap))
+            legacy["run"].pop(key, None)
+            with self.subTest(key=key):
+                self.assertEqual(fr.validate_source(s, legacy)["task-mode"],
+                                 "completed-run-readonly")
+        # The same-run write contract is a different task context; its adapter
+        # supplies both labels, and missing them is an explicit refusal.
+        self.assertIsNot(fr.SAME_RUN_DRAFT, fr.COMPLETED_RUN_TASK)
+        # Same-run write admission is refused for a snapshot without both
+        # labels (the unlabelled historical shape has no write edge). The
+        # earlier frozen checks may fire first; every path ends in Refuse.
+        good = json.loads(json.dumps(snap))
+        good["run"].update(triggering_actor_id=fr.ACTOR_ID,
+                           triggering_actor_type=fr.ACTOR_TYPE)
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            bad = json.loads(json.dumps(good))
+            bad["run"].pop(key)
+            with self.subTest(key=key), self.assertRaises(fr.Refuse):
+                fr.validate_source(s, bad, fr.SAME_RUN_DRAFT)

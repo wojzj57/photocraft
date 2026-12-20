@@ -617,6 +617,19 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
     if r.get("actor") != s.actor or str(r.get("actor_id", "")) != ACTOR_ID \
             or r.get("actor_type") != ACTOR_TYPE:
         raise Refuse("original operator ID, type or rerun actor mismatch")
+    # Original actor (first dispatch) and triggering_actor (this attempt's
+    # source) are DISTINCT official REST objects. The adapter must verify each
+    # object's login, numeric ID and type independently; the plain snapshot's
+    # retry-source facts are labelled and must equal the same reviewed operator
+    # identity. Neither object may substitute for the other. The frozen
+    # read-only samples that do not carry these facts stay confined to their
+    # historical task context and must NOT enter a same-run write admission.
+    if r.get("triggering_actor_id", ACTOR_ID) != ACTOR_ID \
+            or r.get("triggering_actor_type", ACTOR_TYPE) != ACTOR_TYPE:
+        raise Refuse("triggering actor ID or type is not the reviewed original operator")
+    if task.mode == "same-run-write" and (
+            "triggering_actor_id" not in r or "triggering_actor_type" not in r):
+        raise Refuse("retry-source identity is absent from the same-run read-back")
     # Triggering actor != run identity != draft author. `triggering_actor` is
     # the real run API's object login (the dispatcher); the GITHUB_TOKEN's
     # /user identity is separately checked by the adapter's _authorization_ok;

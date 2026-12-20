@@ -1256,3 +1256,296 @@ class TestStreamedRealInfoZipAndRehearsalRecovery(ApiBase):
         self.assertEqual(d["real-writes"], 0)
         self.assertIn("create", str(d.get("offline-write-outcome", "")).lower() + " create")
         self.assertEqual(len(self.f.log.modifying()), 0)
+
+
+class TestIssue26ReadFixes(ApiBase):
+    """#26: two official operator objects and conservative REST pagination."""
+
+    # ---- identity: actor (first dispatch) vs triggering_actor (rerun) ----
+    def _official(self, login=fr.ACTOR, ident=fr.ACTOR_ID, kind=fr.ACTOR_TYPE):
+        return {"login": login, "id": ident, "type": kind}
+
+    def test_both_official_operator_objects_are_parsed_and_verified_separately(self):
+        # First source = actor; retry source = triggering_actor. Both carry the
+        # SAME official identity, but neither object substitutes for the other.
+        self.assertIsInstance(self.f.run["actor"], dict)
+        self.assertIsInstance(self.f.run["triggering_actor"], dict)
+        self.assertIsNot(self.f.run["actor"], self.f.run["triggering_actor"])
+        run = ga._run(self.read, self.s, {"prerelease": False})
+        for source, keys in (("actor", ("actor", "actor_id", "actor_type")),
+                             ("trigger", ("triggering_actor",
+                                          "triggering_actor_id",
+                                          "triggering_actor_type"))):
+            with self.subTest(source=source):
+                self.assertEqual(run[keys[0]], fr.ACTOR)
+                self.assertEqual(run[keys[1]], fr.ACTOR_ID)
+                self.assertEqual(run[keys[2]], fr.ACTOR_TYPE)
+        self.assertEqual(set(ga.TRUSTED_RUN_FIELDS) & {
+            "triggering_actor_id", "triggering_actor_type"},
+            {"triggering_actor_id", "triggering_actor_type"})
+        snap = ga.build_snapshot(self.read, self.s,
+                                 lite_outputs=self.f.lite_outputs,
+                                 provenance=self.f.provenance)
+        self.assertEqual(fr.validate_source(self.s, snap)["task-mode"],
+                         "completed-run-readonly")
+        self.assertEqual(snap["run"]["actor_id"], fr.ACTOR_ID)
+        self.assertEqual(snap["run"]["triggering_actor_id"], fr.ACTOR_ID)
+
+    def test_actor_or_triggering_actor_mutation_is_refused_from_either_source(self):
+        official = self._official()
+        cases = [
+            ("actor", {"login": "evil"}, "login or type mismatch"),
+            ("actor", {"id": 41898282}, "numeric ID mismatch"),
+            ("actor", {"type": "Bot"}, "login or type mismatch"),
+            ("actor", {"id": True}, "numeric ID is malformed"),
+            ("actor", {"id": "44139210.0"}, "numeric ID is malformed"),
+            ("actor", {"id": None}, "numeric ID is malformed"),
+            ("actor", "missing", "not an official REST object"),
+            ("actor", [], "not an official REST object"),
+            ("triggering_actor", {"login": "evil"}, "login or type mismatch"),
+            ("triggering_actor", {"id": 41898282}, "numeric ID mismatch"),
+            ("triggering_actor", {"type": "Bot"}, "login or type mismatch"),
+            ("triggering_actor", {"id": True}, "numeric ID is malformed"),
+            ("triggering_actor", "missing", "not an official REST object"),
+        ]
+        for key, change, expect in cases:
+            with self.subTest(key=key, change=str(change)):
+                f = sim.Fixture()
+                f.run[key] = (None if change == "missing" else
+                              {**official, **change} if isinstance(change, dict)
+                              else change)
+                c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+                with self.assertRaisesRegex(fr.Refuse, expect):
+                    ga.build_snapshot(c, f.source(), lite_outputs=f.lite_outputs,
+                                      provenance=f.provenance)
+                self.assertEqual(f.log.modifying(), [])
+
+    def test_same_login_wrong_id_and_same_id_wrong_type_never_cross_substitute(self):
+        # A correct actor object cannot rescue a wrong triggering_actor, and
+        # vice versa: the frozen bug used the triggering object for actor_id.
+        for bad_key, bad in (("actor", {"id": 41898282}),
+                             ("actor", {"type": "Bot"}),
+                             ("triggering_actor", {"id": 41898282}),
+                             ("triggering_actor", {"type": "Bot"})):
+            with self.subTest(bad_key=bad_key, bad=list(bad)):
+                f = sim.Fixture()
+                f.run[bad_key] = {**self._official(), **bad}
+                c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+                with self.assertRaises(fr.Refuse):
+                    ga.build_snapshot(c, f.source(), lite_outputs=f.lite_outputs,
+                                      provenance=f.provenance)
+
+    def test_retry_source_fields_are_labelled_and_same_run_write_requires_them(self):
+        f = sim.Fixture()
+        f.new_task(phase="draft-entry", J="2")
+        c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+        snap = ga.build_snapshot(c, f.source(), lite_outputs=f.lite_outputs,
+                                 write_attempts=2, provenance=f.provenance,
+                                 task=fr.SAME_RUN_DRAFT,
+                                 trusted_record=f.trusted_record)
+        self.assertEqual(snap["run"]["triggering_actor_id"], fr.ACTOR_ID)
+        self.assertEqual(snap["run"]["triggering_actor_type"], fr.ACTOR_TYPE)
+        # A historical, unlabelled read-only sample cannot enter write admission.
+        legacy = json.loads(json.dumps(snap))
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            legacy["run"].pop(key)
+        with self.assertRaisesRegex(fr.Refuse, "retry-source identity is absent"):
+            fr.validate_source(f.source(), legacy, fr.SAME_RUN_DRAFT)
+        for key, value in (("triggering_actor_id", fr.DRAFT_AUTHOR_ID),
+                           ("triggering_actor_type", fr.DRAFT_AUTHOR_TYPE)):
+            bad = {**snap, "run": {**snap["run"], key: value}}
+            with self.subTest(key=key), self.assertRaises(fr.Refuse):
+                fr.validate_source(f.source(), bad, fr.SAME_RUN_DRAFT)
+        # The frozen historical read-only task still works without the labels;
+        # it is never a write-authorization path.
+        self.assertEqual(fr.validate_source(self.s, json.loads(json.dumps(
+            ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs,
+                              provenance=self.f.provenance))))["task-mode"],
+            "completed-run-readonly")
+
+    # ---- pagination: real numeric Link path, locally rebuilt URI ----
+    def _link(self, uri, rel="next"):
+        return f'<{uri}>; rel="{rel}"'
+
+    def _page_sender(self, pages, *, header_key="Link", params=None):
+        """Injected offline sender; records every URL the REAL client sent."""
+        sent = []
+        def sender(req):
+            sent.append(req.url)
+            p = urllib.parse.urlsplit(req.url)
+            pg = int(urllib.parse.parse_qs(p.query).get("page", ["1"])[0])
+            if pg > len(pages):
+                return ga.Response(200, {}, b"[]", req.url)
+            body, link = pages[pg - 1]
+            headers = {header_key: link} if link else {}
+            return ga.Response(200, headers, json.dumps(body).encode(), req.url)
+        return ga.Client(sender, credential=lambda: sim.READ_TOKEN), sent
+
+    def _paged(self, path=ga.REPO + "/actions/runs/51000000001/artifacts",
+               *, pages, purpose="artifacts", params=None):
+        client, sent = self._page_sender(pages, params=params)
+        try:
+            return client.pages(path, purpose, params=params), sent
+        except ga.ApiRefuse as e:
+            return e, sent
+
+    def _numeric(self, path, page, extra=""):
+        return ("https://api.github.com" +
+                path.replace("/repos/" + fr.REPOSITORY,
+                             "/repositories/" + fr.REPOSITORY_ID, 1) +
+                f"?per_page=100&page={page}{extra}")
+
+    def _owner(self, path, page, extra=""):
+        return f"https://api.github.com{path}?per_page=100&page={page}{extra}"
+
+    def test_numeric_and_owner_link_paths_are_controlled_equivalents(self):
+        path = ga.REPO + "/actions/runs/51000000001/artifacts"
+        rows = [{"artifacts": [{"id": "1"}], "total_count": 2},
+                {"artifacts": [{"id": "2"}], "total_count": 2}]
+        for kind, make in (("numeric", self._numeric), ("owner", self._owner)):
+            with self.subTest(kind=kind):
+                pages = [(rows[0], self._link(make(path, 2))), (rows[1], None)]
+                out, sent = self._paged(path, pages=pages)
+                self.assertIsInstance(out, list, out)
+                self.assertEqual([r["id"] for r in out], ["1", "2"])
+                # The API host, path and filters never come from the Link.
+                for url in sent:
+                    p = urllib.parse.urlsplit(url)
+                    self.assertEqual((p.scheme, p.hostname, p.port, p.path),
+                                     ("https", "api.github.com", None, path))
+                self.assertIn("per_page=100", sent[1])
+                self.assertIn("page=2", sent[1])
+                self.assertNotIn("1416703228", sent[1])
+        # A numeric Link is a strict equivalent only for the same suffix.
+        self.assertEqual(ga._next_link(self._link(self._numeric(path, 2)), path, 1), 2)
+        self.assertEqual(ga._next_link(self._link(self._owner(path, 2)), path, 1), 2)
+
+    def test_response_header_name_is_case_insensitive(self):
+        path = ga.REPO + "/releases"
+        sent = []
+        def sender(req):
+            sent.append(req.url)
+            p = urllib.parse.urlsplit(req.url)
+            pg = int(urllib.parse.parse_qs(p.query)["page"][0])
+            body = [{"id": "1"}] if pg == 1 else [{"id": "2"}]
+            link = self._link(self._numeric(path, 2)) if pg == 1 else ""
+            return ga.Response(200, {"lInK": link} if link else {},
+                               json.dumps(body).encode(), req.url)
+        c = ga.Client(sender, credential=lambda: sim.READ_TOKEN)
+        self.assertEqual([r["id"] for r in c.pages(path, "releases")], ["1", "2"])
+        self.assertEqual(len(sent), 2)
+
+    def test_pagination_positive_real_callers_j_single_and_multi_page(self):
+        # Real callers: a bare-array releases/assets endpoint and a real
+        # total_count object endpoint, with the fixed status filter intact.
+        rel = ga.REPO + "/releases"
+        pages = [([{"id": "1"}], self._link(self._numeric(rel, 2))),
+                 ([{"id": "2"}], None)]
+        out, sent = self._paged(rel, pages=pages, purpose="releases")
+        self.assertEqual([r["id"] for r in out], ["1", "2"])
+        jobs = ga.REPO + "/actions/runs/51000000001/attempts/1/jobs"
+        pages = [({"jobs": [{"id": "1"}], "total_count": 2},
+                  self._link(self._owner(jobs, 2))),
+                 ({"jobs": [{"id": "2"}], "total_count": 2}, None)]
+        out, _ = self._paged(jobs, pages=pages, purpose="attempt-jobs")
+        self.assertEqual([r["id"] for r in out], ["1", "2"])
+        runs = ga.REPO + "/actions/workflows/" + fr.WORKFLOW_ID + "/runs"
+        pages = [({"workflow_runs": [], "total_count": 0}, None)]
+        out, sent = self._paged(runs, pages=pages, purpose="concurrency",
+                                params={"status": "in_progress"})
+        self.assertEqual(out, [])
+        self.assertIn("status=in_progress", sent[0])
+
+    def test_pagination_negative_links_are_conservatively_refused(self):
+        path = ga.REPO + "/actions/runs/51000000001/artifacts"
+        good = self._numeric(path, 2)
+        cases = {
+            "http": good.replace("https://", "http://"),
+            "wrong host": good.replace("api.github.com", "evil.example"),
+            "port": good.replace("api.github.com", "api.github.com:443"),
+            "credentials": good.replace("https://", "https://u:p@"),
+            "fragment": good + "#frag",
+            "wrong numeric ID": good.replace("/repositories/" + fr.REPOSITORY_ID,
+                                             "/repositories/1"),
+            "wrong owner": self._owner(path, 2).replace(fr.REPOSITORY, "evil/photocraft"),
+            "wrong suffix": good.replace("/artifacts", "/jobs"),
+            "duplicate per_page": good + "&per_page=100",
+            "duplicate page": good + "&page=2",
+            "malformed query": good + "&broken",
+            "unknown filter": good + "&sort=created",
+            "filter drift": good.replace("per_page=100", "per_page=50"),
+            "page jump": good.replace("page=2", "page=3"),
+            "non-decimal page": good.replace("page=2", "page=02"),
+            "same page": good.replace("page=2", "page=1"),
+            "blank page": good.replace("page=2", "page="),
+        }
+        for name, uri in cases.items():
+            with self.subTest(negative=name):
+                with self.assertRaises(ga.ApiRefuse):
+                    ga._next_link(self._link(uri), path, 1)
+        for header in (self._link(good) + ", " + self._link(good),
+                       self._link(good) + ", " + self._link(self._owner(path, 2)),
+                       self._link(good, "last"),
+                       "<not-a-link"):
+            with self.subTest(header=header[:40]):
+                if header == self._link(good, "last"):
+                    self.assertIsNone(ga._next_link(header, path, 1))
+                elif header.startswith("<not"):
+                    with self.assertRaises(ga.ApiRefuse):
+                        ga._next_link(header, path, 1)
+                else:
+                    with self.assertRaises(ga.ApiRefuse):
+                        ga._next_link(header, path, 1)
+        # A duplicate next link at the real caller is refused, not followed.
+        pages = [({"artifacts": [{"id": "1"}], "total_count": 2},
+                  self._link(good) + ", " + self._link(good))]
+        out, sent = self._paged(path, pages=pages)
+        self.assertIsInstance(out, ga.ApiRefuse)
+        self.assertEqual(len(sent), 1)
+        with self.assertRaisesRegex(ga.ApiRefuse, "repeated next page"):
+            ga._next_link(self._link(good) + ", " + self._link(good), path, 1,
+                          allow_duplicate_next=True)
+
+    def test_pagination_negative_response_shapes_are_explicit_errors(self):
+        path = ga.REPO + "/actions/runs/51000000001/artifacts"
+        good = self._numeric(path, 2)
+        cases = [
+            # name, page 1 body, page 1 link, page 2 body, expected fragment
+            ("bad total type", {"artifacts": [], "total_count": True}, self._link(good),
+             None, "malformed total_count"),
+            ("total drift", {"artifacts": [{"id": "1"}], "total_count": 2},
+             self._link(good), {"artifacts": [], "total_count": 3}, "total_count drifted"),
+            ("too many rows", {"artifacts": [{"id": "1"}], "total_count": 1},
+             self._link(good), {"artifacts": [{"id": "2"}], "total_count": 1},
+             "rows exceed total_count"),
+            ("truncated", {"artifacts": [{"id": "1"}], "total_count": 2},
+             None, None, "truncated paged response"),
+            ("cross-page conflict", {"artifacts": [{"id": "1", "name": "a"}],
+                                     "total_count": 2},
+             self._link(good), {"artifacts": [{"id": "1", "name": "b"}],
+                                "total_count": 2}, "duplicate or conflicting row"),
+            ("wrong shape", {"total_count": 2}, self._link(good), None,
+             "unexpected response shape"),
+            ("scalar row", [1], self._link(good), None, "malformed row"),
+            ("row without ID", [{"name": "a"}], self._link(good), None,
+             "row without a real ID"),
+        ]
+        for name, b1, link, b2, expect in cases:
+            with self.subTest(negative=name):
+                pages = [(b1, link)] + ([(b2, None)] if b2 is not None else [])
+                out, sent = self._paged(path, pages=pages)
+                self.assertIsInstance(out, ga.ApiRefuse, out)
+                self.assertIn(expect, str(out))
+                self.assertLessEqual(len(sent), 2)
+        # A second page that fails is a read error, not a shorter list.
+        client = ga.Client(lambda req: ga.Response(
+            200, {"Link": self._link(good)} if "page=1" in req.url else {},
+            b"[]" if "page=1" in req.url else b"", req.url),
+            credential=lambda: sim.READ_TOKEN)
+        with self.assertRaises(ga.ApiRefuse):
+            client.pages(path, "artifacts")
+        # Untrusted original filters cannot be added through a call site.
+        for params in ({"per_page": "1"}, {"page": "2"}, {"sort": "created"}):
+            with self.subTest(params=params), self.assertRaises(ga.ApiRefuse):
+                ga.Client(self.f.sender, credential=lambda: sim.READ_TOKEN).pages(
+                    path, "artifacts", params=params)

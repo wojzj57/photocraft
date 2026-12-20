@@ -349,14 +349,33 @@ class Client:
         return self.json_call("GET", path, purpose, params=params)
 
     def pages(self, path, purpose, *, params=None):
-        """Follow Link rel="next" only on the same fixed API path and host."""
-        items, page, url = [], 1, None
+        """Follow a verified Link rel="next", always rebuilding the URI locally.
+
+        Real REST Link headers may use the numeric repository path
+        `/repositories/{id}/...` while this adapter's allowlist uses
+        `/repos/{owner}/{repo}/...`. Only the equivalent, ID-verified suffix
+        is accepted; the next URI is reconstructed from THIS adapter's fixed
+        path, host and original filter parameters. A malformed Link, a repeat,
+        a page-number jump or a failed later page is an explicit ApiRefuse,
+        never an empty or truncated list.
+        """
+        base = dict(params or {})
+        if "per_page" in base or "page" in base:
+            raise ApiRefuse("pagination parameters are fixed by the adapter")
+        q = {"per_page": PER_PAGE, **base}
+        if set(q) - {"per_page", "page", "status", "ref", "name"}:
+            raise ApiRefuse("untrusted pagination filter")
+        items, page, seen = [], 1, set()
+        total = None
         while True:
             if page > MAX_PAGES:
                 raise ApiRefuse(f"read-page-{page}: pagination budget exceeded")
-            if url is None:
-                url = API_ROOT + path + "?" + urllib.parse.urlencode(
-                    sorted({"per_page": PER_PAGE, **(params or {})}.items()))
+            # Only the locally rebuilt, fixed URI is ever sent.
+            url = API_ROOT + path + "?" + urllib.parse.urlencode(
+                sorted({**q, "page": str(page)}.items()))
+            if url in seen:
+                raise ApiRefuse(f"read-page-{page}: repeated next page")
+            seen.add(url)
             req = self.build("GET", url, purpose + f"-page-{page}")
             resp = self._send(req)
             try:
@@ -367,42 +386,128 @@ class Client:
                 except (UnicodeDecodeError, ValueError, TypeError) as e:
                     raise ApiRefuse(f"read-page-{page}: malformed response body: "
                                     + redact(str(e), self._secrets())) from None
-                key = next((k for k in ("jobs", "artifacts", "workflow_runs")
-                            if isinstance(chunk, dict) and k in chunk), None)
-                rows = chunk[key] if key else chunk
-                if not isinstance(rows, list):
+                # Real list endpoints: a bare array (releases/assets) OR an
+                # object with exactly one of the real total_count shapes.
+                if isinstance(chunk, list):
+                    rows, count = chunk, None
+                elif isinstance(chunk, dict):
+                    key = next((k for k in ("jobs", "artifacts", "workflow_runs")
+                                if k in chunk), None)
+                    if key is None or not isinstance(chunk[key], list):
+                        raise ApiRefuse(f"read-page-{page}: unexpected response shape")
+                    rows = chunk[key]
+                    count = chunk.get("total_count")
+                    if count is not None and (
+                            isinstance(count, bool) or not isinstance(count, int)
+                            or count < 0):
+                        raise ApiRefuse(f"read-page-{page}: malformed total_count")
+                    if total is None:
+                        total = count
+                    elif count is not None and count != total:
+                        raise ApiRefuse(f"read-page-{page}: total_count drifted")
+                    if total is not None and len(items) + len(rows) > total:
+                        raise ApiRefuse(f"read-page-{page}: rows exceed total_count")
+                else:
                     raise ApiRefuse(f"read-page-{page}: unexpected response shape")
-                items.extend(rows)
-                nxt = _next_link(resp.headers.get("Link", ""), path, page)
+                before = len(items)
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise ApiRefuse(f"read-page-{page}: malformed row")
+                    items.append(row)
+                if len(items) - before != len(rows):
+                    raise ApiRefuse(f"read-page-{page}: row count changed")
+                # A page may repeat an earlier row's ID but with different
+                # bytes: that is a truncated/inconsistent page view, not a
+                # second item. Identical repeats are still a duplicate next
+                # page. Real rows all carry an `id`; its absence is malformed.
+                ids = [str(row.get("id")) for row in items]
+                if any(i == "None" for i in ids):
+                    raise ApiRefuse(f"read-page-{page}: row without a real ID")
+                seen_ids = {}
+                for i, row in enumerate(items):
+                    if i >= before:
+                        break
+                    seen_ids.setdefault(ids[i], row)
+                for row in rows:
+                    key = str(row.get("id"))
+                    other = seen_ids.get(key)
+                    if other is not None and other != row:
+                        raise ApiRefuse(f"read-page-{page}: duplicate or conflicting row")
+                headers = {str(k).lower(): v for k, v in resp.headers.items()}
+                nxt = _next_link(headers.get("link", ""), path, page, q)
             finally:
                 resp.close()
             if nxt is None:
+                if total is not None and len(items) != total:
+                    raise ApiRefuse(f"read-page-{page}: truncated paged response")
                 return items
-            url, page = nxt, page + 1
+            if nxt != page + 1:
+                raise ApiRefuse(f"read-page-{page}: non-consecutive next page")
+            page = nxt
 
 
-def _next_link(header: str, path: str, page: int):
+def _next_link(header: str, path: str, page: int, q: dict | None = None,
+               *, allow_duplicate_next: bool = False):
+    """Verify one Link rel="next" and return its page number, never its URL.
+
+    `q` is the caller's ORIGINAL fixed query (per_page, page-less filters).
+    Response-header lookup is case-insensitive at the caller. Only a single
+    rel="next" is allowed, on the fixed HTTPS api.github.com host, on either
+    the exact owner repository path or the equivalent numeric-ID path with
+    the same suffix. The Link's query must repeat exactly the original
+    filters plus an incremented `page`; duplicate or unknown parameters,
+    a wrong repository, a port or credentials are refused conservatively.
+    """
     if not header:
         return None
+    q = {"per_page": PER_PAGE} if q is None else q
+    if not isinstance(header, str):
+        raise ApiRefuse(f"read-page-{page}: malformed pagination link")
+    # Multiple comma-separated Link values are legal in REST; check each part
+    # against the complete grammar so a truncated fragment cannot pass.
+    parts = header.split(",")
     found = []
-    for part in header.split(","):
-        m = _LINK_RE.search(part)
+    for part in parts:
+        m = _LINK_RE.fullmatch(part.strip())
         if m and "next" in m.group(2).lower().split():
             found.append(m.group(1))
     if not found:
+        if header.strip() and not any(_LINK_RE.fullmatch(p.strip()) for p in parts):
+            raise ApiRefuse(f"read-page-{page}: malformed pagination link")
         return None
-    if len(found) != 1:
+    if len(found) != 1 and not (allow_duplicate_next and len(found) > 1
+                                and len(set(found)) == 1):
         raise ApiRefuse(f"read-page-{page}: ambiguous pagination link")
-    url = found[0]
-    p = urllib.parse.urlsplit(url)
-    if p.scheme != "https" or p.hostname != "api.github.com" or p.path != path \
-            or p.username or p.password or p.fragment:
+    if allow_duplicate_next and len(found) > 1:
+        raise ApiRefuse(f"read-page-{page}: repeated next page")
+    p = urllib.parse.urlsplit(found[0])
+    if p.scheme != "https" or p.hostname != "api.github.com" or p.port \
+            or p.username or p.password or p.fragment or "//" in p.path \
+            or any(c.isspace() for c in p.path):
         raise ApiRefuse(f"read-page-{page}: untrusted pagination link")
-    q = urllib.parse.parse_qs(p.query)
-    if q.get("per_page") != [PER_PAGE] or q.get("page") != [str(page + 1)] \
-            or set(q) - {"per_page", "page", "status", "ref"}:
+    # Owner path, or the numeric-ID path of the SAME verified repository,
+    # with an identical suffix. No arbitrary URL or new endpoint.
+    owner = "/repos/" + fr.REPOSITORY
+    numeric = "/repositories/" + fr.REPOSITORY_ID
+    root = next((x for x in (owner, numeric) if p.path.startswith(x + "/")), None)
+    if root is None or p.path != path.replace(owner, root, 1) \
+            or not path.startswith(owner + "/"):
+        raise ApiRefuse(f"read-page-{page}: untrusted pagination repository or path")
+    try:
+        pairs = urllib.parse.parse_qsl(
+            p.query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        raise ApiRefuse(f"read-page-{page}: untrusted pagination query") from None
+    names = [k for k, _ in pairs]
+    if len(names) != len(set(names)) or set(names) != (set(q) | {"page"}):
         raise ApiRefuse(f"read-page-{page}: untrusted pagination query")
-    return url
+    got = dict(pairs)
+    if any(got[k] != str(v) for k, v in q.items()):
+        raise ApiRefuse(f"read-page-{page}: pagination filter drifted")
+    next_page = got["page"]
+    if not fr.DECIMAL_RE.fullmatch(next_page) or int(next_page) != page + 1:
+        raise ApiRefuse(f"read-page-{page}: non-consecutive next page")
+    return int(next_page)
 
 
 _LINK_RE = _re.compile(r"<([^>]*)>\s*;\s*rel=\"?([^\";]+)\"?")
@@ -476,6 +581,37 @@ def _upstream(client, s) -> dict:
             "name": u.get("name", ""), "body": u.get("body", "")}
 
 
+def _operator_identity(obj, label: str) -> dict:
+    """One official run `actor` / `triggering_actor` object, verified alone.
+
+    Both are the ORIGINAL human operator, but they are distinct REST objects
+    (first dispatch vs. this attempt's trigger). Login, decimal ID and type
+    are checked separately for each; a bool, string, float, wrong login, wrong
+    ID, wrong type, missing or non-object value is an explicit read failure,
+    never a fallback to the other object or to the snapshot's plain fields.
+    """
+    # The frozen policy and its tests expect `Refuse` for an untrusted run
+    # identity; an adapter read failure is never caught and treated as absence.
+    def refuse(why: str):
+        raise fr.Refuse(f"run {label} {why}: {label}")
+
+    if not isinstance(obj, dict):
+        refuse("identity is not an official REST object")
+    login, ident, kind = obj.get("login"), obj.get("id"), obj.get("type")
+    if login != fr.ACTOR or kind != fr.ACTOR_TYPE:
+        refuse("login or type mismatch")
+    # bool is an int subclass; numeric IDs must be real ints or exact decimal
+    # strings, never True/False, floats, "044139210" or a foreign object's ID.
+    if isinstance(ident, bool) or not isinstance(ident, (int, str)) \
+            or (isinstance(ident, int) and ident <= 0):
+        refuse("numeric ID is malformed")
+    if isinstance(ident, str) and not fr.DECIMAL_RE.fullmatch(ident):
+        refuse("numeric ID is malformed")
+    if str(ident) != fr.ACTOR_ID:
+        refuse("numeric ID mismatch")
+    return {"login": login, "id": str(ident), "type": kind}
+
+
 def _run(client, s, upstream) -> dict:
     """Exact run read-back plus explicitly labelled Fork integration facts.
 
@@ -513,6 +649,17 @@ def _run(client, s, upstream) -> dict:
                       ("head_sha", s.source_sha), ("head_branch", s.tag)):
         if str(wr.get(key)) != str(want):
             raise ApiRefuse(f"Lite artifact workflow_run read-back mismatch on {key}")
+    # The original `actor` (first dispatch) and `triggering_actor` (this
+    # attempt's source) are two DIFFERENT official REST objects. Parse and
+    # verify each one's login, numeric ID and type independently; neither may
+    # substitute for the other. The frozen plain snapshot keeps its existing
+    # key names and adds only the two labelled retry-source facts.
+    actor = _operator_identity(r.get("actor"), "actor")
+    trigger = _operator_identity(r.get("triggering_actor"), "triggering_actor")
+    # An adapter-side identity failure must reach the frozen logic as a
+    # refusal too: no caller may catch it and continue with a weaker read.
+    if actor["login"] != s.actor or trigger["login"] != s.actor:
+        raise fr.Refuse("run actor or triggering_actor login mismatch")
     out = {
         "id": str(r.get("id")), "workflow_id": str(r.get("workflow_id")),
         "path": r.get("path"), "event": r.get("event"),
@@ -520,10 +667,12 @@ def _run(client, s, upstream) -> dict:
         "repository_id": str(wr.get("repository_id")),
         "head_repository_id": str(wr.get("head_repository_id")),
         "run_attempt": str(r.get("run_attempt")),
-        "triggering_actor": (r.get("triggering_actor") or {}).get("login"),
-        "actor": (r.get("actor") or {}).get("login"),
-        "actor_id": str((r.get("triggering_actor") or {}).get("id", "")),
-        "actor_type": (r.get("triggering_actor") or {}).get("type"),
+        "triggering_actor": trigger["login"],
+        "actor": actor["login"],
+        "actor_id": actor["id"],
+        "actor_type": actor["type"],
+        "triggering_actor_id": trigger["id"],
+        "triggering_actor_type": trigger["type"],
         "conclusion": r.get("conclusion"),
         "status": r.get("status"),
     }
@@ -540,6 +689,7 @@ def _run(client, s, upstream) -> dict:
 
 TRUSTED_RUN_FIELDS = frozenset({
     "upstream_release_id", "ref_type", "trailers", "tree_sha", "workflow_sha", "prerelease",
+    "triggering_actor_id", "triggering_actor_type",
 })
 
 
