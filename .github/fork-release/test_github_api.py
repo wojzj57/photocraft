@@ -2594,10 +2594,10 @@ class TestIssue26StrictFirstPass(ApiBase):
         )
         with tempfile.TemporaryDirectory() as td:
             for name, jobs in variants:
-                with self.subTest(negative=name), \
-                        self.assertRaises((ga.ApiRefuse, fr.Refuse)):
-                    ga.collect_first_handles(c, {**snap, "jobs": jobs}, s,
-                                             workdir=Path(td))
+                with self.subTest(negative=name):
+                    with self.assertRaises((ga.ApiRefuse, fr.Refuse)):
+                        ga.collect_first_handles(c, {**snap, "jobs": jobs}, s,
+                                                 workdir=Path(td))
         self.assertEqual(f.log.modifying(), [])
 
     def test_strict_refuses_prior_sums_sha_and_carrier_digest_mismatch(self):
@@ -2686,3 +2686,193 @@ class TestIssue26StrictFirstPass(ApiBase):
                         self.assertTrue(target.is_symlink())
                     self.assertEqual(foreign.read_bytes(), b"keep")
                 self.assertEqual(f.log.modifying(), [])
+
+
+class TestIssue26R3FullJobSet(ApiBase):
+    """Full 20-production-job first collection and pre-read/failure bounds."""
+
+    PLATFORM_JOBS = (
+        "platforms / Arch Linux aarch64", "platforms / Arch Linux x86_64",
+        "platforms / Flatpak aarch64", "platforms / Flatpak x86_64",
+        "platforms / FreeBSD aarch64", "platforms / FreeBSD x86_64",
+        "platforms / Git dependencies come from storytold",
+        "platforms / Linux aarch64", "platforms / Linux riscv64",
+        "platforms / Linux x86_64", "platforms / Web (wasm)",
+        "platforms / Windows arm64", "platforms / Windows x64",
+        "platforms / version",
+    )
+
+    def _strict(self, *, mac=True):
+        f = sim.Fixture()
+        f.new_task(phase="inventory-collection", J="1")
+        if not mac:
+            f.jobs = [j for j in f.jobs
+                      if j["name"] != "platforms / macOS universal"]
+        s = fr.Source(**{**f.source().__dict__, "inventory_id": "",
+                         "inventory_outer_sha256": "", "plan_sha256": None,
+                         "sums_sha256": "", "parity_sha256": ""})
+        c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+        snap = ga.build_snapshot(c, s, lite_outputs=f.lite_outputs,
+                                 write_attempts=1, provenance=f.provenance,
+                                 task=fr.INVENTORY_COLLECTION,
+                                 trusted_record=f.trusted_record)
+        snap = {**snap, "parity-raw-bytes": f.parity_copy()["_raw_bytes"]}
+        return f, s, c, snap
+
+    def test_validate_source_and_generator_never_predict_inventory_success(self):
+        f, s, c, snap = self._strict()
+        ident = fr.validate_source(s, snap, fr.INVENTORY_COLLECTION)
+        observed = fr.observed_verdicts(snap, fr.INVENTORY_COLLECTION)
+        self.assertEqual(ident["verdicts"], observed)
+        self.assertNotIn("inventory:success", ident["verdicts"])
+        self.assertEqual(len(ident["verdicts"]), 3)
+        # The terminal contract is unchanged and still has four successes.
+        self.assertEqual(fr.observed_verdicts(snap, fr.PUBLISHER_FINAL),
+                         fr.PUBLISHER_FINAL.job_set.verdicts)
+        with tempfile.TemporaryDirectory() as td:
+            out = ga.collect_first_handles(c, snap, s, workdir=Path(td))
+            self.assertEqual(out["first-pass"]["plan"]["source"]["jobs"],
+                             list(observed))
+            # The pure generator refuses a pre-supplied success as input.
+            with self.assertRaises(fr.Refuse):
+                fr.generate_first_pass(
+                    s, snap, {}, [], None, b"x", {}, [], {},
+                    task=fr.INVENTORY_COLLECTION,
+                    observed=tuple(fr.PUBLISHER_FINAL.job_set.verdicts))
+        self.assertEqual(f.log.modifying(), [])
+
+    def test_both_lawful_row_sets_22_and_23_pass_both_entries(self):
+        for mac, count in ((True, 23), (False, 22)):
+            with self.subTest(mac_placeholder=mac, rows=count):
+                f, s, c, snap = self._strict(mac=mac)
+                self.assertEqual(len(snap["jobs"]), count)
+                observed = fr.check_first_collection_jobs(
+                    snap, fr.INVENTORY_COLLECTION)
+                self.assertEqual(len(observed), 3)
+                self.assertNotIn("inventory:success", observed)
+                self.assertTrue(set(self.PLATFORM_JOBS) <=
+                                {j["name"] for j in snap["jobs"]})
+                with tempfile.TemporaryDirectory() as td:
+                    out = ga.collect_first_handles(c, snap, s, workdir=Path(td))
+                    self.assertEqual(
+                        out["first-pass"]["plan"]["source"]["jobs"],
+                        list(observed))
+                    self.assertNotIn(
+                        "inventory:success",
+                        out["first-pass"]["plan"]["source"]["jobs"])
+                    # The in-memory path is a separate small comparison only.
+                    mem = fr.collect_first_inventory(
+                        s, snap, f.archives(snap), f.parity_copy(),
+                        workdir=Path(td))
+                    self.assertEqual(mem["plan"]["source"]["jobs"],
+                                     list(observed))
+                    self.assertEqual(
+                        ga.canonical_fingerprints(out["handles"]),
+                        mem["fingerprints"])
+                self.assertEqual(f.log.modifying(), [])
+
+    def test_each_real_prerequisite_deleted_or_broken_is_refused(self):
+        f, s, c, snap = self._strict()
+        prod = fr.NEW_TASK_JOB_SET.expected - {fr.NEW_TASK_JOB_SET.write_job}
+        self.assertEqual(len(prod), 20)
+        self.assertEqual(len(self.PLATFORM_JOBS), 14)
+        with tempfile.TemporaryDirectory() as td:
+            for name in sorted(prod - {"inventory"}):
+                with self.subTest(deleted=name):
+                    jobs = [j for j in snap["jobs"] if j["name"] != name]
+                    with self.assertRaises((ga.ApiRefuse, fr.Refuse)):
+                        ga.collect_first_handles(c, {**snap, "jobs": jobs}, s,
+                                                 workdir=Path(td))
+                    with self.assertRaises((ga.ApiRefuse, fr.Refuse)):
+                        fr.collect_first_inventory(
+                            s, {**snap, "jobs": jobs}, f.archives(snap),
+                            f.parity_copy(), workdir=Path(td))
+            for name, mod in (("failure", {"conclusion": "failure"}),
+                              ("fake conclusion", {"conclusion": "success",
+                                                   "status": "queued"}),
+                              ("bad id", {"id": "01"}),
+                              ("bad check", {"check_run_id": True})):
+                with self.subTest(broken=name):
+                    jobs = [{**j, **mod} if j["name"] == "parity" else j
+                            for j in snap["jobs"]]
+                    with self.assertRaises((ga.ApiRefuse, fr.Refuse)):
+                        ga.collect_first_handles(c, {**snap, "jobs": jobs}, s,
+                                                 workdir=Path(td))
+            # write job, real Mac, unknown job, duplicate and mixed retry.
+            for name, jobs in (
+                ("draft ran", snap["jobs"] + [dict(snap["jobs"][0],
+                    name="draft", id="9999", conclusion="success",
+                    status="completed")]),
+                ("real Mac", [{**j, "conclusion": "success"}
+                              if j["name"] == "platforms / macOS universal" else j
+                              for j in snap["jobs"]]),
+                ("unknown", snap["jobs"] + [dict(snap["jobs"][0],
+                    name="evil", id="9998")]),
+                ("duplicate", snap["jobs"] + [dict(snap["jobs"][0])]),
+                ("mixed retry", [{**j, "run_attempt": "2"} for j in snap["jobs"]]),
+            ):
+                with self.subTest(negative=name):
+                    with self.assertRaises((ga.ApiRefuse, fr.Refuse)):
+                        ga.collect_first_handles(c, {**snap, "jobs": jobs}, s,
+                                                 workdir=Path(td))
+        self.assertEqual(len(f.log.modifying()), 0)
+
+    def test_pre_read_budgets_refuse_before_any_member_read(self):
+        saved = (fr.LITE_JSON_BUDGET, fr.LITE_INNER_BUDGET,
+                 fr.LITE_REPORT_BUDGET, fr.LITE_SIDECAR_BUDGET)
+        reads, real = [], ga.stream_asset
+        def sentinel(zf, info, dest, *, owned=False):
+            reads.append(Path(dest).name)
+            return real(zf, info, dest, owned=owned)
+        ga.stream_asset = sentinel
+        try:
+            # Low parity/carrier budget: the declared gate fires first.
+            fr.LITE_JSON_BUDGET = 100
+            f, s, c, snap = self._strict()
+            before = len(f.log.calls)
+            with tempfile.TemporaryDirectory() as td:
+                with self.assertRaises(ga.ApiRefuse) as e:
+                    ga.collect_first_handles(c, snap, s, workdir=Path(td))
+                self.assertIn("declared member exceeds its budget",
+                              str(e.exception))
+                self.assertEqual(reads, [])
+                self.assertEqual(list(Path(td).iterdir()), [])
+            # A low cap must not turn into an accepted empty list.
+            self.assertEqual(f.log.modifying(), [])
+            self.assertGreaterEqual(len(f.log.calls), before)
+        finally:
+            ga.stream_asset = real
+            (fr.LITE_JSON_BUDGET, fr.LITE_INNER_BUDGET,
+             fr.LITE_REPORT_BUDGET, fr.LITE_SIDECAR_BUDGET) = saved
+
+    def test_midstream_and_second_platform_failure_clean_only_our_files(self):
+        real, calls = ga.stream_asset, []
+        def injected(zf, info, dest, *, owned=False):
+            calls.append(Path(dest).name)
+            # Fail after several real member streams (second platform pass).
+            if len(calls) == 8:
+                Path(dest).write_bytes(b"partial")
+                raise OSError("simulated mid-stream failure")
+            return real(zf, info, dest, owned=owned)
+        ga.stream_asset = injected
+        try:
+            f, s, c, snap = self._strict()
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                foreign = root / "OTHER-PERSON-FILE"
+                foreign.write_bytes(b"keep")
+                try:
+                    (root / "FOREIGN-LINK").symlink_to("nowhere")
+                    has_link = True
+                except OSError:
+                    has_link = False
+                with self.assertRaises(ga.ApiRefuse):
+                    ga.collect_first_handles(c, snap, s, workdir=root)
+                self.assertEqual(foreign.read_bytes(), b"keep")
+                if has_link:
+                    self.assertTrue((root / "FOREIGN-LINK").is_symlink())
+                self.assertEqual([p for p in root.iterdir() if p.is_dir()], [])
+                self.assertFalse((root / "nowhere").exists())
+        finally:
+            ga.stream_asset = real
+        self.assertEqual(f.log.modifying(), [])

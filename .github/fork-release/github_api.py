@@ -811,7 +811,12 @@ def build_snapshot(client, s, *, lite_outputs: dict, write_attempts: int = 1,
     if provenance is not None:
         snap["provenance"] = provenance
     identity = fr.validate_source(s, snap, task)   # the same frozen production logic
-    if tuple(identity.get("verdicts", ())) != tuple(task.job_set.verdicts):
+    # A first collection derives only OBSERVED verdicts (no inventory:success);
+    # every other task still requires the full reviewed final contract.
+    want_verdicts = (fr.observed_verdicts(snap, task)
+                     if task is fr.INVENTORY_COLLECTION
+                     else tuple(task.job_set.verdicts))
+    if tuple(identity.get("verdicts", ())) != want_verdicts:
         raise ApiRefuse("derived production verdicts are not explicit successes")
     return snap
 
@@ -1029,7 +1034,7 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
             or s.sums_sha256 or s.parity_sha256:
         raise ApiRefuse("first collection must not carry a prior inventory receipt")
     fr.validate_source(s, snapshot, task)
-    fr.check_first_collection_jobs(snapshot, task)
+    observed = fr.check_first_collection_jobs(snapshot, task)
     groups = fr.expected_groups(s.version)
     lite_name = fr.lite_artifact_name(s.version, s.source_sha, s.run_id, s.run_attempt)
     par_name = fr.parity_artifact_name(s.run_id)
@@ -1053,6 +1058,7 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
     private = Path(_tempfile.mkdtemp(prefix="first-pass-", dir=str(workdir)))
     handles, owned, archive_rows = {}, [], []
     downloaded_ids, parity_bytes = [], None
+    success = False
     report, cases, evidence, pa_row = None, None, None, None
     try:
         for name in sorted(wanted):
@@ -1085,6 +1091,19 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
                 if name == lite_name else {"parity.json"})
             if set(members) != expect:
                 raise ApiRefuse(f"artifact {name}: exact flat member set mismatch")
+            # Exact declared central directory BEFORE any member is
+            # decompressed/streamed; parity carrier has its own 1 MiB cap.
+            with zipfile.ZipFile(path, "r") as zf:
+                gate = fr.check_declared_members(
+                    zf.infolist(), frozenset(expect),
+                    per_member={"parity.json": fr.LITE_JSON_BUDGET},
+                    total_limit=(fr.LITE_REPORT_BUDGET
+                                 if name in (lite_name, par_name)
+                                 else 8 * 1024**3))
+                if name in (lite_name, par_name) and any(
+                        size != gate.get(key)
+                        for key, (size, _sha) in members.items()):
+                    raise ApiRefuse("declared size differs from streamed")
             if name in groups:
                 archive_rows.append({"role": "platform", "artifact-id": str(a["id"]),
                                      "name": a["name"],
@@ -1138,6 +1157,8 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
                         fd = dest.open("xb"); fd.close()
                         owned.append(dest)
                         size, sha = stream_asset(zf, info, dest, owned=True)
+                        if size != gate[key] or size > fr.LITE_JSON_BUDGET:
+                            raise ApiRefuse("parity report exceeds its declared budget")
                         parity_bytes = dest.read_bytes()
         if tuple(sorted(handles)) != tuple(sorted(set(
                 fr.expected_asset_names(s.version)) - {fr.SHA256SUMS_NAME})):
@@ -1175,7 +1196,7 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
             expires_at = pa_row["expires_at"]
         first = fr.generate_first_pass(
             s, snapshot, rows, archive_rows, _Parity(), parity_bytes,
-            report, cases, evidence, task=task)
+            report, cases, evidence, task=task, observed=observed)
         sums_path = private / "SHA256SUMS.txt"
         with sums_path.open("xb") as f:
             f.write(first["sums"])
@@ -1190,6 +1211,7 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
               "sums-sha256": first["sums-sha256"],
               "parity-sha256": first["parity-sha256"],
               "fingerprints": first["fingerprints"]}
+        success = True
         return {"handles": handles, "evidence": ev, "first-pass": first,
                 "carrier-metadata": {"downloaded-ids": tuple(downloaded_ids),
                                      "carriers": tuple(sorted(wanted)),
@@ -1203,9 +1225,11 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
         raise ApiRefuse("first-pass collection failed: "
                         + redact(str(e), client._secrets())) from None
     finally:
-        # Success keeps the private directory (the handles live there);
-        # failure removes it if it is empty of everything we did not create.
-        if not handles:
+        # ONLY on failure: remove this call's private directory, which is
+        # exclusively ours; foreign files/links in `workdir` are untouched.
+        # Success keeps the directory because the 29 handles live there.
+        if not success:
+            _cleanup_owned(owned)
             try:
                 private.rmdir()
             except OSError:
@@ -1388,6 +1412,13 @@ def verify_first_pass_carrier(client, s, snapshot, carrier: dict,
             or not isinstance(outer, str) or not fr.SHA256_RE.fullmatch(outer):
         raise ApiRefuse("16th carrier has no real immutable ID or outer SHA")
     name = fr.inventory_artifact_name(s.run_id)
+    # The declared inventory ID/outer MUST be the real REST row selected by
+    # exact name in this snapshot, not a same-name/different-ID substitute.
+    rows = [x for x in snapshot.get("artifacts", []) if x.get("name") == name]
+    if len(rows) != 1 or str(rows[0].get("id")) != inv_id \
+            or str(rows[0].get("digest")) != "sha256:" + outer \
+            or rows[0].get("expired") is not False or not rows[0].get("expires_at"):
+        raise ApiRefuse("16th carrier is not the real named REST artifact")
     a = client.get(f"{REPO}/actions/artifacts/{inv_id}", "first-pass-carrier")
     if str(a.get("id")) != inv_id or a.get("name") != name \
             or a.get("digest") != "sha256:" + outer:
@@ -1404,9 +1435,17 @@ def verify_first_pass_carrier(client, s, snapshot, carrier: dict,
         raise ApiRefuse("16th carrier bytes differ from the declared outer SHA")
     path, _ = download_archive(client, snapshot, s, name, workdir=workdir)
     try:
-        members = outer_members(path)
-        if set(members) != {"plan.json", "SHA256SUMS.txt"}:
-            raise ApiRefuse("16th carrier has unexpected members")
+        # Full central-directory gate BEFORE decompression/read_bytes.
+        with zipfile.ZipFile(path, "r") as zf:
+            gate = fr.check_declared_members(
+                zf.infolist(), frozenset({"plan.json", "SHA256SUMS.txt"}),
+                per_member={"plan.json": fr.LITE_JSON_BUDGET,
+                            "SHA256SUMS.txt": fr.LITE_JSON_BUDGET},
+                total_limit=fr.LITE_REPORT_BUDGET)
+        members = outer_members(path, max_uncompressed=fr.LITE_REPORT_BUDGET)
+        if set(members) != set(gate) or any(
+                size != gate[key] for key, (size, _sha) in members.items()):
+            raise ApiRefuse("16th carrier declared sizes differ from streamed")
         got, owned = {}, []
         import tempfile as _tempfile
         cdir = Path(_tempfile.mkdtemp(prefix="carrier-first-", dir=str(workdir)))
@@ -1416,11 +1455,15 @@ def verify_first_pass_carrier(client, s, snapshot, carrier: dict,
                     dest = cdir / info.filename
                     fd = dest.open("xb"); fd.close()
                     owned.append(dest)
-                    size, sha = stream_asset(zf, info, dest)
-                    if size != members[info.filename][0] \
+                    size, sha = stream_asset(zf, info, dest, owned=True)
+                    if size != gate[info.filename] \
+                            or size != members[info.filename][0] \
                             or sha != members[info.filename][1]:
                         raise ApiRefuse("carrier member differs from its hash")
-                    got[info.filename] = dest.read_bytes()
+                    if size <= fr.LITE_JSON_BUDGET:
+                        got[info.filename] = dest.read_bytes()
+                    else:
+                        raise ApiRefuse("16th carrier member exceeds read budget")
         finally:
             _cleanup_owned(owned)
             try:

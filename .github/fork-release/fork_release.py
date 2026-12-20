@@ -656,6 +656,34 @@ class Transport:
 # 1. Source binding (pure; snapshot = read-only API responses supplied by caller)
 # ---------------------------------------------------------------------------
 
+def observed_verdicts(snapshot: dict, task: TaskContext) -> tuple:
+    """Derive verdict rows from REAL successful job rows, never constants.
+
+    A first collection cannot report its own success, so `inventory` is
+    excluded here. Completed-run / publisher-final checks still demand the
+    full four-item `task.job_set.verdicts` contract, which is enforced by
+    their own job-row logic before this function is reached.
+    """
+    js = task.job_set
+    if task is not INVENTORY_COLLECTION:
+        return tuple(f"{v.split(':')[0]}:success" for v in js.verdicts)
+    jobs = snapshot.get("jobs")
+    if not isinstance(jobs, list):
+        raise Refuse("no real job rows to derive observed verdicts")
+    rows = {}
+    for j in jobs:
+        if isinstance(j, dict) and j.get("name") not in rows:
+            rows[j.get("name")] = j
+    out = tuple(f"{v.split(':')[0]}:success" for v in js.verdicts
+                if v.split(":")[0] != task.phase_job
+                and rows.get(v.split(":")[0], {}).get("conclusion") == "success"
+                and rows[v.split(":")[0]].get("status") == "completed")
+    if len(out) != len(js.verdicts) - 1 or task.phase_job in {
+            v.split(":")[0] for v in out}:
+        raise Refuse("first collection cannot derive its observed verdicts")
+    return out
+
+
 def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN_TASK) -> dict:
     """Bind every identity field to one approved attempt or raise Refuse.
 
@@ -1026,11 +1054,16 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
         }.items():
             if snapshot["provenance"].get(key) != val:
                 raise Refuse(f"ci-provenance.json mismatch on {key}")
+    # A first collection must NOT report its own success: derive the
+    # observed verdicts from the real successful rows with the SAME strict
+    # checker used by both first-pass entries. All other tasks keep the
+    # reviewed FUTURE final contract (four explicit successes).
+    verdicts = observed_verdicts(snapshot, task)
     return {"version": s.version, "tag": s.tag, "source_sha": s.source_sha,
             "run_id": s.run_id, "run_attempt": s.run_attempt,
             "write_attempt": int(J), "task-mode": task.mode, "task-phase": task.phase,
             "job-contract": task.job_set.label,
-            "verdicts": tuple(f"{v.split(':')[0]}:success" for v in js.verdicts)}
+            "verdicts": verdicts}
 
 
 # ---------------------------------------------------------------------------
@@ -1209,6 +1242,37 @@ def check_lite_declared_sizes(sizes: dict) -> None:
     if zip_name is None or (zip_name + ".sha256") not in sizes \
             or sum(sizes.values()) > LITE_REPORT_BUDGET:
         raise Refuse("Lite artifact declared members or total exceed the reviewed budget")
+
+
+def check_declared_members(infos, want: frozenset, *,
+                           per_member: dict | None = None,
+                           total_limit: int = LITE_REPORT_BUDGET) -> dict:
+    """Pure pre-read gate for one outer ZIP central directory.
+
+    Verifies the EXACT member-name set, uniqueness, regular-file type and
+    positive integer declared sizes, per-member caps and a cumulative cap
+    BEFORE any decompression or read_bytes. Returns {name: declared size}.
+    Used for the Lite carrier, the parity carrier and the 16th inventory
+    carrier, so no path can read an unbounded or duplicated member.
+    """
+    if not isinstance(infos, (list, tuple)) or len(infos) != len(want):
+        raise Refuse("declared member set is not the reviewed exact set")
+    declared, seen = {}, set()
+    for i in infos:
+        name = getattr(i, "filename", None)
+        size = getattr(i, "file_size", None)
+        if not isinstance(name, str) or name in seen or name not in want:
+            raise Refuse("declared member is missing, duplicated or unlisted")
+        seen.add(name)
+        if type(size) is not int or size <= 0:
+            raise Refuse("declared member has no positive integer size")
+        cap = (per_member or {}).get(name, LITE_JSON_BUDGET)
+        if size > cap:
+            raise Refuse(f"declared member exceeds its budget: {name}")
+        declared[name] = size
+    if set(declared) != want or sum(declared.values()) > total_limit:
+        raise Refuse("declared members or cumulative total exceed the reviewed budget")
+    return declared
 
 
 def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict,
@@ -1395,7 +1459,7 @@ def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict,
 
 def _first_inventory_pass(s: Source, snapshot: dict, archives: list[Archive],
                           parity_report: dict, *, workdir: Path,
-                          task: TaskContext) -> dict:
+                          task: TaskContext, observed: tuple) -> dict:
     """The deterministic first-pass evidence generator shared by both paths.
 
     `archives` are exactly the 14 PRODUCING carriers (12 platform groups,
@@ -1552,7 +1616,7 @@ def _first_inventory_pass(s: Source, snapshot: dict, archives: list[Archive],
                     for n, b in assets.items() if n != SHA256SUMS_NAME}
     out = generate_first_pass(s, snapshot, fingerprints, archive_rows,
                               pa, report_bytes, report, cases, evidence,
-                              task=task)
+                              task=task, observed=observed)
     assets[SHA256SUMS_NAME] = out["sums"]
     out["assets"] = assets
     return out
@@ -1561,7 +1625,7 @@ def _first_inventory_pass(s: Source, snapshot: dict, archives: list[Archive],
 def generate_first_pass(s: Source, snapshot: dict, fingerprints: dict,
                         archive_rows: list, pa, report_bytes: bytes,
                         report: dict, cases: list, evidence: dict, *,
-                        task: TaskContext) -> dict:
+                        task: TaskContext, observed: tuple) -> dict:
     """PURE deterministic first-pass evidence generator, shared by BOTH paths.
 
     `fingerprints` maps the 28 already-verified asset names to
@@ -1576,6 +1640,9 @@ def generate_first_pass(s: Source, snapshot: dict, fingerprints: dict,
     """
     if task is not INVENTORY_COLLECTION:
         raise Refuse("first-pass generator needs the reviewed collection task")
+    if not isinstance(observed, tuple) or not observed \
+            or "inventory:success" in observed:
+        raise Refuse("first-pass generator must not predict its own success")
     want = set(expected_asset_names(s.version)) - {SHA256SUMS_NAME}
     if not isinstance(fingerprints, dict) or set(fingerprints) != want \
             or len(fingerprints) != 28:
@@ -1621,7 +1688,7 @@ def generate_first_pass(s: Source, snapshot: dict, fingerprints: dict,
                    "M": s.fork_main_commit, "F": s.source_sha, "Y": s.tree_sha,
                    "V": s.version, "prerelease": s.prerelease,
                    "published_at": s.published_at, "R": s.run_id, "B": s.run_attempt,
-                   "shared-pin": s.shared_pin, "jobs": list(s.verdicts)},
+                   "shared-pin": s.shared_pin, "jobs": list(observed)},
         "archives": sorted(archive_rows, key=lambda r: r["name"]) + [
             {"role": "parity", "artifact-id": pa.artifact_id, "name": pa.name,
              "bytes": pa.size_in_bytes, "sha256": pa.digest,
@@ -1646,14 +1713,24 @@ def generate_first_pass(s: Source, snapshot: dict, fingerprints: dict,
             "fingerprints": tuple(sorted(plan["assets"], key=lambda r: r["name"]))}
 
 
-def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> None:
+def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> tuple:
     """Strict B=J=1 first-collection job rows, from the trusted REST view.
 
-    All 5 completed upstream roles (validate, credits/refresh, Lite build,
-    Lite verify, parity) must be real successful rows; inventory alone is
-    in_progress with no conclusion; the write job and any real Mac row are
-    absent; the three reviewed skipped rows stay exact completed/skipped.
-    The plan itself must never list inventory as a successful verdict.
+    The frozen v1 NEW_TASK_JOB_SET has 21 expected names; excluding the one
+    write job (`draft`) leaves 20 production roles. 19 must be real
+    completed/success rows (12 expanded platform outputs, Git dependencies,
+    version, validate, credits/refresh, both Lite roles, parity); `inventory`
+    alone is in_progress with no conclusion. The Server Linux and shared Draft
+    skipped rows are mandatory and exact; the shared macOS universal
+    placeholder is optional but may only appear as completed/skipped. No
+    write job, unknown job, duplicate, bad ID/check, failure, mixed retry or
+    real Mac runner is accepted.
+
+    Returns the OBSERVED verdict rows for the four reviewed final-contract
+    names, derived from the successful rows only; `inventory` is NOT among
+    them. This is deliberately distinct from `task.job_set.verdicts`, which
+    names the reviewed FUTURE final contract and must still be enforced by
+    completed-run checks.
     """
     if task is not INVENTORY_COLLECTION:
         raise Refuse("first-collection job check needs the reviewed task")
@@ -1661,16 +1738,27 @@ def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> None:
     jobs = snapshot.get("jobs")
     if not isinstance(jobs, list) or not jobs:
         raise Refuse("first collection has no real job rows")
+    required_skipped = js.skipped - {"platforms / macOS universal"}
+    production = js.expected - {js.write_job}
     rows = {}
     for j in jobs:
         if not isinstance(j, dict) or str(j.get("run_attempt")) != "1":
             raise Refuse("first collection has a job from another attempt")
         name = j.get("name")
+        if name not in production and name not in js.skipped:
+            raise Refuse("unknown job in the first-collection attempt")
         if name in rows:
             raise Refuse("duplicate job in the first-collection attempt")
+        if not DECIMAL_RE.fullmatch(str(j.get("id"))) \
+                or not isinstance(j.get("check_run_id"), str) \
+                or not DECIMAL_RE.fullmatch(j["check_run_id"]):
+            raise Refuse("job ID or check_run_id is not a canonical decimal ID")
         rows[name] = j
-    if set(rows) != js.upstream | js.skipped:
+    if not production <= set(rows) or not required_skipped <= set(rows) \
+            or js.write_job in rows:
         raise Refuse("first collection does not list the exact reviewed roles")
+    if set(rows) - production - js.skipped:
+        raise Refuse("first collection has an unreviewed job name")
     for name, j in rows.items():
         if name in js.skipped:
             if j.get("conclusion") != "skipped" or j.get("status") != "completed":
@@ -1681,13 +1769,8 @@ def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> None:
                 raise Refuse("inventory is not the sole in-progress checkpoint")
             continue
         if j.get("conclusion") != "success" or j.get("status") != "completed":
-            raise Refuse(f"a reviewed upstream job is not successful: {name}")
-    if js.write_job in rows or "platforms / macOS universal" in rows and \
-            rows["platforms / macOS universal"].get("conclusion") != "skipped":
-        raise Refuse("first collection ran a write job or a real Mac job")
-    # `task.job_set.verdicts` is the reviewed FUTURE final contract, not a
-    # claim that the current in_progress inventory already succeeded. The
-    # generated plan records this contract, never a self-reported success.
+            raise Refuse(f"a reviewed production job is not successful: {name}")
+    return observed_verdicts(snapshot, task)
 
 
 def collect_first_inventory(s: Source, snapshot: dict, archives: list[Archive],
@@ -1708,9 +1791,10 @@ def collect_first_inventory(s: Source, snapshot: dict, archives: list[Archive],
             or s.sums_sha256 or s.parity_sha256:
         raise Refuse("first collection must not carry a prior inventory receipt")
     validate_source(s, snapshot, task)
-    check_first_collection_jobs(snapshot, task)
+    observed = check_first_collection_jobs(snapshot, task)
     return _first_inventory_pass(s, snapshot, archives, parity_report,
-                                 workdir=workdir, task=task)
+                                 workdir=workdir, task=task,
+                                 observed=observed)
 
 
 def build_inventory(s: Source, snapshot: dict, archives: list[Archive],

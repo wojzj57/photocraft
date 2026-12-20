@@ -413,9 +413,14 @@ class Fixture:
         self.phase, self.J = phase, str(J)
         js = fr.NEW_TASK_JOB_SET
         current = ("inventory" if phase == "inventory-collection" else "draft")
-        # At inventory collection downstream platform jobs have not started;
-        # ALL required prerequisites plus the current inventory job are listed.
-        wanted = (js.upstream | {current}
+        # First collection: ALL 20 production jobs of the reviewed v1 set
+        # (19 completed successes + the in_progress inventory), plus the
+        # exact skipped rows. The optional shared Mac placeholder may appear
+        # as an exact completed/skipped row; no real Mac runner is simulated.
+        # Inventory collection: the 20 production roles with inventory as
+        # the sole in_progress checkpoint. Draft entry / publisher final keep
+        # the full expected set with their own phase semantics.
+        wanted = (js.expected - {js.write_job}
                   if phase == "inventory-collection" else js.expected)
         rows = []
         for i, n in enumerate(sorted(wanted)):
