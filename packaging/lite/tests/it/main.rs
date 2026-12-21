@@ -201,10 +201,43 @@ fn kit_recipe_and_resources_are_self_consistent() {
     assert_eq!(kit_sha, compat["kitSha256"].as_str().unwrap());
     assert_eq!(compat["recipeId"], kit::RECIPE_ID);
     let inputs = compat["inputs"].as_array().unwrap();
-    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs.len(), 3);
     for r in inputs {
         assert_eq!(r["recipeId"], kit::RECIPE_ID);
+        assert_eq!(r["front"].as_object().unwrap().len(), 6);
         assert_eq!(r["post"].as_object().unwrap().len(), 4);
+        assert_eq!(r["version"], compat["inputsVersion"]);
+        assert_eq!(r["id"].as_str().unwrap(), r["id"].as_str().unwrap().trim());
+    }
+    // The three audited families are distinct by their six-file front image and id; a reused
+    // image would make recipe selection ambiguous. Their four post images keep the exact
+    // io-bytes-v1 shape, and only the two root images differ across the two Fork families.
+    let ids: Vec<&str> = inputs.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    let sixes: Vec<&str> = inputs.iter().map(|r| r["sixSha256"].as_str().unwrap()).collect();
+    for i in 0..inputs.len() {
+        for j in (i + 1)..inputs.len() {
+            assert_ne!(ids[i], ids[j]);
+            assert_ne!(sixes[i], sixes[j]);
+        }
+    }
+    let [official, fork, rgb8] = [&inputs[0], &inputs[1], &inputs[2]];
+    assert_eq!(rgb8["id"], "fork-0.24.6-rgb8");
+    assert_eq!(rgb8["kind"], fork["kind"]);
+    assert_eq!(rgb8["lockSha256"], fork["lockSha256"]);
+    assert_ne!(rgb8["contentSha256"], fork["contentSha256"]);
+    for path in [".cargo/config.toml", "crates/io/Cargo.toml", "crates/io/src/lib.rs", "rust-toolchain.toml"] {
+        assert_eq!(rgb8["front"][path], fork["front"][path], "{path} front image changed");
+    }
+    // The audited toolchain and Cargo config are the same bytes in the official family too.
+    for path in [".cargo/config.toml", "rust-toolchain.toml"] {
+        assert_eq!(rgb8["front"][path], official["front"][path]);
+    }
+    for path in ["crates/io/Cargo.toml", "crates/io/src/lib.rs"] {
+        assert_eq!(rgb8["post"][path], fork["post"][path], "{path} post image changed");
+    }
+    for path in ["Cargo.toml", "Cargo.lock"] {
+        assert_ne!(rgb8["front"][path], fork["front"][path], "{path} front image did not change");
+        assert_ne!(rgb8["post"][path], fork["post"][path], "{path} post image did not change");
     }
     // The kit must carry the audited `.cargo/config.toml` bytes: strict report checking
     // without --source needs them even from a clean cwd with no parent Cargo config.
@@ -238,6 +271,54 @@ fn kit_recipe_and_resources_are_self_consistent() {
     }
     let _: Value = kit::tools_spec().unwrap();
     let _ = kit::kit_dir();
+}
+
+/// Q-03: the third audited family is a real, exact structural entry, not a widened match.
+/// Its six front images, four post images, content digest and recipe selection are derived
+/// from the same normalized inputs that `--plan` uses; an unknown layout must still fail.
+#[test]
+fn rgb8_family_is_an_exact_audited_recipe() {
+    let compat = kit::load_compat().unwrap();
+    let inputs = compat["inputs"].as_array().unwrap();
+    assert_eq!(inputs.len(), 3);
+    let rgb8 = &inputs[2];
+    assert_eq!(rgb8["id"], "fork-0.24.6-rgb8");
+    assert_eq!(rgb8["recipeId"], kit::RECIPE_ID);
+    assert_eq!(rgb8["kind"], "git-and-snapshot");
+    assert_eq!(rgb8["version"], compat["inputsVersion"]);
+    assert_eq!(rgb8["lockSha256"], "version-normalized");
+    let six = rgb8["sixSha256"].as_str().unwrap();
+    let content = rgb8["contentSha256"].as_str().unwrap();
+    assert_eq!(six.len(), 64);
+    assert_eq!(content.len(), 64);
+    assert_eq!(source::recipe(&compat, six, content, "any-lock").unwrap()["id"], rgb8["id"]);
+    // A different six-file digest is still an unsupported layout, not a third-family match.
+    assert!(source::recipe(&compat, &"0".repeat(64), content, "any-lock").unwrap_err().contains("unsupported source layout"));
+    // A non-normalized lock field and a wrong recipe id are still refused for this family.
+    let mut wrong = compat.clone();
+    wrong["inputs"][2]["recipeId"] = json!("other-recipe");
+    assert!(source::recipe(&wrong, six, content, "any-lock").unwrap_err().contains("recipe id mismatch"));
+    let mut wrong = compat.clone();
+    wrong["inputs"][2]["lockSha256"] = json!("0".repeat(64));
+    assert!(source::recipe(&wrong, six, content, "any-lock").unwrap_err().contains("Cargo.lock mismatch"));
+    // A snapshot-mode family still requires its recorded whole-tree content digest.
+    let mut wrong = compat.clone();
+    wrong["inputs"][2]["kind"] = json!("snapshot");
+    assert!(source::recipe(&wrong, six, &"0".repeat(64), "any-lock").unwrap_err().contains("snapshot full content mismatch"));
+    // Duplicate six-file images would make selection ambiguous.
+    let mut wrong = compat.clone();
+    wrong["inputs"][1]["sixSha256"] = json!(six);
+    assert!(source::recipe(&wrong, six, content, "any-lock").unwrap_err().contains("ambiguous compat recipe"));
+    // Declared front/post images are part of the audited recipe data: altering any one of
+    // them changes recipeSha256, so a forged entry cannot be blessed by a stale digest.
+    let text = fs::read_to_string(kit::resource("compat.toml")).unwrap();
+    let front = rgb8["front"]["Cargo.lock"].as_str().unwrap();
+    let forged = text.replace(&format!(r#""Cargo.lock" = "{front}""#), &format!(r#""Cargo.lock" = "{}""#, "0".repeat(64)));
+    assert_ne!(forged, text);
+    assert_ne!(kit::recipe_digest(&forged), compat["recipeSha256"].as_str().unwrap());
+    for path in ["Cargo.toml", "Cargo.lock", "crates/io/Cargo.toml", "crates/io/src/lib.rs"] {
+        assert_eq!(rgb8["post"][path].as_str().unwrap().len(), 64, "{path} post image");
+    }
 }
 
 /// Run `git` in `dir` and return its stdout, with stderr in any failure message.

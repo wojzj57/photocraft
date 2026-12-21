@@ -20,25 +20,41 @@ pub(crate) fn composite_stack_at_with<A: BufferAlloc>(
     scope: advanced::Scope,
     alloc: &A,
 ) -> Result<(), A::Error> {
+    composite_stack_range_with(layers, 0, layers.len(), backdrop, cx, scope, alloc)
+}
+
+pub(crate) use photocraft_rgb8::policy::clipping_groups;
+
+/// Composite `layers[from..to]` onto `backdrop`, like [`composite_stack_at_with`]. The RGB8
+/// byte-path tails are analysed over the whole `layers` list, so a prefix-cached render that
+/// composites a slice of the root stack sees the same tail as the full render. `from` and `to`
+/// must lie on clipping-group boundaries (the prefix cache splits only there).
+pub(crate) fn composite_stack_range_with<A: BufferAlloc>(
+    layers: &[Layer],
+    from: usize,
+    to: usize,
+    backdrop: &mut Buffer,
+    cx: &Ctx,
+    scope: advanced::Scope,
+    alloc: &A,
+) -> Result<(), A::Error> {
+    let to = to.min(layers.len());
+    let from = from.min(to);
     // Shallow knockouts stop at the bottom of this stack: the backdrop it starts from.
-    let floor = if !scope.root && advanced::needs_floor(layers) { Some(alloc.clone(backdrop)?) } else { None };
-    let mut i = 0;
-    while i < layers.len() {
+    let floor = if !scope.root && advanced::needs_floor(&layers[from..to]) { Some(alloc.clone(backdrop)?) } else { None };
+    // Per-layer RGB8 byte-path tails (same grouping as the loop below); empty when the path is off.
+    let tails = crate::rgb8::stack_tails(layers, backdrop.rect, cx, alloc.render_mode());
+    for (g, (i, j)) in clipping_groups(layers).enumerate() {
         let base = &layers[i];
-        // Collect the clipping group: following layers with `clipped = true`.
-        let mut j = i + 1;
-        while j < layers.len() && layers[j].clipped && !base.clipped {
-            j += 1;
-        }
         let clipped = &layers[i + 1..j];
-        if base.visible {
+        if i >= from && i < to && base.visible {
             let ko = advanced::knockout_target_with(base, floor.as_ref(), backdrop.rect, cx, scope, alloc)?;
+            let _byte_tail = tails.get(g).cloned().map(crate::rgb8::TailGuard::set);
             composite_layer_with(base, clipped, backdrop, cx, ko.as_deref(), scope, alloc)?;
             if let (LayerContent::Adjustment(_), Some(q)) = (&base.content, adjustment_quantum(cx.depth)) {
                 quantize(backdrop, q);
             }
         }
-        i = j.max(i + 1);
     }
     Ok(())
 }
@@ -325,6 +341,7 @@ fn composite_artboard_with<A: BufferAlloc>(
     scope: advanced::Scope,
     alloc: &A,
 ) -> Result<(), A::Error> {
+    let _no_bytes = crate::rgb8::TailGuard::set(crate::rgb8::ByteTail::Disabled);
     let board = ab.rect.intersect(&backdrop.rect);
     if board.is_empty() {
         return Ok(());
@@ -369,16 +386,24 @@ pub(crate) fn composite_pixel_layer(layer: &Layer, surf: &Surface, backdrop: &mu
     }
     let mv = mask_vals(layer, rect, cx);
     let gamma = text_gamma(layer);
+    // RGB8 byte-exact path for a qualifying layer over an opaque byte-aligned backdrop, row by
+    // row; the same kernel as the buffer path's `blend_layer_rgb8`.
+    let plan = crate::rgb8::plan(layer, cx, None);
+    let view = plan.and_then(|_| crate::rgb8::view(rect));
     let mut row = vec![[0.0f32; 4]; w];
     for (ry, dst) in backdrop.px.chunks_exact_mut(w).enumerate() {
         let y = rect.y0 + ry as i32;
         surf.read_rgba_into(Rect::new(rect.x0, y, rect.x1, y + 1), &mut row);
-        if let Some(m) = mv.as_ref().and_then(|m| m.get(ry * w..(ry + 1) * w)) {
+        let mask_row = mv.as_ref().and_then(|m| m.get(ry * w..(ry + 1) * w));
+        if let Some(m) = mask_row {
             for (p, k) in row.iter_mut().zip(m) {
                 p[3] *= k;
             }
         }
-        blend_span_fill(dst, &row, rect.x0, y, layer.blend, layer.opacity, layer.fill_opacity, gamma);
+        match (plan, &view) {
+            (Some(plan), Some(view)) => crate::rgb8::blend_row(dst, &row, mask_row, plan, view, ry * w),
+            _ => blend_span_fill(dst, &row, rect.x0, y, layer.blend, layer.opacity, layer.fill_opacity, gamma),
+        }
     }
     recycle_mask(mv);
 }
@@ -433,15 +458,8 @@ fn composite_layer_plain_with<A: BufferAlloc>(
     // while such a group's blend modes still reach the backdrop (passthrough_clipping_mask_blendmode).
     // A group with Blend If renders isolated too: an adjustment inside it no longer changes the
     // layers beneath (#9554).
-    let clip_base_adjusts = clipped.iter().any(|c| c.visible)
-        && matches!(&layer.content, LayerContent::Group(g) if g.children.iter().any(|c| c.visible && matches!(c.content, LayerContent::Adjustment(_))));
     if let LayerContent::Group(g) = &layer.content
-        && layer.frame.is_none()
-        && layer.blend == BlendMode::PassThrough
-        && layer.fill_opacity >= 1.0
-        && !effects::has_effects(layer)
-        && !clip_base_adjusts
-        && !blend_if_active(layer, cx.mode)
+        && photocraft_rgb8::policy::passes_through(layer, clipped, blend_if_active(layer, cx.mode))
     {
         let needs_mix = opacity < 1.0 || layer.mask.is_some() || layer.vector_mask.is_some();
         let has_clipped = clipped.iter().any(|c| c.visible);
@@ -449,8 +467,14 @@ fn composite_layer_plain_with<A: BufferAlloc>(
         let before = if needs_mix || has_clipped { Some(alloc.clone(backdrop)?) } else { None };
         composite_stack_at_with(&g.children, backdrop, cx, scope.pass_through(), alloc)?;
         if needs_mix && let Some(before) = &before {
-            let mv = mask_vals(layer, rect, cx);
+            let mv = crate::rgb8::group_mask(layer, rect, !clipped.is_empty(), cx).values;
+            let rgb8 = cx.depth == photocraft_color::SampleType::U8 && cx.mode == photocraft_color::ColorMode::Rgb;
             for (i, (p, a)) in backdrop.px.iter_mut().zip(&before.px).enumerate() {
+                // An empty part of a mask mixes the opaque backdrop with
+                // itself. Even a one-ulp drift could invalidate a byte base.
+                if rgb8 && opacity == 1.0 && a[3] == 1.0 && *p == *a {
+                    continue;
+                }
                 let k = opacity * mask_k(&mv, i);
                 let b = *p;
                 // Coverage mixes premultiplied colour; the stored buffer remains straight alpha.
@@ -475,7 +499,11 @@ fn composite_layer_plain_with<A: BufferAlloc>(
         // them, each placed over the original backdrop) is added to the
         // pass-through result. Exact when the children blend Normal, close
         // otherwise (matches psd-tools clipping-mask3/4/5).
-        if has_clipped && let (Some(before), Some(iso)) = (before, render_content_with(layer, rect, cx, alloc)?) {
+        // The isolated term uses the same scanline origin as the group mix.
+        if has_clipped
+            && let Some(before) = before
+            && let Some(iso) = crate::content::render_masked_content_with(layer, rect, cx, alloc, |l, r, cx| crate::rgb8::group_mask(l, r, true, cx).values)?
+        {
             let mut clipped_iso = alloc.clone(&iso)?;
             advanced::composite_clipped_with(clipped, &mut clipped_iso, cx, alloc)?;
             let mut without = alloc.clone(&before)?;
@@ -609,7 +637,9 @@ fn composite_layer_plain_with<A: BufferAlloc>(
     }
     let Some(mut content) = render_content_with(layer, rect, cx, alloc)? else { return Ok(()) };
     advanced::composite_clipped_with(clipped, &mut content, cx, alloc)?;
-    blend_layer_into(backdrop, &content, layer, cx, text_gamma(layer));
+    if !blend_layer_rgb8(backdrop, &content, layer, clipped, cx, alloc) {
+        blend_layer_into(backdrop, &content, layer, cx, text_gamma(layer));
+    }
     Ok(())
 }
 /// A layer with effects (and its clipping group) onto `backdrop`.
@@ -628,11 +658,13 @@ fn composite_layer_effects_with<A: BufferAlloc>(layer: &Layer, clipped: &[Layer]
     advanced::composite_clipped_with(clipped, &mut content, cx, alloc)?;
     let vstroke = parts.as_ref().map(|(s, m)| effects::VectorStroke { stroke: s, mask: m.as_deref() });
     let maps = effect_maps_with(layer, rect, cx, alloc)?;
+    // A clipping base can have ordinary layer settings even with visible clipped children.
+    let exterior_light = (!clipped.iter().any(|c| c.visible)).then_some(&cx.light);
     effects::composite_with_effects_prepared_with(
         layer,
         &content,
         backdrop,
-        (&maps, vstroke, adjustment_quantum(cx.depth)),
+        (&maps, vstroke, adjustment_quantum(cx.depth), exterior_light),
         effects_frames(layer, cx.canvas),
         cx.patterns,
         alloc,
@@ -689,6 +721,9 @@ pub(crate) fn texture_ctx<'a>(layer: &Layer, region: Rect, cx: &Ctx<'a>) -> effe
 /// Composite `layer` onto `base` restricted to the base's alpha (clipping mask semantics),
 /// honouring its channel restrictions and Blend If.
 pub(crate) fn composite_atop_with<A: BufferAlloc>(layer: &Layer, base: &mut Buffer, cx: &Ctx, alloc: &A) -> Result<(), A::Error> {
+    // A clipped/atop composite (including a clipped pass-through group's opaque base clone) is
+    // outside the byte model: its whole subtree keeps the float path.
+    let _no_bytes = crate::rgb8::TailGuard::set(crate::rgb8::ByteTail::Disabled);
     let w = channel_weights(layer, cx.mode);
     let blend_if = blend_if_active(layer, cx.mode);
     let before = if w.is_some() || blend_if { Some(alloc.clone(base)?) } else { None };
@@ -808,7 +843,7 @@ fn composite_atop_any_with<A: BufferAlloc>(layer: &Layer, base: &mut Buffer, cx:
             layer,
             &content,
             &mut opaque,
-            (&maps, vstroke, adjustment_quantum(cx.depth)),
+            (&maps, vstroke, adjustment_quantum(cx.depth), None),
             effects_frames(layer, cx.canvas),
             cx.patterns,
             alloc,
@@ -979,3 +1014,27 @@ fn blend_span_g(dst: &mut [[f32; 4]], src: &[[f32; 4]], x0: i32, y: i32, mode: B
 #[cfg(test)]
 #[path = "blend_if_split_fade_tests.rs"]
 mod blend_if_split_fade_tests;
+
+/// Blends a layer's rendered `content` into `backdrop` with the RGB8 byte-exact path (the same
+/// row kernel as [`composite_pixel_layer`]) when the layer qualifies and its tail is byte-safe;
+/// returns `false` to keep the existing float path.
+pub(crate) fn blend_layer_rgb8<A: BufferAlloc>(backdrop: &mut Buffer, content: &Buffer, layer: &Layer, _clipped: &[Layer], cx: &Ctx, alloc: &A) -> bool {
+    let Some(plan) = crate::rgb8::plan(layer, cx, alloc.render_mode()) else {
+        return false;
+    };
+    let rect = backdrop.rect;
+    let w = rect.width() as usize;
+    if w == 0 || content.rect != rect || content.px.len() != backdrop.px.len() {
+        return false;
+    }
+    let Some(view) = crate::rgb8::view(rect) else {
+        return false;
+    };
+    let mv = if layer.mask.as_ref().is_some_and(|m| m.enabled) { mask_vals(layer, rect, cx) } else { None };
+    for (ry, (dst, src)) in backdrop.px.chunks_mut(w).zip(content.px.chunks(w)).enumerate() {
+        let mask_row = mv.as_ref().and_then(|m| m.get(ry * w..(ry + 1) * w));
+        crate::rgb8::blend_row(dst, src, mask_row, plan, &view, ry * w);
+    }
+    recycle_mask(mv);
+    true
+}

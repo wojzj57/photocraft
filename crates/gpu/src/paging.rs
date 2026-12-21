@@ -10,18 +10,14 @@ pub(crate) fn cell_rect(c: Cell, page: u32) -> Rect {
 
 /// `r` cut along the grid of `step`-sized squares (row-major).
 pub(crate) fn grid_rects(r: Rect, step: u32) -> Vec<Rect> {
+    grid_windows(r, step).collect()
+}
+
+/// Stream subdivisions of a page without retaining the grid for a deep stack.
+pub(crate) fn grid_windows(r: Rect, step: u32) -> impl Iterator<Item = Rect> {
     let s = step.max(1) as i32;
-    let mut out = Vec::new();
-    let mut y = r.y0.div_euclid(s) * s;
-    while y < r.y1 {
-        let mut x = r.x0.div_euclid(s) * s;
-        while x < r.x1 {
-            out.push(Rect::new(x, y, x.saturating_add(s), y.saturating_add(s)).intersect(&r));
-            x = x.saturating_add(s);
-        }
-        y = y.saturating_add(s);
-    }
-    out
+    let axis = move |a: i32, b: i32| (a.div_euclid(s) * s..b).step_by(s as usize);
+    axis(r.y0, r.y1).flat_map(move |y| axis(r.x0, r.x1).map(move |x| Rect::new(x, y, x.saturating_add(s), y.saturating_add(s)).intersect(&r)))
 }
 
 /// Number of rectangles `grid_rects` would produce, without allocating them during preflight.
@@ -47,6 +43,16 @@ pub(crate) fn uniform_buffer_len(chunks: usize, passes: usize, limit: u64) -> Re
         return Err(Unsupported("GPU compositor uniform offsets exceed u32".into()));
     }
     usize::try_from(bytes).map_err(|_| too_large())
+}
+
+/// A caller-owned encoder holds all uniform buffers until submission. Each
+/// window repeats the passes and has one record per output chunk. Page,
+/// window and chunk grids are nested powers of two.
+pub(crate) fn after_uniforms(region: Rect, side: u32, chunk: u32, passes: usize, budget: u64) -> Result<u64, Unsupported> {
+    let windows = grid_rect_count(region, side)? as u64;
+    let chunks = grid_rect_count(region, side.min(chunk))? as u64;
+    let records = windows.saturating_mul(passes as u64).saturating_add(chunks);
+    budget.checked_sub(records.saturating_mul(STRIDE)).ok_or_else(|| Unsupported("uniform uploads exceed a single encoder's staging limit".into()))
 }
 
 /// The reach up to which each distance field must be exact (the largest any program asks for).

@@ -35,6 +35,7 @@ use photocraft_raster::{Surface, Tile};
 use crate::plan::Kernel;
 
 mod builders;
+pub(crate) use builders::byte_glow;
 
 /// Input of a map stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -189,6 +190,7 @@ impl MapProgram {
 }
 
 struct B {
+    rgb8: bool,
     stages: Vec<Stage>,
     fields: Vec<(FieldKind, i32)>,
 }
@@ -322,15 +324,88 @@ impl StrokeShape {
 #[cfg(test)]
 pub(crate) fn program(e: &Effect, light: &GlobalLight, vector_shape: bool) -> MapProgram {
     let shape = if vector_shape { StrokeShape::VectorOutline } else { StrokeShape::Raster };
-    program_with(e, light, shape, &[], (0.0, 0.0))
+    program_with(e, light, shape, &[], (0.0, 0.0), false)
+}
+
+pub(crate) fn rgb8(mode: photocraft_color::ColorMode, depth: photocraft_color::SampleType) -> bool {
+    mode == photocraft_color::ColorMode::Rgb && depth == photocraft_color::SampleType::U8
+}
+
+// Mirrors compose's private byte_shadow_width and byte_exterior. The old masks
+// remain available in the same program for pixels with a nonempty backdrop.
+fn byte_shadow_width(s: &photocraft_doc::Shadow) -> Option<f32> {
+    use photocraft_color::BlendMode;
+    let (r, bw) = photocraft_compose::effects::spread_split(s.size, s.spread);
+    let n = bw.round();
+    (matches!(s.common.blend, BlendMode::Normal | BlendMode::Multiply)
+        && matches!(s.contour, Contour::Linear)
+        && !s.anti_alias
+        && s.noise == 0.0
+        && r >= 1.0
+        && n > 1.0
+        && s.size <= photocraft_compose::effects::MAX_REACH
+        && (0.0..=photocraft_compose::effects::MAX_REACH).contains(&s.distance))
+    .then_some(n)
+}
+
+pub(crate) fn byte_exterior(doc: &photocraft_doc::Document, layer: &Layer) -> bool {
+    use photocraft_color::BlendMode;
+    use photocraft_doc::{FxPaint, StrokePosition};
+    if !matches!(layer.content, LayerContent::Raster(_))
+        || layer.clipped
+        || layer.mask.as_ref().is_some_and(|m| m.enabled)
+        || layer.vector_mask.as_ref().is_some_and(|m| m.enabled)
+        || layer.blend != BlendMode::Normal
+        || layer.opacity != 1.0
+        || layer.fill_opacity != 1.0
+        || !layer.advanced.is_default()
+        || layer.excluded_channels != 0
+        || !layer.blend_if.is_default()
+    {
+        return false;
+    }
+    let mut shadow = false;
+    let mut stroke = false;
+    for item in layer.effects.items.iter().filter(|e| e.enabled()) {
+        match item {
+            Effect::DropShadow(s) if !shadow && byte_shadow_width(s).is_some() => shadow = true,
+            Effect::Stroke(st)
+                if !stroke
+                    && st.position == StrokePosition::Outside
+                    && st.size > 0.0
+                    && st.size.fract() == 0.0
+                    && !photocraft_compose::effects::stroke_outside_exact(st.size)
+                    && !st.overprint
+                    && matches!(st.paint, FxPaint::Color(_))
+                    && st.common.blend == BlendMode::Normal
+                    && st.common.opacity == 1.0 =>
+            {
+                stroke = true
+            }
+            _ => return false,
+        }
+    }
+    // A clipping base is not itself marked clipped. Check its siblings here so
+    // preflight, map keys and paint agree, including bases nested in a group.
+    let Some((&index, parent)) = doc.layers.index().path(layer.id).and_then(|path| path.split_last()) else { return false };
+    let siblings = if parent.is_empty() { Some(doc.layers.as_slice()) } else { doc.layer_at(parent).and_then(Layer::children) };
+    let Some((base, above)) = siblings.and_then(|s| s.get(index..)).and_then(|s| s.split_first()) else { return false };
+    (shadow || stroke) && std::ptr::eq(base, layer) && !above.iter().take_while(|c| c.clipped).any(|c| c.visible)
+}
+
+/// Preflight, page reach and execution must use the same layer geometry and precision.
+pub(crate) fn program_for(doc: &photocraft_doc::Document, f: &crate::plan::FxLayer<'_>, e: &Effect) -> MapProgram {
+    let anchor = f.layer.effects.reference.unwrap_or((f64::from(f.bounds.x0), f64::from(f.bounds.y0)));
+    let bytes = rgb8(doc.mode, doc.depth) && (!matches!(e, Effect::DropShadow(_) | Effect::Stroke(_)) || byte_exterior(doc, &f.layer));
+    program_with(e, &doc.global_light, StrokeShape::of(&f.layer), &doc.patterns, anchor, bytes)
 }
 
 /// The map program of one enabled effect (`build_maps`); bevel textures tile `patterns` from
 /// `anchor` (`effects::TextureCtx`).
-pub(crate) fn program_with(e: &Effect, light: &GlobalLight, stroke_shape: StrokeShape, patterns: &[Pattern], anchor: (f64, f64)) -> MapProgram {
-    let mut b = B { stages: Vec::new(), fields: Vec::new() };
+fn program_with(e: &Effect, light: &GlobalLight, stroke_shape: StrokeShape, patterns: &[Pattern], anchor: (f64, f64), rgb8: bool) -> MapProgram {
+    let mut b = B { rgb8, stages: Vec::new(), fields: Vec::new() };
     let maps = match e {
-        Effect::DropShadow(s) | Effect::InnerShadow(s) => b.shadow(s, light, matches!(e, Effect::InnerShadow(_))),
+        Effect::DropShadow(s) | Effect::InnerShadow(s) => b.shadow(s, light, matches!(e, Effect::InnerShadow(_)), stroke_shape),
         Effect::OuterGlow(g) | Effect::InnerGlow(g) => b.glow(g, matches!(e, Effect::InnerGlow(_))),
         Effect::Satin(s) => b.satin(s),
         Effect::BevelEmboss(bv) => b.bevel(bv, light, patterns, anchor),
@@ -603,6 +678,8 @@ pub(crate) fn group_key(layer: &Layer, light: &GlobalLight, pin: &mut dyn FnMut(
         (l.visible, l.clipped, l.opacity.to_bits(), l.fill_opacity.to_bits(), format!("{:?}", l.blend)).hash(h);
         match &l.content {
             LayerContent::Group(g) => {
+                // These switches also determine a child group's mask coverage.
+                (l.excluded_channels, l.frame.is_some(), g.artboard.is_some(), g.frame_stroke.is_some()).hash(h);
                 for c in &g.children {
                     walk(c, h, pin);
                 }

@@ -217,11 +217,22 @@ pub(super) fn vector_mask_rasterize(s: &mut Session, p: &Value) -> Result<Value>
     s.edit("Rasterize Vector Mask", |doc, _| {
         let area = doc.bounds();
         let depth = doc.depth;
+        // Decide on the intact group, before either mask is taken. A clipping
+        // base excludes hard byte coverage, but has the same feather.
+        let group = doc.layer(id).filter(|l| l.is_group()).and_then(|layer| {
+            use photocraft_vector::{CompiledVectorMask, feather};
+            let native = doc.mode == photocraft_color::ColorMode::Rgb && depth == photocraft_color::SampleType::U8;
+            if let Some(mask) = photocraft_rgb8::masks::GroupFeather::new(layer, area, native, feather_sigma, feather::reach, feather::path_area) {
+                return Some(mask.surface(CompiledVectorMask::new, CompiledVectorMask::render_sequential, feather::gaussian));
+            }
+            let clipped = photocraft_rgb8::rectangles::clipped_above(doc, layer)?;
+            photocraft_rgb8::rectangles::group_mask_in(doc, layer, clipped, feather::path_area)
+        });
         let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
         let soft = l.vector_mask.as_ref().is_some_and(|v| v.enabled)
             && (l.vector_mask.as_ref().is_some_and(|v| feather_sigma(v.feather) > 0.0)
                 || l.mask.as_ref().is_some_and(|m| m.enabled && (feather_sigma(m.feather) > 0.0 || m.density < 1.0)));
-        let shown = if soft { combined_mask(l, area) } else { None };
+        let shown = if soft && group.is_none() { combined_mask(l, area) } else { None };
         let vm = l.vector_mask.take().ok_or_else(|| EngineError::Other("layer has no vector mask".into()))?;
         let mut mask = l.mask.take().unwrap_or_else(|| {
             let mut m = photocraft_doc::LayerMask::reveal_all();
@@ -229,6 +240,19 @@ pub(super) fn vector_mask_rasterize(s: &mut Session, p: &Value) -> Result<Value>
                 photocraft_raster::Surface::with_default(photocraft_color::PixelFormat::new(photocraft_color::ColorMode::Grayscale, depth, false), &[1.0]);
             m
         });
+        if let Some(group) = group {
+            // Keep the reveal-all default beyond the canvas. Copy the displayed
+            // coverage one tile at a time without any canvas-sized float planes.
+            let mut samples = Vec::new();
+            for tile in area.tiles() {
+                let part = area.intersect(&tile.rect());
+                group.read_region_into(part, &mut samples);
+                mask.surface.write_region(part, &samples);
+            }
+            mask.surface.prune();
+            l.mask = Some(mask);
+            return Ok(());
+        }
         if let Some(shown) = shown {
             // Past the canvas the pixel mask keeps its own (density-applied) default, as below.
             let d = mask.surface.default_pixel().first().copied().unwrap_or(1.0);

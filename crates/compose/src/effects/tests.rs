@@ -1,5 +1,163 @@
 use super::*;
 
+// Synthetic sloping edge and colours, independent of any document or reference image.
+mod rgb8_exterior {
+    use super::*;
+    use photocraft_color::{Color, ColorMode, SampleType};
+    use photocraft_doc::{Document, FxCommon, StrokeFx};
+    use photocraft_geom::Size;
+
+    fn scene() -> (Document, Shadow, StrokeFx) {
+        let mut doc = Document::new("slope", Size::new(64, 48), ColorMode::Rgb, SampleType::U8);
+        let mut layer = Layer::raster("edge", doc.pixel_format());
+        for y in 12..36 {
+            layer.surface_mut().unwrap().fill_rect(Rect::new(17 + (y - 12) / 2, y, 44, y + 1), &[0.2, 0.5, 0.6, 1.0]);
+        }
+        doc.layers.push(layer);
+        let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { panic!("a drop shadow") };
+        shadow.color = Color::BLACK;
+        shadow.use_global_light = false;
+        shadow.angle = 0.0;
+        shadow.distance = 4.0;
+        shadow.size = 8.0;
+        shadow.spread = 0.25;
+        shadow.common.opacity = 1.0;
+        let stroke = StrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            paint: FxPaint::Color(Color::WHITE),
+            position: StrokePosition::Outside,
+            size: 4.0,
+            overprint: false,
+        };
+        (doc, shadow, stroke)
+    }
+
+    #[test]
+    fn a_shadow_fits_the_original_build_budget_whole_and_clipped() {
+        let (mut doc, mut shadow, _) = scene();
+        shadow.use_global_light = true;
+        doc.global_light.angle = 180.0;
+        doc.layers[0].effects.items = vec![Effect::DropShadow(shadow)];
+        for opacity in [0.5, 1.0] {
+            doc.layers[0].opacity = opacity;
+            let patterns = PreparedPatterns::new(&doc.patterns, PREPARED_PATTERN_BYTES);
+            let mut cx = crate::Ctx::for_doc(&doc, &patterns);
+            let layer = &doc.layers[0];
+            let region = crate::effect_region(layer, doc.bounds(), &cx).0;
+            let plane = region.width() as usize * region.height() as usize * size_of::<f32>();
+            // A small cap admitting the source, shape and one shadow, with no spare plane.
+            let budget = 3 * plane;
+            assert!((map_count(layer) + 1) * plane <= budget, "opacity {opacity}");
+            assert!(crate::effect_maps(layer, doc.bounds(), &cx).bytes() + plane <= budget);
+            let whole = crate::render(&doc, doc.bounds());
+            assert!(whole.get(49, 20)[3] > 0.0);
+            cx.fx_over_budget = true;
+            let part = Rect::new(34, 15, 53, 27);
+            let tile = crate::render_tiled_with(&doc, part, 8, &cx);
+            assert!(crate::effect_region(layer, part, &cx).1);
+            for y in part.y0..part.y1 {
+                for x in part.x0..part.x1 {
+                    assert_eq!(tile.get(x, y), whole.get(x, y), "opacity {opacity} at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_and_stroke_round_separately_before_mixing_on_clear_pixels() {
+        let (mut doc, mut shadow, stroke) = scene();
+        let mut draw = |items| {
+            doc.layers[0].effects.items = items;
+            crate::render(&doc, doc.bounds())
+        };
+        let full = draw(vec![Effect::DropShadow(shadow.clone())]);
+        shadow.common.opacity = 0.5;
+        let half = draw(vec![Effect::DropShadow(shadow.clone())]);
+        let line = draw(vec![Effect::Stroke(stroke.clone())]);
+        let both = draw(vec![Effect::Stroke(stroke), Effect::DropShadow(shadow)]);
+        let byte = |v: f32| (v * 255.0).round() as u32;
+        // The right edge shifted four pixels left and grew two. Width six
+        // leaves three, two and one nonzero taps outside the original edge.
+        for (x, taps) in (44..48).zip((0..=3).rev()) {
+            let weight = (1..=taps).sum::<u32>();
+            assert_eq!(byte(full.get(x, 20)[3]), (255 * weight + 18) / 36);
+        }
+        // The one-byte end of the straight band is followed by clear pixels.
+        assert!(line.get(48, 20)[3] > 0.0 && line.get(49, 20)[3] == 0.0);
+        let mut mixed = 0;
+        for (i, p) in both.px.iter().enumerate() {
+            let s = byte(line.px[i][3]);
+            let h = byte(half.px[i][3]);
+            if s == 255 {
+                continue;
+            }
+            assert_eq!(h, byte(full.px[i][3]).div_ceil(2));
+            if s > 0 && h > 0 {
+                let a = s + ((255 - s) * h + 127) / 255;
+                assert_eq!(byte(p[3]), a);
+                assert_eq!(byte(p[0]), (255 * s + a / 2) / a);
+                mixed += 1;
+            }
+        }
+        assert!(mixed > 0);
+    }
+
+    #[test]
+    fn preserve_float_effects_on_translucent_backdrops_and_excluded_stacks() {
+        let (mut doc, shadow, stroke) = scene();
+        let rect = doc.bounds();
+        let pair = vec![Effect::DropShadow(shadow.clone()), Effect::Stroke(stroke.clone())];
+        doc.layers[0].effects.items = pair.clone();
+        let mut base = Layer::raster("partial", doc.pixel_format());
+        base.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 64, 24), &[0.3, 0.8, 0.4, 0.5]);
+        doc.layers.insert(0, base);
+        let bytes = crate::render(&doc, rect);
+        doc.depth = SampleType::U16;
+        let floats = crate::render(&doc, rect);
+        let split = 24 * rect.width() as usize;
+        assert_eq!(bytes.px[..split], floats.px[..split]);
+        assert_ne!(bytes.px[split..], floats.px[split..]);
+        doc.depth = SampleType::U8;
+        doc.layers[1].clipped = true;
+        let clipped = crate::render(&doc, rect);
+        doc.depth = SampleType::U16;
+        assert_eq!(clipped, crate::render(&doc, rect));
+        doc.depth = SampleType::U8;
+        let mut layer = doc.layers.pop().unwrap();
+        layer.clipped = false;
+        layer.mask = Some(photocraft_doc::LayerMask::reveal_all());
+        assert_eq!(crate::render_layer_in(&doc, &layer, rect), crate::render_layer(&layer, rect));
+        layer.mask = None;
+        let mut child = Layer::raster("clipped", doc.pixel_format());
+        child.clipped = true;
+        child.surface_mut().unwrap().fill_rect(Rect::new(25, 18, 30, 23), &[1.0; 4]);
+        doc.layers = vec![layer.clone(), child].into();
+        let clipped_base = crate::render(&doc, rect);
+        doc.depth = SampleType::U16;
+        assert_eq!(clipped_base, crate::render(&doc, rect));
+        doc.depth = SampleType::U8;
+        for st in [
+            StrokeFx { size: 3.5, ..stroke.clone() },
+            StrokeFx { size: STROKE_CHAMFER_MAX, ..stroke.clone() },
+            StrokeFx { position: StrokePosition::Inside, ..stroke.clone() },
+            StrokeFx { paint: FxPaint::Gradient(Gradient::default()), ..stroke.clone() },
+            StrokeFx { common: FxCommon::new(BlendMode::Normal, 0.5), ..stroke.clone() },
+        ] {
+            layer.effects.items = vec![Effect::Stroke(st)];
+            assert_eq!(crate::render_layer_in(&doc, &layer, rect), crate::render_layer(&layer, rect));
+        }
+        for extra in [Effect::InnerShadow(shadow.clone()), Effect::Stroke(stroke), Effect::DropShadow(shadow.clone())] {
+            layer.effects.items = pair.clone();
+            layer.effects.items.push(extra);
+            assert_eq!(crate::render_layer_in(&doc, &layer, rect), crate::render_layer(&layer, rect));
+        }
+        for s in [Shadow { spread: 0.0, ..shadow.clone() }, Shadow { noise: 0.2, ..shadow.clone() }, Shadow { anti_alias: true, ..shadow }] {
+            layer.effects.items = vec![Effect::DropShadow(s)];
+            assert_eq!(crate::render_layer_in(&doc, &layer, rect), crate::render_layer(&layer, rect));
+        }
+    }
+}
+
 /// Runs `f` with every parallel pass on this thread using `n` threads (1 = in order), whatever its size.
 fn with_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<usize>);
@@ -120,6 +278,38 @@ fn running_sum_tent_matches_the_kernel() {
             assert!((a - b).abs() < 1e-5, "width {width}: {a} vs {b}");
         }
     }
+}
+
+#[test]
+fn whole_window_tent_centres_odd_and_even_impulses_including_at_edges() {
+    for n in [3usize, 4] {
+        let side = 2 * n + 1;
+        for (x, y) in [(n, n), (0, side - 1)] {
+            let mut m = Map::new(side, side, 0.0);
+            m.v[y * side + x] = 1.0;
+            blur::tent_axes(&mut m, n as f32, true, |v| v as f32, |v| v as f32);
+            for (i, &v) in m.v.iter().enumerate() {
+                let hits = n.saturating_sub(x.abs_diff(i % side)) * n.saturating_sub(y.abs_diff(i / side));
+                assert!((v - hits as f32 / n.pow(4) as f32).abs() <= f32::EPSILON);
+            }
+        }
+    }
+}
+
+#[test]
+fn whole_window_tent_rounds_each_axis_at_its_own_precision() {
+    // A one-column input halves each sample horizontally. Tripling that result
+    // and storing it as f32 gives [0.5, 0.5, the float just below 0.5].
+    let third = 1.0f32 / 3.0;
+    let mut m = Map { w: 1, h: 3, v: vec![third, third, third.next_down()] };
+    let byte = |v: f64| (v * 255.0).round() as f32;
+    blur::tent_axes(&mut m, 2.0, true, |v| (3.0 * v) as f32, byte);
+
+    // The middle 1:2:1 average is below the half step. Narrowing it before
+    // the byte store, or keeping the horizontal result in f64, rounds up.
+    let centre = (1.5 + f64::from(0.5f32.next_down())) / 4.0;
+    assert!(byte(centre) < byte(f64::from(centre as f32)));
+    assert_eq!(m.get(0, 1), byte(centre));
 }
 
 #[test]
@@ -324,6 +514,107 @@ fn emboss_width_rounds_up_and_shades_past_the_blur() {
     let row = 39 + reach + 1; // last shape row + reach + 1: height 0, neighbour above raised
     assert!(m[1].v[row * 60 + 30] > 0.0, "{}", m[1].v[row * 60 + 30]);
     assert_eq!(m[1].v[(row + 1) * 60 + 30], 0.0);
+}
+
+fn emboss_maps(shape: &Map, b: &Bevel, rgb8: bool) -> Vec<Map> {
+    let mut layer = Layer::raster("Emboss", photocraft_color::PixelFormat::RGBA8);
+    layer.effects.items.push(Effect::BevelEmboss(b.clone()));
+    let rect = Rect::new(0, 0, shape.w as i32, shape.h as i32);
+    let light = GlobalLight::default();
+    let maps = if rgb8 {
+        let patterns = PreparedPatterns::new(&[], PREPARED_PATTERN_BYTES);
+        build_maps_prepared(&layer, shape.v.clone(), rect, &light, &no_tex(), &patterns, true)
+    } else {
+        // No document: this entry point retains the original lighting even for an RGBA8 layer.
+        build_maps(&layer, shape.v.clone(), rect, &light, &no_tex())
+    };
+    maps.per[0].clone()
+}
+
+#[test]
+fn smooth_emboss_preserves_the_shading_of_faint_source_pixels() {
+    let mut shape = square(48, 12, 36);
+    let b = Bevel { size: 8.0, depth: 2.0, ..bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth) };
+    let g = bevel_geom(&b);
+    let row = 12 - g.width as usize;
+    let alpha = 1.0 / 255.0;
+    shape.v[row * shape.w + 12..row * shape.w + 36].fill(alpha);
+    let maps = emboss_maps(&shape, &b, true);
+    // The extra row is symmetric around the sample, so it contributes no normal of its own.
+    let mut h = shape.clone();
+    tent(&mut h, g.width);
+    let y = row as i64;
+    let slope = (h.get(24, y + 1) - h.get(24, y - 1)) * 0.5 * g.depth;
+    let (se, ce) = b.altitude.to_radians().sin_cos();
+    let highlight = ((slope * ce + se) / (1.0 + slope * slope).sqrt() - se) / (1.0 - se);
+    assert_eq!(maps[0].get(24, y), highlight * alpha + highlight * (1.0 - alpha));
+
+    // Replace the row with one faint pixel at the corner of the support square.
+    // Even coverage too small to affect the normal must prevent clipping.
+    shape.v[row * shape.w + 12..row * shape.w + 36].fill(0.0);
+    let r = g.width as usize - 1;
+    shape.v[(row - r) * shape.w + 24 - r] = f32::from_bits(1);
+    let original = emboss_maps(&shape, &b, false);
+    assert!(original[0].get(24, y) > 0.0);
+    let clipped = emboss_maps(&shape, &b, true);
+    assert_eq!(clipped[0].get(24, y).to_bits(), original[0].get(24, y).to_bits());
+    assert_eq!(clipped[0].get(25, y), 0.0);
+}
+
+#[test]
+fn smooth_emboss_requires_a_real_rgb8_document() {
+    use photocraft_color::{ColorMode, SampleType};
+    use photocraft_doc::Document;
+    use photocraft_geom::Size;
+
+    let b = Bevel { size: 8.0, ..bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth) };
+    let rect = Rect::new(12, 12, 36, 36);
+    let sample = 8 * 48 + 24;
+    let doc = |mode, pixel: &[f32]| {
+        let mut d = Document::new("Emboss", Size::new(48, 48), mode, SampleType::U8);
+        let mut layer = Layer::raster("Square", d.pixel_format());
+        layer.surface_mut().unwrap().fill_rect(rect, pixel);
+        layer.effects.items.push(Effect::BevelEmboss(b.clone()));
+        d.layers.push(layer);
+        d
+    };
+    let rgb = doc(ColorMode::Rgb, &[0.3, 0.6, 0.2, 1.0]);
+    assert_eq!(crate::render(&rgb, rgb.bounds()).px[sample][3], 0.0);
+    assert!(crate::render_layer(&rgb.layers[0], rgb.bounds()).px[sample][3] > 0.0);
+    let cmyk = doc(ColorMode::Cmyk, &[0.3, 0.6, 0.2, 0.1, 1.0]);
+    let inks = crate::cmyk::render_cmyk(&cmyk, cmyk.bounds()).expect("channel-wise emboss");
+    assert!(inks.px[sample][4] > 0.0);
+}
+
+#[test]
+fn smooth_emboss_limits_both_outer_slopes_to_the_unsoftened_shape() {
+    let shape = square(56, 16, 40);
+    let maps = |b: &Bevel| emboss_maps(&shape, b, true);
+    for (size, soften, depth, up) in [(7.0, 3.0, 0.5, true), (12.0, 0.0, 2.0, false), (15.0, 2.0, 1.0, false)] {
+        let b = Bevel { size, soften, depth, up, ..bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth) };
+        let m = maps(&b);
+        let pillow = maps(&Bevel { style: BevelStyle::PillowEmboss, ..b.clone() });
+        let original = emboss_maps(&shape, &b, false);
+        let g = bevel_geom(&b);
+        // At the last covered row only the tip of the triangular profile overlaps the square.
+        let reach = g.width as i64 - 1;
+        for (edge, step, colour) in [(16, -1, usize::from(!up)), (39, 1, usize::from(up))] {
+            let at = |d| m[colour].get(28, edge + d * step);
+            assert_eq!(at(0), pillow[colour].get(28, edge));
+            assert!(at(reach) > 0.0);
+            assert_eq!(at(reach).to_bits(), original[colour].get(28, edge + reach * step).to_bits());
+            assert_eq!(at(reach + 1), 0.0);
+            assert!(original[colour].get(28, edge + (reach + 1) * step) > 0.0);
+            assert!(pillow[1 - colour].get(28, edge + (reach + 1) * step) > 0.0);
+        }
+    }
+    // Small or odd boxes, fractional settings and anti-aliased gloss retain their outer slope.
+    for (size, soften) in [(4.0, 0.0), (9.0, 0.0), (7.5, 2.0), (8.0, 1.5)] {
+        let b = Bevel { size, soften, ..bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth) };
+        assert!(maps(&b)[1].get(28, 39 + bevel_geom(&b).width as i64) > 0.0);
+    }
+    let aa = Bevel { size: 8.0, gloss_anti_alias: true, ..bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth) };
+    assert!(maps(&aa)[1].get(28, 39 + bevel_geom(&aa).width as i64) > 0.0);
 }
 
 /// A `len` x `wid` bar through the middle of a `w` x `h` map at `deg` degrees, anti-aliased by

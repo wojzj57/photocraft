@@ -162,7 +162,31 @@ pub(super) fn box_line(src: &[f64], x0: i64, dst: &mut [f64], bw: f32) {
 
 /// Two box passes along a line, exactly the convolution with [`tent_kernel`] (zero outside): the
 /// first pass is evaluated `r` samples beyond each end so the second sees what lies there.
-fn tent_line(src: &[f32], dst: &mut [f32], bw: f32) {
+fn tent_line(src: &[f32], dst: &mut [f32], bw: f32, whole: bool, store: &impl Fn(f64) -> f32) {
+    if whole {
+        // Opposite windows cancel the half-pixel shift of an even width. Keep the
+        // first pass beyond the edge: mid[i] sums src[i+1-n..=i] with zero padding,
+        // then output i sums mid[i..i+n]. Normalise only at the axis boundary.
+        let n = bw as usize;
+        let mut mid = vec![0.0; src.len() + n - 1];
+        let mut sum = 0.0;
+        for (i, v) in mid.iter_mut().enumerate() {
+            if i >= n {
+                sum -= f64::from(src[i - n]);
+            }
+            if i < src.len() {
+                sum += f64::from(src[i]);
+            }
+            *v = sum;
+        }
+        let mut sum: f64 = mid[..n - 1].iter().sum();
+        for (i, d) in dst.iter_mut().enumerate() {
+            sum += mid[i + n - 1];
+            *d = store(sum / (n * n) as f64);
+            sum -= mid[i];
+        }
+        return;
+    }
     let (r, _, _) = box_geom(bw);
     let s: Vec<f64> = src.iter().map(|v| f64::from(*v)).collect();
     let mut mid = vec![0.0f64; src.len() + 2 * r as usize];
@@ -171,7 +195,7 @@ fn tent_line(src: &[f32], dst: &mut [f32], bw: f32) {
     // `mid[k]` holds position k - r: output position p reads index p + r.
     box_line(&mid, r, &mut out, bw);
     for (d, v) in dst.iter_mut().zip(out) {
-        *d = v as f32;
+        *d = store(v);
     }
 }
 
@@ -219,7 +243,7 @@ pub(super) fn tent(m: &mut Map, w: f32) {
     if tent_kernel(w).0 == 0 || m.v.is_empty() {
         return;
     }
-    tent_fast(m, w);
+    tent_axes(m, w, false, |v| v as f32, |v| v as f32);
 }
 
 /// [`tent`] as a direct convolution with [`tent_kernel`] (the GPU's way; tests compare).
@@ -256,13 +280,17 @@ pub(super) fn tent_direct(m: &mut Map, w: f32) {
     }
 }
 
-fn tent_fast(m: &mut Map, w: f32) {
+/// Two boxes per axis, with independent writeback after each axis. Whole windows
+/// give taps (w - |i|) / w². Otherwise use the centred fractional box on both passes.
+pub(super) fn tent_axes(m: &mut Map, w: f32, whole: bool, x_store: impl Fn(f64) -> f32 + Sync, y_store: impl Fn(f64) -> f32 + Sync) {
+    if whole && !(w > 1.0 && w <= MAX_REACH && w.fract() == 0.0) {
+        return;
+    }
     let (mw, mh) = (m.w, m.h);
-    let twice = |s: &[f32], d: &mut [f32]| tent_line(s, d, w);
     let mut a = vec![0.0f32; m.v.len()];
-    rows_par(&m.v, &mut a, mw, twice);
+    rows_par(&m.v, &mut a, mw, |s, d| tent_line(s, d, w, whole, &x_store));
     let t = transpose_map(&a, mw, mh);
     let mut b = vec![0.0f32; t.len()];
-    rows_par(&t, &mut b, mh, twice);
+    rows_par(&t, &mut b, mh, |s, d| tent_line(s, d, w, whole, &y_store));
     m.v = transpose_map(&b, mh, mw);
 }

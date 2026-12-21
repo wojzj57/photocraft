@@ -65,7 +65,7 @@ use paint::{glow_map, lut_at, noise, offset, shadow_map};
 
 /// `true` if the layer has at least one enabled effect and the master switch is on.
 pub fn has_effects(layer: &Layer) -> bool {
-    layer.effects.enabled && layer.effects.items.iter().any(Effect::enabled)
+    photocraft_rgb8::policy::has_effects(layer)
 }
 
 /// Whether an enabled effect is laid out over the layer's frame ([`crate::effects_frame`]), so
@@ -267,6 +267,7 @@ pub struct FxMaps {
 
 /// The arrays of [`FxMaps`], all over its `rect` (row-major).
 pub struct FxArrays {
+    pub(crate) fx_rgb8: bool,
     shape: Map,
     /// Per enabled effect (in `items` order): the maps it paints through.
     per: Vec<Vec<Map>>,
@@ -340,7 +341,8 @@ impl FxMaps {
             _ => false,
         };
         let (a, b) = (&*self.arrays, &*other.arrays);
-        map(&a.shape, &b.shape)
+        a.fx_rgb8 == b.fx_rgb8
+            && map(&a.shape, &b.shape)
             && a.per.len() == b.per.len()
             && a.per.iter().zip(&b.per).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| map(p, q)))
             && a.bevel_paint == b.bevel_paint
@@ -435,6 +437,9 @@ mod tests;
 
 #[cfg(test)]
 mod outer_glow_range_one_tests;
+
+#[cfg(test)]
+mod outer_glow_spread_tests;
 
 #[cfg(test)]
 mod satin_anti_alias_tests;

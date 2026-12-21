@@ -160,10 +160,14 @@ pub struct OpenPreview {
     /// warp, Free Transform the layer's render with it; leaving or re-entering Warp mode, and
     /// Undo across it, swap them.
     other_texels: Option<OtherTexels>,
+    /// The flat source when the active texture feeds a stored Smart Object warp.
+    unwarped: Option<Box<UnwarpedSource>>,
     /// A box over several layers (#6501): their composite, which `textures` holds.
     several: Option<Several>,
     /// The moving layer's clipping group (#6700), composited through `styled`.
     clip: Option<clip::ClipPreview>,
+    /// A lifted selection's source texels for adjustments that can change coverage.
+    lifted_adjustments: Option<Box<preview::LiftedAdjustments>>,
     /// The document area `textures` cover when it is more than the box's frame: a paragraph's
     /// letters that draw outside its text box, or point type's ink past its text box (faux italic,
     /// baseline shift, overhanging glyphs, #20036). They are mapped through the frame's transform.
@@ -201,8 +205,10 @@ impl OpenPreview {
             committing: None,
             content_aware: None,
             other_texels: None,
+            unwarped: None,
             several: None,
             clip: None,
+            lifted_adjustments: None,
             texture_rect: None,
         }
     }
@@ -254,6 +260,7 @@ impl Several {
                     let _ = preview::use_unfiltered_smart_pixels(live, l);
                 }
             }
+            preview::preserve_group_masks(live, &mut d, *id, None);
         }
         for (id, surf) in lifted {
             if let Some(s) = d.layer_mut(*id).and_then(|l| l.surface_mut()) {
@@ -324,12 +331,21 @@ fn style_reach(doc: &Document, ids: &[LayerId]) -> i32 {
     reach
 }
 
+/// The placed pixels before the stored warp and the area its mesh maps.
+/// Keep them for mask refreshes without reopening the Smart Object's source.
+struct UnwarpedSource {
+    content: LayerContent,
+    bounds: photocraft_geom::Rect,
+    max_side: usize,
+}
+
 /// The preview texels of the transform mode the session is not in ([`OpenPreview::other_texels`]).
 /// The box each covers is the session's own: its undo steps bring the box with the warp.
 struct OtherTexels {
     texture: PreviewTextures,
     /// The document area `texture` covers when it is more than the frame ([`OpenPreview::texture_rect`]).
     texture_rect: Option<photocraft_geom::Rect>,
+    unwarped: Option<Box<UnwarpedSource>>,
 }
 
 /// Swaps the session's texels with the other mode's, when there are any: the stored warp's edit
@@ -338,6 +354,7 @@ fn swap_mode_texels(pv: &mut OpenPreview) {
     if let Some(o) = pv.other_texels.as_mut() {
         std::mem::swap(&mut pv.textures, &mut o.texture);
         std::mem::swap(&mut pv.texture_rect, &mut o.texture_rect);
+        std::mem::swap(&mut pv.unwarped, &mut o.unwarped);
     }
 }
 

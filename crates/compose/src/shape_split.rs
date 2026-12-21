@@ -148,9 +148,7 @@ fn fitting_cache(sh: &ShapeLayer, fmt: PixelFormat) -> Option<&Surface> {
     sh.cache.as_ref().filter(|cache| fmt.mode != ColorMode::Cmyk || (cache.format().mode == fmt.mode && cache.format().alpha))
 }
 
-fn split_in_format(sh: &ShapeLayer, canvas: Rect, fmt: PixelFormat) -> Option<(Surface, Surface)> {
-    let generation = photocraft_raster::spill::read_error_generation();
-    sh.stroke.as_ref()?;
+fn split_key(sh: &ShapeLayer, canvas: Rect, fmt: PixelFormat) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (canvas.x0, canvas.y0, canvas.x1, canvas.y1).hash(&mut h);
     fmt.hash(&mut h);
@@ -165,7 +163,24 @@ fn split_in_format(sh: &ShapeLayer, canvas: Rect, fmt: PixelFormat) -> Option<(S
             (k.tx, k.ty, std::sync::Arc::as_ptr(t) as usize).hash(&mut h);
         }
     }
-    let key = h.finish();
+    h.finish()
+}
+
+/// Borrow just the requested stroke tiles. Do not build a canvas-sized split
+/// on a miss or hold the cache lock while reading possibly spilled pixels.
+pub(crate) fn cached_stroke(sh: &ShapeLayer, canvas: Rect, rect: Rect) -> Option<Surface> {
+    let key = split_key(sh, canvas, PixelFormat::RGBA8);
+    let entries = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let ((_, stroke), _, _) = entries.0.get(&key)?;
+    let mut view = Surface::new(PixelFormat::RGBA8);
+    view.put_tiles(rect.tiles().filter_map(|t| stroke.tile(t).map(|tile| (t, tile.clone()))));
+    Some(view)
+}
+
+fn split_in_format(sh: &ShapeLayer, canvas: Rect, fmt: PixelFormat) -> Option<(Surface, Surface)> {
+    let generation = photocraft_raster::spill::read_error_generation();
+    sh.stroke.as_ref()?;
+    let key = split_key(sh, canvas, fmt);
     if let Some(parts) = get(cache(), key) {
         return Some(parts);
     }

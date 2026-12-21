@@ -10,8 +10,8 @@ recipeId = "io-bytes-v1"
 # Documentation only: the workspace version at which these two layout families were audited.
 # A pure patch-version bump reuses them; the real version is read from the input and is never gated.
 inputsVersion = "0.24.6"
-kitSha256 = "e417c5ad6776dbcdf3120939f6d6a52e120f83bfda821001b18c3aac15b5c90a"
-recipeSha256 = "0c7ff0d54573a8d9fe9e20b4a1d6eea3c3910fd5b631240971990882e57877d5"
+kitSha256 = "cca388d132ef70ab127357121c4cbc2c64c5874054ce96e418ac3a70a932ffac"
+recipeSha256 = "80ff4d5a155c8f49322f74cdfa67c8da9587896aa952ab00081c418822a4afbd"
 adapterSha256 = "ee2ad4bd0c3c88fd0d0b4c168e7e34bf47e03b8b0ca655f16d5c87c2291d49af"
 buildRsSha256 = "272c3fbc642fe0a900deb7b05915cdd9fb94df0b24c761abe1d9a42b35d53153"
 bindingSha256 = "c7a3da891e7a6080e23f234dee3f8e6a5ffaa20f7032b0da626322c4734daf6e"
@@ -76,5 +76,28 @@ lockSha256 = "version-normalized"
 [inputs.post]
 "Cargo.toml" = "f7f9ec44bedf2bec32ed0efda6ce88a613454d0662570b9fb6551d4f01cb93b0"
 "Cargo.lock" = "1ef5bf835d3ea2d18732d1cbd2d3830ea75d321e96a065b69eaf18bab7911033"
+"crates/io/Cargo.toml" = "a15656335c36baa68596cb9bb89340151b082ead8621a8683f30ca96f47fa08a"
+"crates/io/src/lib.rs" = "777d0cf747d3a04015ec715c86e5b48bbeaff5aafe8c5835fa98b679ab17f903"
+
+[[inputs]]
+id = "fork-0.24.6-rgb8"
+kind = "git-and-snapshot"
+version = "0.24.6"
+recipeId = "io-bytes-v1"
+sixSha256 = "205a58ad2decdd0a8af80bf85c7a7e85c2c4dc49804ae148dce2460cfb7cfac6"
+contentSha256 = "c4dbe9139e7abb4a2f189969d7ab05f81d37904a9e2ec72d6b35f17ef3ea2c9a"
+lockSha256 = "version-normalized"
+
+[inputs.front]
+".cargo/config.toml" = "77ed544f1a042c729cf9a8d9160f39741c590d2820762f3189e7d43e6786bb1c"
+"Cargo.lock" = "0d524c6acbd3234d3f461965c99422867e0782f5abe2f226f865d9bc48cfdfac"
+"Cargo.toml" = "7ccd69a573d14c3478b08eddfece36d72e737c782f4a6b9950bca05b1c1254bb"
+"crates/io/Cargo.toml" = "9a9e68399b1c56cc7b5ebf98639cf0a606486eab543a30a71247818081fdc131"
+"crates/io/src/lib.rs" = "907eda471499e07341b80515afa9e9463451bd75de4205fd12dcef2b1ab5d3f1"
+"rust-toolchain.toml" = "39376d30e9b311fea299614d9f137427805c06e0a6c707668a891225a7ac06c7"
+
+[inputs.post]
+"Cargo.toml" = "b62975e17e335232ec0edc6db41629b6a2a3633897152959cd53a39f3f1a3f70"
+"Cargo.lock" = "c7b448676b3ecab8123bd00e3f0d94d572d461cba9d983461b914c32dff647d4"
 "crates/io/Cargo.toml" = "a15656335c36baa68596cb9bb89340151b082ead8621a8683f30ca96f47fa08a"
 "crates/io/src/lib.rs" = "777d0cf747d3a04015ec715c86e5b48bbeaff5aafe8c5835fa98b679ab17f903"

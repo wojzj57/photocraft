@@ -206,18 +206,27 @@ modified.
 
 ## Recipes, licences and clean-room boundary
 
-`compat.toml` currently registers two audited layout families: the official v0.24.6 source and
-the pre-Lite Fork shape. Both use the same exact `io-bytes-v1` adaptation. `inputsVersion` and
-`[inputs].version` document the audited baseline only; `--plan` prints the matching
-`recipeVersion` beside the real `version`, and neither field gates the input. Their recipe entries
-are version-independent: only the workspace version string changes for a pure patch bump, and
-`<V>` in output names comes from the real input version. `recipeSha256` is SHA-256 of
-`compat.toml` with both `kitSha256` and `recipeSha256` lines replaced by `""`; the two
-`anchor*Sha256` values are SHA-256 of `binding/io-adapter.json`'s exact `import`/`export` edit
-`before` strings. All are recomputed at startup and recorded in the manifest/report. A real
-upstream change to any of the six front files' other bytes, the three `lib.rs` anchors, the
-`wasm-bindgen` lock edge, the toolchain/target config, fonts/licences or ABI needs a new audited
-data entry after an independent run — never a runtime fallback or a version guess.
+`compat.toml` currently registers three audited layout families: the official v0.24.6 source, the
+pre-Lite Fork shape and the Fork shape with the local `photocraft-rgb8` crate. All three use the same
+exact `io-bytes-v1` adaptation. `inputsVersion` and `[inputs].version` document the audited baseline
+only; `--plan` prints the matching `recipeVersion` beside the real `version`, and neither field
+gates the input. Their recipe entries are version-independent: only the workspace version string
+changes for a pure patch bump, and `<V>` in output names comes from the real input version.
+`recipeSha256` is SHA-256 of `compat.toml` with both `kitSha256` and `recipeSha256` lines replaced
+by `""`; the two `anchor*Sha256` values are SHA-256 of `binding/io-adapter.json`'s exact
+`import`/`export` edit `before` strings. All are recomputed at startup and recorded in the
+manifest/report.
+
+The third family is the same Fork layout after adding the local `photocraft-rgb8` dependency: root
+`Cargo.toml` gains one workspace dependency edge and `Cargo.lock` gains one local package block and four
+dependency edges, so the version-normalized front image, two of its four adapted post images (root
+`Cargo.toml` and `Cargo.lock`) and the recorded whole-tree content digest differ; the two `crates/io`
+post images, the other four front files, the three `lib.rs` anchors and the `io-bytes-v1` adaptation
+are unchanged.
+
+A real upstream change to any of the six front files' other bytes, the three `lib.rs` anchors, the
+`wasm-bindgen` lock edge, the toolchain/target config, fonts/licences or ABI needs a new audited data
+entry after an independent run — never a runtime fallback or a version guess.
 `binding/lite.rs` is the repository's own Engine v1 binding; `binding/io-adapter.json` holds only
 the exact anchors and small helper extraction shared by the audited `crates/io/src/lib.rs`.
 The product ZIP's `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, `ATTRIBUTION.md` and two OFL texts

@@ -40,6 +40,16 @@ pub(crate) fn render_content(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Buff
 }
 
 pub(crate) fn render_content_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx: &Ctx, alloc: &A) -> Result<Option<Buffer>, A::Error> {
+    render_masked_content_with(layer, rect, cx, alloc, mask_vals)
+}
+
+pub(crate) fn render_masked_content_with<A: BufferAlloc>(
+    layer: &Layer,
+    rect: Rect,
+    cx: &Ctx,
+    alloc: &A,
+    late_mask: fn(&Layer, Rect, &Ctx) -> Option<Vec<f32>>,
+) -> Result<Option<Buffer>, A::Error> {
     // Native source conversion must see exact combined coverage before validating channels.
     // Defer group masks until after their children, retaining the existing nesting footprint.
     let early_mask = alloc.render_mode().is_some() && !matches!(&layer.content, LayerContent::Group(_) | LayerContent::Adjustment(_));
@@ -47,7 +57,9 @@ pub(crate) fn render_content_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx:
     let mut buf = match &layer.content {
         LayerContent::Group(g) => {
             let mut b = alloc.filled(rect, [0.0; 4])?;
-            super::composite::composite_stack_at_with(&g.children, &mut b, cx, super::advanced::Scope::ISOLATED, alloc)?;
+            // An isolated group renders its children on transparency and blends the group result
+            // later: outside the RGB8 byte model.
+            super::rgb8::disabled(|| super::composite::composite_stack_at_with(&g.children, &mut b, cx, super::advanced::Scope::ISOLATED, alloc))?;
             b
         }
         LayerContent::Fill(original) => {
@@ -84,7 +96,7 @@ pub(crate) fn render_content_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx:
             None => alloc.filled(rect, [0.0; 4])?,
         },
     };
-    if let Some(m) = if early_mask { mask } else { mask_vals(layer, rect, cx) } {
+    if let Some(m) = if early_mask { mask } else { late_mask(layer, rect, cx) } {
         for (p, k) in buf.px.iter_mut().zip(&m) {
             p[3] *= k;
         }

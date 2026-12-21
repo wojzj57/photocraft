@@ -1057,11 +1057,53 @@ fn draws_nothing(l: &Layer) -> bool {
 /// canvas, cut down by what limits a fill there. A layer without effects whose enabled mask hides everywhere but its own
 /// pixels draws only inside them, and a plain group draws only where its children do, of which a layer clipped to a base
 /// below it draws only inside that base. Anything else keeps `composite_bounds`, a Frame (its stroke isn't masked) too.
-fn export_bounds(l: &Layer, canvas: Rect) -> Option<Rect> {
+fn export_bounds(l: &Layer, canvas: Rect, nominal_rgb8: bool) -> Option<Rect> {
     let mut b = photocraft_compose::composite_bounds(l, canvas)?;
     // A Frame's stroke is drawn over the masked content without the mask, so its bounds stay.
     let frame_stroke = l.frame.is_some() || matches!(&l.content, LayerContent::Group(g) if g.frame_stroke.is_some());
-    if b.is_empty() || frame_stroke || photocraft_compose::effects::has_effects(l) {
+    if b.is_empty() || frame_stroke {
+        return Some(b);
+    }
+    // An RGB8 unmasked raster's single chamfered integer-width outside stroke paints a 1/255
+    // tail one pixel past the width it declares on a clear backdrop. That is a rounding artefact
+    // of the byte windows, not a pixel the effect reaches: the declared width over the layer's
+    // real content box is the nominal geometry this export trims to. Every other effect stack,
+    // including a drop shadow's true tail, keeps the ordinary measured composite bounds.
+    let unmasked_raster = nominal_rgb8
+        && matches!(l.content, LayerContent::Raster(_))
+        && !l.mask.as_ref().is_some_and(|m| m.enabled)
+        && !l.vector_mask.as_ref().is_some_and(|v| v.enabled)
+        && l.frame.is_none()
+        && l.blend == BlendMode::Normal
+        && l.opacity == 1.0
+        && l.fill_opacity == 1.0
+        && l.advanced.is_default()
+        && l.excluded_channels == 0
+        && l.blend_if.is_default()
+        && photocraft_compose::transparent_outside(l);
+    let mut stroke_width = None;
+    if photocraft_compose::effects::has_effects(l) {
+        let mut effects = l.effects.items.iter().filter(|e| e.enabled());
+        if let Some(Effect::Stroke(s)) = effects.next()
+            && effects.next().is_none()
+        {
+            stroke_width = (unmasked_raster
+                && s.position == photocraft_doc::StrokePosition::Outside
+                && s.size > 0.0
+                && s.size.fract() == 0.0
+                && !photocraft_compose::effects::stroke_outside_exact(s.size)
+                && !s.overprint
+                && matches!(s.paint, photocraft_doc::FxPaint::Color(_))
+                && s.common.blend == BlendMode::Normal
+                && s.common.opacity == 1.0)
+                .then_some(s.size.ceil() as i32);
+        }
+    }
+    if let Some(w) = stroke_width {
+        let Some(surface) = l.surface() else { return Some(b) };
+        return Some(b.intersect(&photocraft_compose::bounds::content_bounds(surface).inflate(w).intersect(&canvas)));
+    }
+    if photocraft_compose::effects::has_effects(l) {
         return Some(b);
     }
     if let Some(m) = l.mask.as_ref().filter(|m| m.enabled)
@@ -1077,6 +1119,18 @@ fn export_bounds(l: &Layer, canvas: Rect) -> Option<Rect> {
         && l.frame.is_none()
         && !photocraft_compose::advanced::shapeless(l)
     {
+        // A plain group passes the nominal qualification to its children. Any active clipping,
+        // a mask on the group, or a non-default blend of the group makes its children's painted
+        // extent depend on more than their own geometry, so they keep the measured bounds.
+        let child_rgb8 = nominal_rgb8
+            && !g.children.iter().any(|c| c.clipped)
+            && !l.mask.as_ref().is_some_and(|m| m.enabled)
+            && !l.vector_mask.as_ref().is_some_and(|v| v.enabled)
+            && l.blend == BlendMode::PassThrough
+            && l.opacity == 1.0
+            && l.advanced.is_default()
+            && l.excluded_channels == 0
+            && l.blend_if.is_default();
         let mut drawn = Rect::EMPTY;
         for (i, c) in g.children.iter().enumerate().filter(|(_, c)| c.visible) {
             // A layer clipped to a base is drawn inside it, unless the base is an adjustment (they are drawn atop its
@@ -1085,7 +1139,7 @@ fn export_bounds(l: &Layer, canvas: Rect) -> Option<Rect> {
             if base.is_some_and(|s| !matches!(s.content, LayerContent::Adjustment(_))) {
                 continue;
             }
-            let Some(cb) = export_bounds(c, canvas) else { return Some(b) };
+            let Some(cb) = export_bounds(c, canvas, child_rgb8) else { return Some(b) };
             if !cb.is_empty() {
                 drawn = if drawn.is_empty() { cb } else { drawn.union(&cb) };
             }
@@ -1108,7 +1162,10 @@ pub fn layer_document(doc: &Document, id: LayerId) -> Result<Document> {
     // reported empty.
     // A Multichannel document's picture is its channels, printed as the backdrop under every layer
     // across the canvas (its Background row is left transparent): all of it is there.
-    let area = if doc.mode == ColorMode::Multichannel { canvas } else { export_bounds(&layers[0], canvas).unwrap_or(canvas).intersect(&canvas) };
+    // Only a layer exported alone has a nominal exterior box: a clipping stack paints several
+    // layers, and export_base clears clipped, so the original clipping state cannot be read from it.
+    let nominal = alone.is_some() && doc.mode == ColorMode::Rgb && doc.depth == SampleType::U8;
+    let area = if doc.mode == ColorMode::Multichannel { canvas } else { export_bounds(&layers[0], canvas, nominal).unwrap_or(canvas).intersect(&canvas) };
     // A layer that can't draw anything is empty whatever its bounds (a Solid Color fill with no opacity covers the
     // canvas): said so before the size check, so Export As of several layers skips it, as it did. In a clipping group
     // the clipped layers can still draw inside a base that doesn't (Blend Clipped Layers as Group off), so the group

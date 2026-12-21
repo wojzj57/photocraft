@@ -2013,6 +2013,57 @@ fn gradient_overlay_follows_angle_and_reverse() {
 }
 
 #[test]
+fn satin_linear_dodge_scales_before_clipping_on_opaque_rgb8() {
+    // A synthetic square. Red measures the Satin contribution without clipping, green
+    // reaches white partway through the falloff, and blue receives no light.
+    let render_square = |depth, alpha, fill, opacity| {
+        let mut d = Document::new("satin", Size::new(32, 32), ColorMode::Rgb, depth);
+        let mut l = Layer::raster("square", d.pixel_format());
+        l.surface_mut().unwrap().fill_rect(Rect::new(4, 4, 28, 28), &[0.0, 0.8, 0.4, alpha]);
+        l.fill_opacity = fill;
+        l.opacity = opacity;
+        l.effects.items.push(Effect::Satin(Satin {
+            common: FxCommon::new(BlendMode::LinearDodge, 0.5),
+            color: Color::rgb(1.0, 1.0, 0.0),
+            angle: 0.0,
+            distance: 5.0,
+            size: 4.0,
+            contour: photocraft_doc::Contour::Linear,
+            anti_alias: false,
+            invert: true,
+        }));
+        d.layers.push(l);
+        flatten(&d)
+    };
+    let opaque = render_square(SampleType::U8, 1.0, 1.0, 1.0);
+    let mut saw_falloff = false;
+    for &[r, g, b, a] in &opaque.px {
+        if a > 0.0 {
+            saw_falloff |= r > E && r < 0.2 - E;
+            assert!((g - (0.8 + r).min(1.0)).abs() <= E && (b - 0.4).abs() <= E && a == 1.0, "{r} {g} {b} {a}");
+        }
+    }
+    assert!(saw_falloff, "the square must include partial coverage below the clipping point");
+    assert!(close4(opaque.get(16, 16), [0.5, 1.0, 0.4, 1.0]));
+
+    // The centre has full relative coverage. Keep the old source-over result for
+    // translucent content, reduced Fill or Opacity, and the other sample depths.
+    for (depth, alpha, fill, opacity) in [
+        (SampleType::U8, 0.5, 1.0, 1.0),
+        (SampleType::U8, 1.0, 0.5, 1.0),
+        (SampleType::U8, 1.0, 1.0, 0.5),
+        (SampleType::U16, 1.0, 1.0, 1.0),
+        (SampleType::F32, 1.0, 1.0, 1.0),
+    ] {
+        let p = render_square(depth, alpha, fill, opacity).get(16, 16);
+        let mut expected =
+            psblend::with_hdr(depth == SampleType::F32, || psblend::composite(BlendMode::LinearDodge, [0.0, 0.8, 0.4, fill], [1.0, 1.0, 0.0, 0.5], 1.0));
+        expected[3] *= alpha * opacity;
+        assert!(close4(p, expected), "{depth:?} alpha {alpha} fill {fill} opacity {opacity}: {p:?}");
+    }
+}
+
+#[test]
 fn satin_and_bevel_stay_inside_shape() {
     let satin = Effect::Satin(Satin {
         common: FxCommon::new(photocraft_color::BlendMode::Multiply, 1.0),

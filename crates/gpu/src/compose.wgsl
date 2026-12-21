@@ -14,7 +14,7 @@ struct Op {
     mode: i32,
     kind: i32,
     flags: u32,
-    _pad0: u32,
+    rgb8: u32,
     opacity: f32,
     mask_density: f32,
     mask_default: f32,
@@ -51,13 +51,14 @@ const F_VECTOR: u32 = 64u;       // effect paint: shape layer (outside stroke ne
 const F_ATOP: u32 = 128u;        // effect merge: clipped layer over an opaque base
 const F_GATE: u32 = 256u;        // effect paint: coverage only inside the layer's shape
 const F_REL: u32 = 512u;         // effect paint: coverage relative to the layer's alpha
+const F_SATIN_ADD: u32 = 67108864u; // effect paint: Linear Dodge Satin on a full-strength layer
 const F_STROKE_OUT: u32 = 1024u; // effect paint: outside stroke band
 const F_FIRST: u32 = 2048u;      // outside strokes: nothing accumulated yet
 const F_CHANNELS: u32 = 4096u;   // lerp: per-channel weights in p0 (channel restrictions)
 const F_LAB: u32 = 65536u;      // Lab document: Normal mixes in CIELAB
 const F_HDR: u32 = 262144u;     // 32-bit float document: HDR blends and Exposure retain values above 1
 const F_EIGHT_BIT: u32 = 33554432u; // 8-bit RGB document: Darker / Lighter Color compare whole levels
-const F_QUANT: u32 = 32768u;    // lerp: A rounded to p0.x steps (adjustment results, integer docs)
+const F_QUANT: u32 = 32768u;    // lerp: A rounded to p0.x steps; exterior paints: byte coverage on clear
 const F_ADD_DIFF: u32 = 16384u;  // lerp: A + opacity * (B - C) premultiplied (clips on pass-through groups, knockout); p0.x: gate on the shape in layer_tex (knockout)
 const F_MIX_C: u32 = 4194304u;   // lerp: A mixed towards B by C's alpha * opacity (knockout); p0.y: keep A's alpha at most; p0.z: individually blended clipped layers and masks hiding effects (B where C >= 1, else the clamped mix even at 0; with p0.x, C is an F_COVER record, its opacity already applied; with p0.w, A untouched where C covers nothing: masks hiding effects); p0.x without p0.z: knockout over an F_COVER record, mixing wherever the coverage is not empty
 const F_BLEND_IF: u32 = 524288u; // lerp: B back towards A by the Blend If ranges in p0..p3
@@ -957,17 +958,75 @@ fn fs_content(in: VOut) -> @location(0) vec4<f32> {
     return c;
 }
 
+// The group mix and the isolated term it subtracts must read identical
+// coverage. R16F error is less than half a byte at every proven sample.
+fn group_mask_value(d: vec2<i32>) -> f32 {
+    let mask = mask_value(d);
+    if (rgb8_enabled(d, 0u)) { return round_half_up(mask * 255.0) / 255.0; }
+    return mask;
+}
+
 // Multiply alpha of A by the mask (isolated group content).
 @fragment
 fn fs_mask(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     var c = textureLoad(tex_a, p, 0);
-    c.a = c.a * mask_value(doc_px(p));
+    c.a = c.a * group_mask_value(doc_px(p));
     return c;
+}
+
+// One bit per actual blend in a run. The host proves the backdrop
+// independently of the precision of the accumulator texture.
+fn rgb8_enabled(d: vec2<i32>, index: u32) -> bool {
+    var bits = op.rgb8;
+    if ((bits & 16u) != 0u) {
+        let xy = d - op.map_origin;
+        if (!inside(xy, op.map_size)) { return false; }
+        let packed = textureLoad(pat_tex, vec2(xy.x / 2, xy.y), 0).r;
+        bits = u32(packed * 255.0 + 0.5) >> (4u * (u32(xy.x) & 1u));
+    }
+    return (bits & (1u << index)) != 0u;
+}
+
+fn rgb8_q(n: i32) -> i32 { return (2 * n + 255) / 510; }
+
+// Q(255 * D(b/255)). The cubic has denominator 255^2; for the
+// square root compare the integer radicand with the half-step.
+fn rgb8_curve(b: i32) -> i32 {
+    if (b < 64) {
+        return (((16 * b - 3060) * b + 260100) * b + 32512) / 65025;
+    }
+    let n = b * 255;
+    let r = i32(sqrt(f32(n)));
+    return r + select(0, 1, n > r * (r + 1));
+}
+
+fn rgb8_channel(mode: i32, b: i32, s: i32, c: i32) -> f32 {
+    var q = s;
+    if (mode == 13) { // Overlay
+        if (b < 128) { q = rgb8_q(2 * b * s); }
+        else { q = rgb8_q(65025 - 2 * (255 - b) * (255 - s)); }
+    } else if (mode == 14) { // Soft Light
+        if (s < 128) { q = rgb8_q(255 * b + (b - rgb8_q(b * b)) * (2 * s - 255)); }
+        else { q = rgb8_q(255 * b + (rgb8_curve(b) - b) * (2 * s - 256)); }
+    } else if (mode == 21) { // Exclusion
+        q = b + s - 2 * rgb8_q(b * s);
+    }
+    return f32(rgb8_q(b * (255 - c) + q * c)) / 255.0;
+}
+
+// Source alpha already includes its user mask, also for a clipping base.
+fn rgb8_blend(mode: i32, dst: vec4<f32>, src: vec4<f32>, opacity: f32) -> vec4<f32> {
+    let b = vec3<i32>(dst.rgb * 255.0 + vec3(0.5));
+    let s = vec4<i32>(src * 255.0 + vec4(0.5));
+    let c = rgb8_q(s.a * i32(opacity * 255.0 + 0.5));
+    return vec4(rgb8_channel(mode, b.r, s.r, c), rgb8_channel(mode, b.g, s.g, c),
+                rgb8_channel(mode, b.b, s.b, c), 1.0);
 }
 
 // blend_into(backdrop = b, src = s, mode, opacity) at chunk pixel p, including Dissolve.
 fn blend_px(p: vec2<i32>, b: vec4<f32>, src: vec4<f32>) -> vec4<f32> {
+    if (rgb8_enabled(doc_px(p), 0u)) { return rgb8_blend(op.mode, b, src, op.opacity); }
     var s = src;
     var fill = op.fill;
     if ((op.flags & F_SHAPELESS) != 0u) {
@@ -1026,6 +1085,7 @@ fn batch_texel(t: i32, d: vec2<i32>, geo: vec4<f32>, color: vec4<f32>, prm: vec4
 // One extra layer of fs_layerbatch (see batch_texel) blended onto b at document pixel d.
 fn batch_layer(t: i32, d: vec2<i32>, b: vec4<f32>, geo: vec4<f32>, color: vec4<f32>, prm: vec4<f32>) -> vec4<f32> {
     let s = batch_texel(t, d, geo, color, prm);
+    if (rgb8_enabled(d, u32(t + 1))) { return rgb8_blend(i32(prm.z), b, s, prm.x); }
     if (s.a <= 0.0) { return b; }
     return composite_fill(i32(prm.z), b, s, prm.x, prm.y, false);
 }
@@ -1033,6 +1093,7 @@ fn batch_layer(t: i32, d: vec2<i32>, b: vec4<f32>, geo: vec4<f32>, color: vec4<f
 // batch_layer of a Normal layer outside Lab documents.
 fn batch_layer_normal(t: i32, d: vec2<i32>, b: vec4<f32>, geo: vec4<f32>, color: vec4<f32>, prm: vec4<f32>) -> vec4<f32> {
     let s = batch_texel(t, d, geo, color, prm);
+    if (rgb8_enabled(d, u32(t + 1))) { return rgb8_blend(M_NORMAL, b, s, prm.x); }
     if (s.a <= 0.0) { return b; }
     return composite_normal_fill(b, s, prm.x, prm.y);
 }
@@ -1046,9 +1107,14 @@ fn fs_layerbatch(in: VOut) -> @location(0) vec4<f32> {
     var s = layer_texel(d);
     s.a = s.a * mask_value(d);
     var b = blend_px(p, textureLoad(tex_a, p, 0), s);
-    if (op.kind >= 1) { b = batch_layer(0, d, b, op.p0, op.p1, op.p2); }
-    if (op.kind >= 2) { b = batch_layer(1, d, b, op.p3, op.q0, op.q1); }
-    if (op.kind >= 3) { b = batch_layer(2, d, b, op.q2, op.q3, op.q4); }
+    for (var t = 0; t < op.kind; t = t + 1) {
+        var geo = op.p0;
+        var color = op.p1;
+        var prm = op.p2;
+        if (t == 1) { geo = op.p3; color = op.q0; prm = op.q1; }
+        if (t == 2) { geo = op.q2; color = op.q3; prm = op.q4; }
+        b = batch_layer(t, d, b, geo, color, prm);
+    }
     return b;
 }
 
@@ -1060,7 +1126,8 @@ fn fs_layerbatch_normal(in: VOut) -> @location(0) vec4<f32> {
     var s = layer_texel(d);
     s.a = s.a * mask_value(d);
     var b = textureLoad(tex_a, p, 0);
-    if (s.a > 0.0) { b = composite_normal_fill(b, s, op.opacity, op.fill); }
+    if (rgb8_enabled(d, 0u)) { b = rgb8_blend(M_NORMAL, b, s, op.opacity); }
+    else if (s.a > 0.0) { b = composite_normal_fill(b, s, op.opacity, op.fill); }
     if (op.kind >= 1) { b = batch_layer_normal(0, d, b, op.p0, op.p1, op.p2); }
     if (op.kind >= 2) { b = batch_layer_normal(1, d, b, op.p3, op.q0, op.q1); }
     if (op.kind >= 3) { b = batch_layer_normal(2, d, b, op.q2, op.q3, op.q4); }
@@ -1200,7 +1267,9 @@ fn fs_lerp(in: VOut) -> @location(0) vec4<f32> {
         if (alpha <= 0.0) { return vec4(0.0); }
         return vec4(clamp((a.rgb * a.a + (b.rgb * b.a - a.rgb * a.a) * k) / alpha, vec3(0.0), vec3(1.0)), alpha);
     }
-    let k = op.opacity * mask_value(doc_px(p));
+    // Keep the same identity as the CPU's full-strength masked group.
+    if ((op.flags & F_EIGHT_BIT) != 0u && op.opacity == 1.0 && a.a == 1.0 && all(a == b)) { return a; }
+    let k = op.opacity * group_mask_value(doc_px(p));
     let wa = a.a * (1.0 - k);
     let wb = b.a * k;
     let alpha = wa + wb;
@@ -1415,19 +1484,30 @@ fn outline_share(cov: f32, l: f32) -> f32 {
 }
 
 // effects::paint: composite `colour × coverage × opacity` into A. B is the layer (its alpha `a`
-// is the effect shape). Coverage `kind`: 0 the effect map, 1 full; then F_KNOCKOUT m × (1 − a k)
-// (k = `p4.w`),
+// is the effect shape). Coverage `kind`: 0 the effect map, 1 full, 2 a byte map.
+// Then F_KNOCKOUT m × (1 − a k) (k = `p4.w`),
 // F_GATE inside ? m : 0, F_REL inside ? min(m / a, 1) : 0, F_STROKE_OUT inside ? (vector ? 0 : 1)
 // : m. F_REPLACE: the paint replaces A by the coverage instead of blending over it.
 @fragment
 fn fs_fxpaint(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     let d = doc_px(p);
-    let dst = textureLoad(tex_a, p, 0);
+    var dst = textureLoad(tex_a, p, 0);
     let a = textureLoad(tex_b, p, 0).a;
     let inside_shape = a > INSIDE_EPS;
     var m = 1.0;
     if (op.kind == 0) { m = map_value(d, op.p2.w); }
+    // Recover the byte grid from the half-float map before knockout and opacity.
+    if (op.kind == 2) { m = round_half_up(map_value(d, 0.0) * 255.0) / 255.0; }
+    // The second shadow pass replaces the continuous result only where
+    // the unpainted backdrop was clear.
+    let byte_shadow = (op.flags & F_QUANT) != 0u;
+    if (byte_shadow) {
+        let before = textureLoad(tex_c, p, 0);
+        if (before.a != 0.0) { return dst; }
+        dst = before;
+        m = round_half_up(m * 255.0);
+    }
     if ((op.flags & F_KNOCKOUT) != 0u) { m = m * (1.0 - a * op.p4.w); }
     if ((op.flags & F_GATE) != 0u && !inside_shape) { m = 0.0; }
     if ((op.flags & F_REL) != 0u) {
@@ -1446,9 +1526,18 @@ fn fs_fxpaint(in: VOut) -> @location(0) vec4<f32> {
         let t = glow_jitter(t0, op.p0.z, d);
         return fx_composite(d, dst, vec4(lut(0, t), lut(1, t), lut(2, t), lut(3, t0) * k));
     }
+    if (byte_shadow) {
+        let alpha = round_half_up(m * op.opacity);
+        if (alpha <= 0.0) { return dst; }
+        return vec4(floor(op.color.rgb * 255.0 + vec3(0.5)), alpha) / 255.0;
+    }
     let k = m * op.opacity;
     if (k <= 0.0) { return dst; }
     let c = fx_color(d);
+    if ((op.flags & (F_SATIN_ADD | F_EIGHT_BIT)) == (F_SATIN_ADD | F_EIGHT_BIT) && a == 1.0 && dst.a == 1.0) {
+        // EffectPass::paint_satin: scale the light once, before clipping the sum.
+        return vec4(min(dst.rgb + c.rgb * min(k, 1.0), vec3(1.0)), dst.a);
+    }
     if ((op.flags & F_REPLACE) != 0u) {
         // effects.rs: a Normal inside stroke knocks the layer out by its coverage and adds the
         // stroke (`layer × (1 − coverage) + stroke × opacity × coverage`, premultiplied), also on
@@ -1531,7 +1620,23 @@ fn fs_fxstroke(in: VOut) -> @location(0) vec4<f32> {
 fn fs_fxstrokeend(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     let w = textureLoad(tex_a, p, 0);
-    let cover = textureLoad(tex_c, p, 0).r;
+    let cv = textureLoad(tex_c, p, 0);
+    // The full-fill raster's layer alpha (G) distinguishes the interior.
+    // D is the backdrop before any effects. Only a lone shadow can have
+    // supplied colour to W at a clear pixel of this stack.
+    if ((op.flags & F_QUANT) != 0u && cv.g == 0.0 && textureLoad(layer_tex, p, 0).a == 0.0) {
+        let s = round_half_up(255.0 * map_value(doc_px(p), 0.0));
+        if (s == 0.0) { return w; }
+        if (s == 255.0 || w.a == 0.0) { return vec4(op.color.rgb, s / 255.0); }
+        let h = round_half_up(255.0 * w.a);
+        let a = round_half_up(s + (255.0 - s) * h / 255.0);
+        let t = round_half_up(255.0 * s / a);
+        let stroke = floor(255.0 * op.color.rgb + vec3(0.5));
+        let shadow = floor(255.0 * w.rgb + vec3(0.5));
+        let rgb = floor((t * stroke + (255.0 - t) * shadow) / 255.0 + vec3(0.5));
+        return vec4(rgb, a) / 255.0;
+    }
+    let cover = cv.r;
     if (cover <= 0.0) { return w; }
     let acc = textureLoad(tex_b, p, 0);
     let k = 1.0 - min(cover, 1.0);
@@ -1646,6 +1751,64 @@ fn fs_mdilate(in: VOut) -> @location(0) vec4<f32> {
     return mout(max(a, clamp(op.p0.x + 0.5 - d, 0.0, 1.0)));
 }
 
+// Correctly rounded horizontal sum / (255 * width^2), the CPU's f32
+// intermediate. The divisor is below 2^26 even at the maximum width, so
+// six quotient bits at a time fit in a u32 with the remainder.
+fn shadow_fraction(sum: u32, divisor: u32) -> f32 {
+    if (sum == 0u) { return 0.0; }
+    if (sum == divisor) { return 1.0; }
+    let shift = countLeadingZeros(sum) - countLeadingZeros(divisor);
+    var rem = sum << shift;
+    var exponent = 127u - shift;
+    if (rem < divisor) {
+        rem = rem << 1u;
+        exponent -= 1u;
+    }
+    rem -= divisor;
+    var bits = 0u;
+    for (var i = 0; i < 4; i++) {
+        rem = rem << 6u;
+        bits = (bits << 6u) + rem / divisor;
+        rem %= divisor;
+    }
+    // 23 fraction bits, one guard bit, and the sticky remainder.
+    let up = (bits & 1u) != 0u && (rem != 0u || (bits & 2u) != 0u);
+    return bitcast<f32>((exponent << 23u) + (bits >> 1u) + select(0u, 1u, up));
+}
+
+// Whole-window tent. WGSL lacks f64. Summing the vertical taps as four
+// base-8192 digits retains every bit of a normalised horizontal tap (the
+// smallest nonzero one exceeds 2^-26). Each digit sums at most 8192 * 512^2.
+fn shadow_tent(p: vec2<i32>, step: vec2<i32>, c: i32, len: i32, r: i32) -> f32 {
+    let width = r + 1;
+    let area = u32(width * width);
+    var sum = vec4(0u);
+    for (var k = max(-r, -c); k <= min(r, len - c - 1); k++) {
+        let value = textureLoad(tex_a, p + step * k, 0).r;
+        let weight = u32(width - abs(k));
+        if (step.y == 0) {
+            sum.x += weight * u32(round_half_up(value * 255.0));
+        } else {
+            let a = value * 8192.0;
+            let b = fract(a) * 8192.0;
+            let d = fract(b) * 8192.0;
+            sum += weight * vec4<u32>(vec4(a, b, d, fract(d) * 8192.0));
+        }
+    }
+    if (step.y == 0) { return shadow_fraction(sum.x, 255u * area); }
+    for (var i = 3; i > 0; i--) {
+        sum[i - 1] += sum[i] >> 13u;
+    }
+    // Take floor(510 * sum) before the integer half-up division. Do
+    // not round the normalised vertical result to a float first.
+    var carry = 0u;
+    for (var i = 3; i >= 0; i--) {
+        carry = (510u * (sum[i] & 8191u) + carry) >> 13u;
+    }
+    let twice = 510u * (sum.x >> 13u) + carry;
+    return f32((twice + area) / (2u * area)) / 255.0;
+}
+
 // effects::blur, one separable pass: p0 = (vertical, radius); weights in LUT row 0; zero outside
 // the region.
 @fragment
@@ -1660,6 +1823,7 @@ fn fs_mblur(in: VOut) -> @location(0) vec4<f32> {
         n = chunk.size.y;
         c = p.y;
     }
+    if (op.p0.z == 1.0) { return mout(shadow_tent(p, step, c, n, r)); }
     var acc = 0.0;
     for (var k = 0; k <= 2 * r; k++) {
         let i = c + k - r;
@@ -1705,6 +1869,8 @@ fn fs_mglow(in: VOut) -> @location(0) vec4<f32> {
 fn fs_mfinish(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     var v = textureLoad(tex_a, p, 0).r;
+    // RGB8 spread glow: p1.x is the byte Range. Quantise coverage before MAP16.
+    if (op.p1.x > 0.0) { return mout(round_half_up(clamp(v / op.p1.x, 0.0, 1.0) * 255.0) / 255.0); }
     if (op.p0.x > 0.5) { v = abs(v - textureLoad(tex_b, p, 0).r); }
     if (op.p0.y > 0.5 && op.p0.y < 1.5) { v = 1.0 - v; }
     if (op.p0.z > 0.5) { v = lut(0, v); }
@@ -1713,11 +1879,25 @@ fn fs_mfinish(in: VOut) -> @location(0) vec4<f32> {
     return mout(v);
 }
 
-// Chiselled bevel height from A = dist_inside, B = dist_outside (`effects::bevel_chisel_h`):
+// Preserve even the faintest coverage in the R32 shape, treating both signs of zero alike.
+fn bevel_covered(a: f32) -> bool {
+    return (bitcast<u32>(a) & 0x7fffffffu) != 0u;
+}
+
+// Positive p0.w: one axis of the unsoftened emboss support, p0.xy = step, p0.w = radius.
+// Otherwise chiselled bevel height from A = dist_inside, B = dist_outside (`effects::bevel_chisel_h`):
 // p0 = (paint (0 outer, 1 both / emboss, 2 inner), size, Chisel Soft).
 @fragment
 fn fs_mbevelh(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
+    if (op.p0.w > 0.0) {
+        let r = i32(op.p0.w);
+        let step = vec2<i32>(op.p0.xy);
+        for (var i = -r; i <= r; i++) {
+            if (bevel_covered(ra(p + i * step))) { return mout(1.0); }
+        }
+        return mout(0.0);
+    }
     let din = textureLoad(tex_a, p, 0).r;
     let dout = textureLoad(tex_b, p, 0).r;
     let size = op.p0.y;
@@ -1771,6 +1951,8 @@ fn fs_mbevelshade(in: VOut) -> @location(0) vec4<f32> {
     // emboss (inside where the shape is, plus the outside half, flipped for pillow, × 1 − alpha).
     if (op.p1.y < 0.5) { return mout(bevel_part(p, op.p1.x, s)); }
     if (op.p1.y < 1.5) { return mout(bevel_part(p, op.p1.x, outside)); }
+    // p3.y: plain RGB8 smooth emboss. Leave every covered pixel's shading intact.
+    if (op.p3.y > 0.5 && !bevel_covered(s) && textureLoad(tex_b, p, 0).r == 0.0) { return mout(0.0); }
     var inner = 0.0;
     if (s > INSIDE_EPS) { inner = bevel_part(p, op.p1.x, s); }
     let od = select(op.p1.x, -op.p1.x, op.p1.y > 2.5);
@@ -1814,5 +1996,11 @@ fn fs_mbeveltex(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_mstroke(in: VOut) -> @location(0) vec4<f32> {
     let d = textureLoad(tex_a, local(in.pos), 0).r;
+    if (op.p0.y == 1.0) {
+        let edge = d + 0.5 - op.p0.x;
+        if (edge > 1.0) { return mout(0.0); }
+        let u = round_half_up(510.0 * max(edge, 0.0));
+        return mout(min(256.0 - round_half_up(0.5 * u), 255.0) / 255.0);
+    }
     return mout(clamp(op.p0.x + 0.5 - d, 0.0, 1.0));
 }

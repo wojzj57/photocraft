@@ -44,6 +44,8 @@ pub(crate) fn layer_identity(layer: &Layer, h: &mut std::collections::hash_map::
     layer.fill_opacity.to_bits().hash(h);
     match &layer.content {
         LayerContent::Group(g) => {
+            // Channel restrictions also determine the group's mask coverage.
+            layer.excluded_channels.hash(h);
             for c in &g.children {
                 // A styled group's maps come from its children's composite, so how each child
                 // composites (unlike the group's own visibility and opacity) shapes them.
@@ -277,7 +279,8 @@ pub(crate) fn effect_maps_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx: &C
     static NO_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *NO_CACHE.get_or_init(|| std::env::var_os("PHOTOCRAFT_FX_NOCACHE").is_some()) {
         let shape = if region.is_empty() { Vec::new() } else { effect_shape_with(layer, region, cx, alloc)? };
-        return Ok(std::sync::Arc::new(effects::build_maps_prepared(layer, shape, region, &cx.light, &texture_ctx(layer, region, cx), cx.patterns)));
+        let tex = texture_ctx(layer, region, cx);
+        return Ok(std::sync::Arc::new(effects::build_maps_prepared(layer, shape, region, &cx.light, &tex, cx.patterns, cx.fx_rgb8)));
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     cx.layer_keys.identity(layer, cx).hash(&mut h);
@@ -285,12 +288,15 @@ pub(crate) fn effect_maps_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx: &C
     std::mem::discriminant(&layer.content).hash(&mut h);
     (region.x0, region.y0, region.x1, region.y1).hash(&mut h);
     (cx.light.angle.to_bits(), cx.light.altitude.to_bits()).hash(&mut h);
+    // A group's shape includes its children's effects, even if its own maps ignore depth.
+    (cx.mode, cx.depth, cx.fx_rgb8).hash(&mut h);
     let key = h.finish();
     // Prepared for this render (see `prepare_effects`): no global lookup, no build.
     if let Some((m, _)) = cx.fx_maps.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(m.clone());
     }
     let maps = cached_effect_maps_with(layer, region, clipped, key, cx, alloc)?;
+    debug_assert_eq!(maps.fx_rgb8, cx.fx_rgb8);
     Ok(cx.fx_maps.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert((maps, clipped)).0.clone())
 }
 
@@ -298,7 +304,7 @@ pub(crate) fn effect_maps_with<A: BufferAlloc>(layer: &Layer, rect: Rect, cx: &C
 /// [`fill_slot`]).
 fn build_fx_slot_maps(layer: &Layer, region: Rect, shape: Vec<f32>, generation: u64, key: u64, cx: &Ctx, slot: &FxSlot) -> std::sync::Arc<effects::FxMaps> {
     let tex = texture_ctx(layer, region, cx);
-    let maps = effects::build_maps_prepared(layer, shape, region, &cx.light, &tex, cx.patterns);
+    let maps = effects::build_maps_prepared(layer, shape, region, &cx.light, &tex, cx.patterns, cx.fx_rgb8);
     #[cfg(test)]
     count_build(layer.id.0);
     fill_slot(layer, std::sync::Arc::new(maps), tex.anchor, generation, key, cx, slot)
@@ -408,6 +414,7 @@ fn move_key(layer: &Layer, region: Rect, clipped: bool, cx: &Ctx) -> Option<u64>
     layer.blend_if.hash(&mut h);
     (cx.light.angle.to_bits(), cx.light.altitude.to_bits()).hash(&mut h);
     (region.width(), region.height()).hash(&mut h);
+    (cx.mode, cx.depth, cx.fx_rgb8).hash(&mut h);
     Some(h.finish())
 }
 

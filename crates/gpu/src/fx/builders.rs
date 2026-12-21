@@ -2,7 +2,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use photocraft_compose::effects::{self as fx, BevelGeom, BevelPaint, FieldKind};
-use photocraft_doc::{Bevel, BevelTechnique, BevelTexture, GlobalLight, Glow, GlowSource, GlowTechnique, Pattern, Satin, Shadow, StrokeFx};
+use photocraft_doc::{Bevel, BevelTechnique, BevelTexture, Contour, FxPaint, GlobalLight, Glow, GlowSource, GlowTechnique, Pattern, Satin, Shadow, StrokeFx};
 
 use super::{B, In, StrokeShape, contour_lut, offset, stage};
 use crate::plan::{Kernel, stroke_widths};
@@ -12,9 +12,31 @@ fn flag(v: bool) -> f32 {
     f32::from(u8::from(v))
 }
 
+/// Dilation, whole window and byte Range for an outer glow. Match CPU outer_glow_map
+/// both when building the map and when recovering its byte levels at paint time.
+pub(crate) fn byte_glow(g: &Glow, rgb8: bool) -> Option<(f32, i32, f32)> {
+    let (r, bw) = fx::spread_split(g.size, g.spread);
+    let w = g.size - r;
+    (rgb8
+        && g.technique == GlowTechnique::Softer
+        && matches!(g.contour, Contour::Linear)
+        && matches!(g.paint, FxPaint::Color(_))
+        && !g.anti_alias
+        && g.noise == 0.0
+        && (0.01..=1.0).contains(&g.range)
+        && g.size <= fx::MAX_REACH
+        && g.size.fract() == 0.0
+        && g.spread > 0.0
+        && r >= 1.0
+        && w > 1.0
+        && w != bw
+        && g.size * g.spread != r)
+        .then(|| (r, w as i32, (g.range * 255.0).round() / 255.0))
+}
+
 impl B {
     /// Drop or Inner Shadow stages. Returns the number of maps written.
-    pub(super) fn shadow(&mut self, s: &Shadow, light: &GlobalLight, inner: bool) -> usize {
+    pub(super) fn shadow(&mut self, s: &Shadow, light: &GlobalLight, inner: bool, shape: StrokeShape) -> usize {
         // shadow_map
         let angle = if s.use_global_light { light.angle } else { s.angle };
         let (dx, dy) = offset(angle, s.distance);
@@ -33,21 +55,44 @@ impl B {
         // `anti_aliased_drop_shadow_gated_neighbours_match_the_cpu`).
         let aa = fx::aa_shift(s.anti_alias, &s.contour, s.size, s.spread);
         let src = self.shift(In::Shape, dx + aa, dy + aa, if inner { 1.0 } else { 0.0 }, inner);
+        if self.rgb8
+            && !inner
+            && matches!(shape, StrokeShape::Raster)
+            && let Some(n) = super::byte_shadow_width(s)
+        {
+            let (r, bw) = fx::spread_split(s.size, s.spread);
+            let spread = self.spread(src, r, false, dx, dy);
+            let continuous = self.blur(spread, bw);
+            self.finish(continuous, None, false, &s.contour, false, 0);
+            // Two whole boxes sample n - 1 neighbours on either side. The
+            // vertical pass writes a byte mask directly, without a LUT.
+            let radius = (n - 1.0) as i32;
+            let x = self.push(stage(Kernel::MBlur, Some(spread), None, [0.0, n - 1.0, 1.0, 0.0], radius));
+            let mut y = stage(Kernel::MBlur, Some(x), None, [1.0, n - 1.0, 1.0, 0.0], radius);
+            y.out = Some(1);
+            self.stages.push(y);
+            return 2;
+        }
         let m = if inner && s.size == 1.0 && s.spread == 0.0 {
             self.conv(src, fx::size_one_kernel())
         } else {
-            self.spread_blur(src, (s.size, s.spread), inner, dx, dy)
+            self.spread_blur(src, fx::spread_split(s.size, s.spread), inner, dx, dy)
         };
         self.finish(m, None, false, &s.contour, inner, 0);
         1
     }
 
-    /// `src` spread or choked by `spread` of `size`, then blurred by the rest.
-    fn spread_blur(&mut self, src: In, (size, spread): (f32, f32), inner: bool, dx: f32, dy: f32) -> In {
-        let (r, bw) = fx::spread_split(size, spread);
+    /// `src` spread or choked by the dilation radius `r` of the split `(r, bw)`, then blurred by
+    /// its width `bw` (see `fx::spread_split`).
+    fn spread_blur(&mut self, src: In, (r, bw): (f32, f32), inner: bool, dx: f32, dy: f32) -> In {
         if r <= 0.0 {
             return self.blur(src, bw);
         }
+        let m = self.spread(src, r, inner, dx, dy);
+        self.blur(m, bw)
+    }
+
+    fn spread(&mut self, src: In, r: f32, inner: bool, dx: f32, dy: f32) -> In {
         // The shifted map's distance field is the field shifted by the same whole pixels.
         let f = self.field(if inner { FieldKind::ChokeInside } else { FieldKind::StrokeOutside }, r);
         let d = if dx == 0.0 && dy == 0.0 {
@@ -55,12 +100,24 @@ impl B {
         } else {
             self.push(stage(Kernel::MShift, Some(f), None, [dx, dy, if inner { -0.5 } else { 1e10 }, 0.0], dx.abs().max(dy.abs()) as i32))
         };
-        let m = self.dilate(src, d, r);
-        self.blur(m, bw)
+        self.dilate(src, d, r)
     }
 
     /// Outer or Inner Glow stages, Precise or Softer. Returns the number of maps written.
     pub(super) fn glow(&mut self, g: &Glow, inner: bool) -> usize {
+        if !inner && let Some((r, w, range)) = byte_glow(g, self.rgb8) {
+            let d = self.field(FieldKind::StrokeOutside, r);
+            let spread = self.dilate(In::Shape, d, r);
+            // Two whole windows of opposite phase, including for even widths.
+            let radius = w - 1;
+            let taps = (-radius..=radius).map(|i| (w - i.abs()) as f32 / (w * w) as f32).collect();
+            let m = self.conv(spread, (radius, taps));
+            let mut finish = stage(Kernel::MFinish, Some(m), None, [0.0; 4], 0);
+            finish.p1[0] = range;
+            finish.out = Some(0);
+            self.stages.push(finish);
+            return 1;
+        }
         // glow_map
         let center = inner && g.source == GlowSource::Center;
         let m = match g.technique {
@@ -104,7 +161,7 @@ impl B {
                 if !inner && g.size == 1.0 && g.spread == 0.0 {
                     self.conv(src, fx::size_one_kernel())
                 } else {
-                    self.spread_blur(src, (g.size, g.spread), inner, 0.0, 0.0)
+                    self.spread_blur(src, fx::spread_split(g.size, g.spread), inner, 0.0, 0.0)
                 }
             }
         };
@@ -195,10 +252,33 @@ impl B {
             BevelPaint::Both => 2.0,
         };
         let outer_chisel = g.paint == BevelPaint::Outer && bv.technique != BevelTechnique::Smooth;
+        // Mirror effects::bevel::clip_emboss_exterior. Both colours read the same binary
+        // support from B. A still supplies the original lighting gradients.
+        let support = if self.rgb8
+            && bv.style == photocraft_doc::BevelStyle::Emboss
+            && bv.technique == BevelTechnique::Smooth
+            && lut.is_none()
+            && !bv.gloss_anti_alias
+            && bv.contour.is_none()
+            && bv.texture.is_none()
+            && g.width > 2.0
+            && g.width % 2.0 == 0.0
+            && bv.size.fract() == 0.0
+            && bv.soften.fract() == 0.0
+            && bv.soften >= 0.0
+            && bv.size + bv.soften <= fx::MAX_REACH
+            && (0.0..=10.0).contains(&bv.depth)
+        {
+            let r = g.width as i32 - 1;
+            let column = self.push(stage(Kernel::MBevelH, Some(In::Shape), None, [0.0, 1.0, 0.0, r as f32], r));
+            Some(self.push(stage(Kernel::MBevelH, Some(column), None, [1.0, 0.0, 0.0, r as f32], r)))
+        } else {
+            None
+        };
         for (out, which) in [0.0, 1.0].into_iter().enumerate() {
-            let mut s = stage(Kernel::MBevelShade, Some(h), None, [ca * ce, -sa * ce, se, se], 1);
+            let mut s = stage(Kernel::MBevelShade, Some(h), support, [ca * ce, -sa * ce, se, se], 1);
             s.p1 = [g.depth, region, which, flag(lut.is_some())];
-            s.p3 = [flag(outer_chisel), 0.0, 0.0, 0.0];
+            s.p3 = [flag(outer_chisel), flag(support.is_some()), 0.0, 0.0];
             s.lut = lut.clone();
             s.s = Some(In::Shape);
             s.out = Some(out);
@@ -221,6 +301,13 @@ impl B {
                 (false, false) => FieldKind::StrokeOutside,
             };
             self.stroke_band(kind, out_w, 0);
+            // In this outside-only stack map 1 is free. Resolve chooses
+            // between the two bands using the original backdrop.
+            if self.rgb8 && matches!(shape, StrokeShape::Raster) && in_w == 0.0 {
+                let mut bytes = stage(Kernel::MStroke, Some(In::Field(kind)), None, [out_w, 1.0, 0.0, 0.0], 0);
+                bytes.out = Some(1);
+                self.stages.push(bytes);
+            }
         }
         if in_w > 0.0 {
             let kind = if matches!(shape, StrokeShape::Raster) { FieldKind::StrokeInsideRaster } else { FieldKind::StrokeInside };
@@ -257,7 +344,7 @@ impl B {
                 }
             }
         }
-        (maps, &self.fields).hash(&mut h);
+        (maps, &self.fields, self.rgb8).hash(&mut h);
         h.finish() | 1
     }
 }

@@ -523,29 +523,55 @@ pub fn follow_edits(app: &mut PhotocraftApp) {
         a.hide_in(&mut pd.layers);
     }
     // A clipping mask made or released while the box is open changes the group it previews with.
-    let mut bare = None;
+    let mut refresh = None;
     if let Some(c) = pv.clip.as_mut() {
-        c.follow(&st.doc, LayerId(t.layer));
+        let was_grouped = c.grouped();
+        let (coverage_changed, adjustments_changed) = c.follow(&st.doc, LayerId(t.layer));
         c.hide_in(&mut pd);
-        if c.grouped() && pv.styled.is_none() {
-            pv.styled = Some(craft::imaging::ui::transform_preview::StyledPreview::new(format!("transform-{}-styled", pv.session)));
-            bare = Some(c.frame());
+        let released = was_grouped && !c.grouped() && c.carries_adjustments();
+        if coverage_changed || adjustments_changed || released || (c.grouped() && pv.styled.is_none()) {
+            let styled = c.grouped() || st.doc.layer(LayerId(t.layer)).is_some_and(photocraft_compose::effects::has_effects);
+            if styled && pv.styled.is_none() {
+                pv.styled = Some(craft::imaging::ui::transform_preview::StyledPreview::new(format!("transform-{}-styled", pv.session)));
+            } else if !styled {
+                pv.styled = None;
+            }
+            let (frame, max_side) = c.frame();
+            let area = if coverage_changed || adjustments_changed { pv.texture_rect.unwrap_or(frame) } else { frame };
+            refresh = Some((area, max_side, adjustments_changed, styled && !c.carries_adjustments()));
         }
     }
-    // A flattened layer's texels (type, shapes, smart objects, groups) hold its opacity and fill,
-    // which the composite now applies: prepare them again without, over the same rectangle.
-    if let Some((b, max_side)) = bare
-        && let Some(moving) = pv.doc.layer(LayerId(t.layer)).filter(|l| !matches!(l.content, LayerContent::Raster(_)))
+    // Flattened layers carry their group masks. Raw rasters only need a
+    // rebuild for adjustments above them, from the session's original pixels.
+    if let Some((b, max_side, adjustments_changed, bare)) = refresh
+        && let Some(moving) = pv.doc.layer(LayerId(t.layer)).filter(|l| adjustments_changed || !matches!(l.content, LayerContent::Raster(_)))
     {
-        let mut doc = (*st.doc).clone();
-        if let Some(l) = doc.layer_mut(moving.id) {
-            l.content = moving.content.clone();
+        use craft::imaging::ui::transform_preview::{PreviewPixels, PreviewTextures};
+        let mut render = |flat: Option<&super::UnwarpedSource>| {
+            let (content, area, limit, suffix) = match flat {
+                Some(s) => (&s.content, s.bounds, s.max_side, "-unwarped"),
+                None => (&moving.content, b, max_side, ""),
+            };
+            let source = match pv.clip.as_ref() {
+                Some(c) if c.separate_masks() => super::preview::MovingSource::ClipBase(content),
+                clip => super::preview::MovingSource::Held(content, clip.and_then(|c| c.base_ranges.as_ref())),
+            };
+            let (image, uv) = super::preview::moving_preview_image(&st.doc, moving.id, None, area, limit, bare, source);
+            PreviewTextures::new(&mut app.texture_serials, format!("transform-{}{suffix}", pv.session), PreviewPixels::new(image, uv))
+        };
+        pv.textures = render(pv.unwarped.as_deref());
+        // Mode switches and undo swap the two textures without rendering.
+        // Both the flat source and the warped result carry the group masks.
+        if let Some(other) = pv.other_texels.as_mut()
+            && (pv.unwarped.is_some() || other.unwarped.is_some())
+        {
+            other.texture = render(other.unwarped.as_deref());
         }
-        // Hidden now, the layer or its groups may be shown again: the visibility hides the preview.
-        super::clip::show_with_ancestors(&mut doc, moving.id);
-        let (image, uv) = super::preview::preview_image(&doc, moving.id, None, b, max_side, true);
-        let pixels = craft::imaging::ui::transform_preview::PreviewPixels::new(image, uv);
-        pv.textures = craft::imaging::ui::transform_preview::PreviewTextures::new(&mut app.texture_serials, format!("transform-{}", pv.session), pixels);
+    }
+    if let Some(lifted) = pv.lifted_adjustments.as_mut()
+        && let Some(pixels) = lifted.follow(&st.doc, LayerId(t.layer))
+    {
+        pv.textures = super::PreviewTextures::new(&mut app.texture_serials, format!("transform-{}", pv.session), pixels);
     }
     // Several layers' opacity, fill, visibility and styles are in their composite: composite them
     // again when an edit changed how they look.

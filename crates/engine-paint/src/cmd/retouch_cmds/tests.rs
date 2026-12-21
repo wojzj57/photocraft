@@ -2945,6 +2945,80 @@ fn remove_strokes_each_keep_their_own_brush() {
 }
 
 #[test]
+fn remove_hint_keeps_the_clipping_base_when_damage_is_unknown() {
+    use photocraft_compose::{Buffer, render};
+    use photocraft_doc::{Effect, Layer, VideoData};
+
+    fn check_redraw(s: &Session, previous: &Buffer, expected: &Buffer) {
+        let st = s.active().unwrap();
+        let r = st.last_damage.unwrap_or(expected.rect).intersect(&expected.rect);
+        let part = render(&st.doc, r);
+        let mut patched = previous.clone();
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                patched.px[y as usize * patched.rect.width() as usize + x as usize] = part.get(x, y);
+            }
+        }
+        assert_eq!(patched.px.iter().zip(&expected.px).filter(|(p, q)| p != q).count(), 0, "damage {r:?}");
+    }
+
+    for (background, new_layer) in [(false, true), (true, true), (false, false)] {
+        let mut s = session(192, 96, 8, "rgb");
+        s.edit("setup", |doc, active| {
+            // A synthetic rectangle with a small mark. An unrelated video earlier
+            // in the stack stops the ordinary damage walk before it sees the base.
+            let fmt = doc.pixel_format();
+            let mut video = Layer::raster("video", fmt);
+            video.visible = false;
+            video.video = Some(VideoData::new(vec![Surface::new(fmt)], 24.0));
+            let mut base = Layer::raster("base", fmt);
+            let surface = base.surface_mut().unwrap();
+            surface.fill_rect(Rect::new(12, 8, 172, 88), &[0.2, 0.5, 0.6, 1.0]);
+            surface.fill_rect(Rect::new(55, 47, 57, 49), &[0.1, 0.1, 0.1, 1.0]);
+            let Effect::DropShadow(mut shadow) = Effect::default_drop_shadow() else { panic!("a drop shadow") };
+            shadow.use_global_light = false;
+            shadow.angle = 0.0;
+            shadow.distance = 4.0;
+            shadow.size = 8.0;
+            shadow.spread = 0.25;
+            shadow.common.opacity = 1.0;
+            base.effects.items.push(Effect::DropShadow(shadow));
+            let mut hidden = Layer::raster("hidden clip", fmt);
+            hidden.visible = false;
+            hidden.clipped = true;
+            *active = Some(base.id);
+            doc.layers = vec![video, base, hidden].into();
+            Ok(())
+        })
+        .unwrap();
+        let d = &s.active().unwrap().doc;
+        let before = render(d, d.bounds());
+        let params = json!({"points": [[56, 48]], "size": 8, "newLayer": new_layer});
+        if background {
+            let crate::jobs::Started::Job(job) = s.start("paint.remove", params).unwrap() else { panic!("expected background removal") };
+            s.wait_job(job).unwrap();
+        } else {
+            s.execute("paint.remove", params).unwrap();
+        }
+        let st = s.active().unwrap();
+        let r = st.last_damage.expect("the sampling window bounds the paint").intersect(&st.doc.bounds());
+        assert_ne!(r, st.doc.bounds());
+        if new_layer {
+            assert!(st.doc.layers[2].clipped && st.doc.layers[2].visible);
+        } else {
+            let reach = photocraft_compose::change_bounds(&st.doc.layers[1], st.doc.bounds()).unwrap();
+            assert!(!r.contains_rect(&reach), "painting in place keeps its local hint");
+        }
+        let after = render(&st.doc, st.doc.bounds());
+        check_redraw(&s, &before, &after);
+        s.execute("edit.undo", json!({})).unwrap();
+        check_redraw(&s, &after, &before);
+        s.execute("edit.redo", json!({})).unwrap();
+        check_redraw(&s, &before, &after);
+    }
+}
+
+#[test]
 fn remove_to_a_new_layer_leaves_the_target_untouched() {
     let mut s = square_session(8, "rgb");
     let target = s.active().unwrap().active_layer.unwrap();

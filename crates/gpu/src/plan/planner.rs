@@ -10,6 +10,7 @@ use photocraft_doc::Knockout;
 use super::{Adjustment, BlendMode, Effect, Fill, FxPaint, Glow, Layer, LayerContent, LayerId, Plan, Rect, Slot, Surface, bounds, has_effects};
 
 pub(super) struct Planner<'a> {
+    pub(super) steps: crate::rgb8::Steps,
     passes: Vec<Pass<'a>>,
     free: Vec<Slot>,
     refs: Vec<u32>,
@@ -23,6 +24,9 @@ pub(super) struct Planner<'a> {
     luts: std::cell::Cell<usize>,
     /// Where the stack being planned sits, for knockouts (`compose::advanced::Scope`).
     scope: Scope,
+    /// First pass of the original stack while replaying a clipping difference.
+    /// Ordinary isolated content never borrows its mask decisions.
+    clip_start: Option<usize>,
     /// The layer whose content and effects are being planned without the masks that hide its
     /// effects (`effects_hiding`, `compose::advanced::effects_source`): `mask_use` leaves those
     /// masks out for this layer only (by identity; its children and clipped layers are others).
@@ -55,12 +59,15 @@ const MAX_PLAN_VISITS: usize = 100_000;
 enum Cov {
     /// An effect map; `outside` beyond its region.
     Map(MapRef, f32),
+    /// A byte mask stored as half floats, zero outside.
+    ByteMap(MapRef),
     /// Full coverage.
     One,
 }
 
 struct EffectState<'a> {
     layer: &'a Layer,
+    byte_exterior: bool,
     items: Vec<&'a Effect>,
     rev: Vec<(usize, &'a Effect)>,
     fx: usize,
@@ -110,6 +117,9 @@ pub const F_GATE: u32 = 256;
 
 pub const F_REL: u32 = 512;
 
+/// Satin on an ordinary full-strength layer. The shader also checks RGB8 and both alphas.
+const F_SATIN_ADD: u32 = 67_108_864;
+
 pub const F_STROKE_OUT: u32 = 1024;
 
 /// First outside stroke (no accumulated share yet).
@@ -130,6 +140,8 @@ pub const F_HDR: u32 = 262144;
 pub const F_EIGHT_BIT: u32 = 33_554_432;
 
 /// `Lerp`: A rounded to `p0.x` steps per unit (adjustment results on integer documents).
+/// `FxPaint` and `FxStrokeEnd`: byte coverage on a clear backdrop. The
+/// backdrop test also rules out the affine stack cache (`suffix`).
 pub const F_QUANT: u32 = 32768;
 
 /// `Lerp` as A + `opacity` × (B − C) premultiplied (layers clipped to pass-through groups at
@@ -286,6 +298,7 @@ fn check_effect_gradients(items: &[&Effect]) -> Result<(), Unsupported> {
 impl<'a> Planner<'a> {
     pub(super) fn new(cx: DocCtx<'a>) -> Self {
         Planner {
+            steps: Default::default(),
             passes: Vec::new(),
             free: Vec::new(),
             refs: Vec::new(),
@@ -295,6 +308,7 @@ impl<'a> Planner<'a> {
             visits: 0,
             luts: std::cell::Cell::new(0),
             scope: Scope::ROOT,
+            clip_start: None,
             unhid: None,
         }
     }
@@ -340,7 +354,7 @@ impl<'a> Planner<'a> {
         if self.cx.depth == photocraft_color::SampleType::F32 {
             pass.flags |= F_HDR;
         }
-        if self.cx.depth == photocraft_color::SampleType::U8 && self.cx.mode == photocraft_color::ColorMode::Rgb {
+        if crate::fx::rgb8(self.cx.mode, self.cx.depth) {
             pass.flags |= F_EIGHT_BIT;
         }
         let (a, b, c, d) = (pass.a, pass.b, pass.c, pass.d);
@@ -417,7 +431,13 @@ impl<'a> Planner<'a> {
         }
         let doc = self.cx.doc;
         match doc.layers.first().filter(|l| l.visible && photocraft_compose::advanced::is_background(l)) {
-            Some(bg) => self.in_scope(Scope::ROOT, |s| s.layer(bg, &[], target, None)),
+            Some(bg) => {
+                // A knockout's background is a separate projection.
+                let saved = std::mem::take(&mut self.steps);
+                let result = self.in_scope(Scope::ROOT, |s| s.layer(bg, &[], target, None));
+                self.steps = saved;
+                result
+            }
             None => Ok(target),
         }
     }
@@ -527,7 +547,7 @@ impl<'a> Planner<'a> {
 
     fn mask_use(&self, layer: &'a Layer) -> Option<MaskUse<'a>> {
         let which = if self.unhid.is_some_and(|u| std::ptr::eq(u, layer)) { Masks::Visible } else { Masks::All };
-        self.mask_use_of(layer, which)
+        self.mask_use_of(layer, which, None)
     }
 
     /// `compose::fill_frame` of what the CPU lays a fill out from: `effects_source(layer)`, without
@@ -551,7 +571,7 @@ impl<'a> Planner<'a> {
     }
 
     /// The masks `which` of `layer` as one mask, as `compose::mask_vals` combines them.
-    fn mask_use_of(&self, layer: &'a Layer, which: Masks) -> Option<MaskUse<'a>> {
+    fn mask_use_of(&self, layer: &'a Layer, which: Masks, group_clipped_above: Option<bool>) -> Option<MaskUse<'a>> {
         let a = &layer.advanced;
         let (layer_mask, vector_mask) = match which {
             Masks::All => (true, true),
@@ -577,7 +597,12 @@ impl<'a> Planner<'a> {
             only = o;
             &only
         };
-        if let Some(c) = photocraft_compose::masks::combined_mask(source, self.cx.canvas) {
+        let group = group_clipped_above
+            .filter(|_| which == Masks::All)
+            .and_then(|clipped| photocraft_rgb8::rectangles::group_mask_in(self.cx.doc, layer, clipped, photocraft_vector::feather::path_area));
+        if let Some(c) =
+            group.or_else(|| crate::rgb8::feathered_group(self.cx.doc, source)).or_else(|| photocraft_compose::masks::combined_mask(source, self.cx.canvas))
+        {
             let default = c.default_pixel().first().copied().unwrap_or(1.0);
             return Some(MaskUse { layer: layer.id, role, surface: SurfaceRef::Derived(std::sync::Arc::new(c)), density: 1.0, default });
         }
@@ -821,25 +846,24 @@ impl<'a> Planner<'a> {
         // Below 100% fill a pass-through group renders isolated (as the CPU compositor does), and
         // so does one that is the base of a clipping group and holds an adjustment layer, or one
         // with Blend If (#9554).
-        let clip_base_adjusts = !visible_clipped.is_empty()
-            && matches!(&layer.content, LayerContent::Group(g) if g.children.iter().any(|c| c.visible && matches!(c.content, LayerContent::Adjustment(_))));
         if let LayerContent::Group(g) = &layer.content
-            && layer.frame.is_none()
-            && layer.blend == BlendMode::PassThrough
-            && layer.fill_opacity >= 1.0
-            && !has_effects(layer)
-            && !clip_base_adjusts
-            && !photocraft_compose::blend_if_active(layer, self.cx.mode)
+            && photocraft_rgb8::policy::passes_through(layer, clipped, photocraft_compose::blend_if_active(layer, self.cx.mode))
         {
             let before = self.retain(backdrop);
             let scope = self.scope.pass_through();
+            let first = if self.scope.isolated { self.clip_start } else { Some(self.passes.len()) };
             let mut after = self.in_scope(scope, |s| s.stack(&g.children, backdrop))?;
             if opacity < 1.0 || layer.mask.is_some() || layer.vector_mask.is_some() {
                 let mut p = Pass::new(Kernel::Lerp, 0);
                 p.a = Some(self.retain(before));
                 p.b = Some(after);
                 p.opacity = opacity;
-                p.mask = self.mask_use(layer);
+                p.mask = self.replay_mask(layer, self.clip_start).or_else(|| self.mask_use_of(layer, Masks::All, Some(!clipped.is_empty())));
+                // Ignore clipping only for the geometry reservation. The real
+                // run above selects the sampler, and its samples decide the bits.
+                if !self.scope.isolated && photocraft_rgb8::rectangles::for_group(self.cx.doc, layer, false).is_some() {
+                    self.steps.passes.insert(std::ptr::from_ref(layer), self.passes.len());
+                }
                 after = self.emit(p);
             }
             // A Frame's stroke over the frame's content, at the group's opacity (compose).
@@ -858,7 +882,7 @@ impl<'a> Planner<'a> {
             // Layers clipped to a pass-through group (compose: their effect on the group's
             // isolated rendering, each placed over the original backdrop, is added to the
             // pass-through result, premultiplied).
-            let iso = self.content(layer)?;
+            let iso = self.content_inner(layer, first)?;
             let iso_keep = self.retain(iso);
             let clipped_iso = self.clip_onto(&visible_clipped, iso)?;
             let over = |s: &mut Self, src: Slot, before: Slot| {
@@ -980,6 +1004,9 @@ impl<'a> Planner<'a> {
         }
         p.extra[3] = photocraft_compose::text_gamma(layer);
         p.clip = clip;
+        if !self.scope.isolated && photocraft_rgb8::policy::qualifies_static(layer, self.cx.depth, self.cx.mode) {
+            self.steps.passes.insert(std::ptr::from_ref(layer), self.passes.len());
+        }
         let merged = self.emit(p);
         match clip {
             Some(clip) => Ok(self.write_back(backdrop, merged, clip)),
@@ -1025,8 +1052,15 @@ impl<'a> Planner<'a> {
     fn shape_part(&mut self, layer: &'a Layer, role: Role, surface: Surface) -> Slot {
         let mut p = Pass::new(Kernel::Content, 0);
         p.color = photocraft_raster::to_rgba(&surface.format(), &surface.default_pixel());
-        if surface.tile_count() > 0 {
-            p.tex = Some(TexUse { layer: layer.id, role, surface: SurfaceRef::Derived(std::sync::Arc::new(surface)) });
+        let track = role == Role::Stroke && layer.clipped && layer.fill_opacity == 0.0 && surface.format() == photocraft_color::PixelFormat::RGBA8;
+        if track || surface.tile_count() > 0 {
+            let surface = std::sync::Arc::new(surface);
+            if track {
+                self.steps.strokes.insert(std::ptr::from_ref(layer), surface.clone());
+            }
+            if surface.tile_count() > 0 {
+                p.tex = Some(TexUse { layer: layer.id, role, surface: SurfaceRef::Derived(surface) });
+            }
         }
         self.emit(p)
     }
@@ -1057,14 +1091,34 @@ impl<'a> Planner<'a> {
 
     /// render_content for non-adjustment layers.
     fn content(&mut self, layer: &'a Layer) -> Result<Slot, Unsupported> {
+        self.content_inner(layer, None)
+    }
+
+    /// A difference redraws both the base mask and any nested group mixes.
+    /// Share only the same original group's coverage, never its children's blend permissions.
+    fn replay_mask(&mut self, layer: &'a Layer, first: Option<usize>) -> Option<MaskUse<'a>> {
+        let first = first?;
+        let &mix = self.steps.passes.get(&std::ptr::from_ref(layer))?;
+        if mix < first || self.passes[mix].kernel != Kernel::Lerp {
+            return None;
+        }
+        let mask = self.passes[mix].mask.clone()?;
+        self.steps.clip_masks.entry(mix).or_default().push(self.passes.len());
+        Some(mask)
+    }
+
+    fn content_inner(&mut self, layer: &'a Layer, first: Option<usize>) -> Result<Slot, Unsupported> {
         match &layer.content {
             LayerContent::Group(g) => {
                 let empty = self.clear();
-                let mut s = self.in_scope(Scope::ISOLATED, |s| s.stack(&g.children, empty))?;
+                let outer = std::mem::replace(&mut self.clip_start, first);
+                let children = self.in_scope(Scope::ISOLATED, |s| s.stack(&g.children, empty));
+                self.clip_start = outer;
+                let mut s = children?;
                 if self.has_masks(layer) {
                     let mut p = Pass::new(Kernel::Mask, 0);
                     p.a = Some(s);
-                    p.mask = self.mask_use(layer);
+                    p.mask = self.replay_mask(layer, first).or_else(|| self.mask_use(layer));
                     s = self.emit(p);
                 }
                 // A Frame's stroke over its masked content (compose::render_content).
@@ -1279,7 +1333,7 @@ impl<'a> Planner<'a> {
         let after = self.effects(layer, clipped, backdrop, atop);
         self.unhid = outer;
         let after = after?;
-        let Some(hide) = self.mask_use_of(layer, Masks::Hiding) else {
+        let Some(hide) = self.mask_use_of(layer, Masks::Hiding, None) else {
             self.release(before);
             return Ok(after);
         };
@@ -1407,6 +1461,7 @@ impl<'a> Planner<'a> {
         let rev = items.iter().copied().enumerate().rev().collect();
         let mut work = EffectState {
             layer,
+            byte_exterior: !atop && crate::fx::rgb8(self.cx.mode, self.cx.depth) && crate::fx::byte_exterior(self.cx.doc, layer),
             items,
             rev,
             fx,
@@ -1488,6 +1543,18 @@ impl<'a> Planner<'a> {
                     sb,
                     see_through,
                 );
+                if work.byte_exterior {
+                    // Keep the ordinary result over nonempty pixels. Over
+                    // clear pixels paint from the original backdrop with
+                    // the byte mask, including when that mask is zero.
+                    let mut p = self.fx_pass(w, content, &Paint::Color(s.color.to_rgb()), s.common.blend, s.common.opacity, flags, clip, sb);
+                    self.release(w);
+                    p.c = Some(self.retain(backdrop));
+                    p.map = Some(map(i, 1));
+                    p.flags |= F_QUANT;
+                    p.extra[3] = see_through;
+                    w = self.emit(p);
+                }
             }
         }
         for &(i, e) in &rev {
@@ -1496,7 +1563,9 @@ impl<'a> Planner<'a> {
                 // Match CPU exterior knockout: a see-through fill must not reveal the
                 // glow through its own shape. The shader applies m × (1 − alpha × k).
                 let see_through = 1.0 - layer.fill_opacity.clamp(0.0, 1.0);
-                w = self.paint_k(w, content, Cov::Map(map(i, 0), 0.0), &paint, g.common.blend, g.common.opacity, F_KNOCKOUT, clip, sb, see_through);
+                let rgb8 = crate::fx::rgb8(self.cx.mode, self.cx.depth);
+                let cov = if crate::fx::byte_glow(g, rgb8).is_some() { Cov::ByteMap(map(i, 0)) } else { Cov::Map(map(i, 0), 0.0) };
+                w = self.paint_k(w, content, cov, &paint, g.common.blend, g.common.opacity, F_KNOCKOUT, clip, sb, see_through);
             }
         }
 
@@ -1596,7 +1665,26 @@ impl<'a> Planner<'a> {
         }
         for &(i, e) in &rev {
             if let Effect::Satin(s) = e {
-                l = self.paint(l, content, Cov::Map(map(i, 0), 0.0), &Paint::Color(s.color.to_rgb()), s.common.blend, s.common.opacity, F_REL, clip, sb);
+                // Match EffectPass::paint_satin. A half-float upload or accumulator can
+                // round high-precision content and combined or feathered masks to opaque.
+                let layer = work.layer;
+                let add = s.common.blend == BlendMode::LinearDodge
+                    && layer.blend == BlendMode::Normal
+                    && !layer.advanced.blend_interior
+                    && layer.fill_opacity == 1.0
+                    && layer.opacity == 1.0
+                    && !work.relative
+                    && !layer.clipped
+                    && !layer.advanced.layer_mask_hides_effects
+                    && !layer.advanced.vector_mask_hides_effects
+                    && layer.surface().is_some_and(|s| s.format().sample == photocraft_color::SampleType::U8)
+                    && layer.vector_mask.as_ref().is_none_or(|m| !m.enabled)
+                    && layer
+                        .mask
+                        .as_ref()
+                        .is_none_or(|m| !m.enabled || (m.surface.format() == photocraft_color::PixelFormat::GRAY8 && m.density == 1.0 && m.feather == 0.0));
+                let flags = if add { F_REL | F_SATIN_ADD } else { F_REL };
+                l = self.paint(l, content, Cov::Map(map(i, 0), 0.0), &Paint::Color(s.color.to_rgb()), s.common.blend, s.common.opacity, flags, clip, sb);
             }
         }
         for &(i, e) in &rev {
@@ -1789,6 +1877,16 @@ impl<'a> Planner<'a> {
             p.a = Some(w);
             p.b = acc;
             p.c = cover;
+            if work.byte_exterior
+                && let [(i, st)] = outs.as_slice()
+                && let FxPaint::Color(color) = &st.paint
+            {
+                p.d = Some(self.retain(work.backdrop));
+                p.map = Some(map(*i, 1));
+                let [r, g, b] = color.to_rgb();
+                p.color = [r, g, b, 1.0];
+                p.flags |= F_QUANT;
+            }
             p.clip = Some(clip);
             w = self.emit(p);
         }
@@ -2020,6 +2118,10 @@ impl<'a> Planner<'a> {
                 p.params[2][3] = outside;
             }
             Cov::One => p.adjust_kind = 1,
+            Cov::ByteMap(m) => {
+                p.adjust_kind = 2;
+                p.map = Some(m);
+            }
         }
         p.extra[3] = knockout;
         self.emit(p)

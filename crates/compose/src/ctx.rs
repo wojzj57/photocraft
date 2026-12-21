@@ -2,32 +2,40 @@ use super::content::empty_in;
 use super::fx_cache::{effect_maps_with, fx_over_budget, layer_identity, texture_identity};
 use super::{Buffer, BufferAlloc, Document, InfallibleBufferAlloc, Layer, LayerContent, Rect, adjust, advanced, effects, pattern};
 
-type VectorMaskSlot = std::sync::Arc<std::sync::OnceLock<photocraft_vector::CompiledVectorMask>>;
+#[derive(Default)]
+struct MaskCoverage {
+    general: std::sync::OnceLock<photocraft_vector::CompiledVectorMask>,
+    rectangles: std::sync::OnceLock<Option<std::sync::Arc<photocraft_rgb8::rectangles::Rectangles>>>,
+}
 
 #[derive(Default)]
 pub(crate) struct RenderVectorMasks {
     /// Compiled masks by content. Callers pass temporary clones (see `advanced.rs`), so an
     /// address cannot identify a mask: a dropped clone's address is reused by the next one.
-    masks: std::sync::Mutex<Vec<(photocraft_doc::VectorMask, VectorMaskSlot)>>,
+    masks: std::sync::Mutex<Vec<(photocraft_doc::VectorMask, std::sync::Arc<MaskCoverage>)>>,
 }
 
 impl RenderVectorMasks {
-    pub(crate) fn values(&self, mask: &photocraft_doc::VectorMask, rect: Rect) -> Vec<f32> {
-        let slot = {
-            let mut masks = self.masks.lock().unwrap_or_else(|e| e.into_inner());
-            match masks.iter().find(|(m, _)| m == mask) {
-                Some((_, slot)) => slot.clone(),
-                None => {
-                    let slot = VectorMaskSlot::default();
-                    masks.push((mask.clone(), slot.clone()));
-                    slot
-                }
+    fn slot(&self, mask: &photocraft_doc::VectorMask) -> std::sync::Arc<MaskCoverage> {
+        let mut masks = self.masks.lock().unwrap_or_else(|e| e.into_inner());
+        match masks.iter().find(|(m, _)| m == mask) {
+            Some((_, slot)) => slot.clone(),
+            None => {
+                let slot = std::sync::Arc::<MaskCoverage>::default();
+                masks.push((mask.clone(), slot.clone()));
+                slot
             }
-        };
+        }
+    }
+
+    pub(crate) fn values(&self, mask: &photocraft_doc::VectorMask, rect: Rect) -> Vec<f32> {
         // Compilation is sequential. Rendering can enter Rayon and must happen after
         // initialization, so waiting tiles cannot re-enter a slot still being built.
-        let compiled = slot.get_or_init(|| photocraft_vector::CompiledVectorMask::new(mask));
-        compiled.render(rect)
+        self.slot(mask).general.get_or_init(|| photocraft_vector::CompiledVectorMask::new(mask)).render(rect)
+    }
+
+    pub(crate) fn rectangles(&self, mask: &photocraft_doc::VectorMask) -> Option<std::sync::Arc<photocraft_rgb8::rectangles::Rectangles>> {
+        self.slot(mask).rectangles.get_or_init(|| photocraft_rgb8::rectangles::Rectangles::new(&mask.path).map(std::sync::Arc::new)).clone()
     }
 }
 
@@ -44,6 +52,10 @@ pub(crate) struct Ctx<'a> {
     /// The document's colour mode (channel restrictions name its channels).
     pub(crate) mode: photocraft_color::ColorMode,
     pub(crate) depth: photocraft_color::SampleType,
+    /// Effect maps and group masks may use byte coverage only for a real 8-bit RGB document.
+    pub(crate) fx_rgb8: bool,
+    /// A group rendered alone can still have clipped siblings in its document.
+    pub(crate) isolated_clipping_base: Option<photocraft_doc::LayerId>,
     /// At most 1 MiB of tone tables, initialized once and shared by this render's tiles and bands.
     pub(crate) tone_luts: Vec<(&'a photocraft_doc::Adjustment, std::sync::OnceLock<[Vec<f32>; 4]>)>,
     pub(crate) vector_masks: RenderVectorMasks,
@@ -129,6 +141,8 @@ impl<'a> Ctx<'a> {
             patterns,
             mode: doc.mode,
             depth: doc.depth,
+            fx_rgb8: crate::render::eight_bit_rgb(doc),
+            isolated_clipping_base: None,
             vector_masks: RenderVectorMasks::default(),
             cmyk_shapes: Default::default(),
             fx_maps: Default::default(),

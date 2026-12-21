@@ -332,6 +332,10 @@ pub fn same_pixels(a: &Document, b: &Document) -> bool {
 
 /// [`same_pixels`], with video layers equal when `video_equal` says their frame stacks are.
 fn pixels_equal_with(a: &Document, b: &Document, video_equal: fn(&VideoData, &VideoData) -> bool) -> bool {
+    doc_pixels_equal(a, b) && stack_pixels_equal(&a.layers, &b.layers, video_equal)
+}
+
+fn stack_pixels_equal(xs: &[Layer], ys: &[Layer], video_equal: fn(&VideoData, &VideoData) -> bool) -> bool {
     fn walk(xs: &[Layer], ys: &[Layer], depth: usize, video_equal: fn(&VideoData, &VideoData) -> bool) -> bool {
         depth < 256
             && xs.len() == ys.len()
@@ -349,7 +353,7 @@ fn pixels_equal_with(a: &Document, b: &Document, video_equal: fn(&VideoData, &Vi
                     }
             })
     }
-    doc_pixels_equal(a, b) && walk(&a.layers, &b.layers, 0, video_equal)
+    walk(xs, ys, 0, video_equal)
 }
 
 /// Whether two video layers hold the same frames: the same settings and stack shape
@@ -435,11 +439,203 @@ pub fn selection_only_change(a: &Document, b: &Document) -> bool {
         && *file_encoding == b.file_encoding
 }
 
+/// The first visible clipped sibling switches an ordinary RGB8 raster's exterior
+/// effects away from byte coverage, even when that sibling draws no pixels.
+/// Match the compositor's byte-exterior gate only for a change in that switch.
+fn clipping_changes_exterior(doc: &Document, base: &Layer, before: &[Layer], after: &[Layer]) -> bool {
+    use photocraft_compose::effects;
+    use photocraft_doc::{BlendMode, ColorMode, Contour, Effect, FxPaint, StrokePosition};
+    if base.clipped || !base.visible || doc.mode != ColorMode::Rgb || doc.depth != SampleType::U8 || !effects::has_effects(base) {
+        return false;
+    }
+    let visible = |above: &[Layer]| above.iter().take_while(|l| l.clipped).any(|l| l.visible);
+    if visible(before) == visible(after)
+        || !matches!(base.content, LayerContent::Raster(_))
+        || base.mask.as_ref().is_some_and(|m| m.enabled)
+        || base.vector_mask.as_ref().is_some_and(|m| m.enabled)
+        || base.blend != BlendMode::Normal
+        || base.opacity != 1.0
+        || base.fill_opacity != 1.0
+        || !base.advanced.is_default()
+        || base.excluded_channels != 0
+        || !base.blend_if.is_default()
+    {
+        return false;
+    }
+    let (mut shadow, mut stroke) = (false, false);
+    base.effects.items.iter().filter(|e| e.enabled()).all(|e| match e {
+        Effect::DropShadow(s) if !shadow => {
+            shadow = true;
+            let (r, width) = effects::spread_split(s.size, s.spread);
+            matches!(s.common.blend, BlendMode::Normal | BlendMode::Multiply)
+                && matches!(s.contour, Contour::Linear)
+                && !s.anti_alias
+                && s.noise == 0.0
+                && r >= 1.0
+                && width.round() > 1.0
+                && s.size <= effects::MAX_REACH
+                && (0.0..=effects::MAX_REACH).contains(&s.distance)
+        }
+        Effect::Stroke(st) if !stroke => {
+            stroke = true;
+            st.position == StrokePosition::Outside
+                && st.size > 0.0
+                && st.size.fract() == 0.0
+                && !effects::stroke_outside_exact(st.size)
+                && !st.overprint
+                && matches!(st.paint, FxPaint::Color(_))
+                && st.common.blend == BlendMode::Normal
+                && st.common.opacity == 1.0
+        }
+        _ => false,
+    })
+}
+
+/// A hard rectangular group uses byte coverage only without a clipping run.
+/// Even a hidden first sibling belongs to that run. Check the original group
+/// on the side where the byte mask could have been drawn.
+fn clipping_changes_group(a: &Document, x: &Layer, before: &[Layer], b: &Document, y: &Layer, after: &[Layer]) -> bool {
+    if !x.is_group() && !y.is_group() {
+        return false;
+    }
+    let clipped = |layers: &[Layer]| layers.first().is_some_and(|l| l.clipped);
+    let (doc, base) = match (clipped(before), clipped(after)) {
+        (false, true) => (a, x),
+        (true, false) => (b, y),
+        _ => return false,
+    };
+    base.visible && photocraft_rgb8::rectangles::for_group(doc, base, false).is_some()
+}
+
+/// Even when the shadow map stays put, a local mask edit can affect a
+/// pixel anywhere inside it. Only a nonlocal change must repaint it all.
+#[derive(Default)]
+struct ShadowDamage {
+    bounds: Rect,
+    repaint: bool,
+}
+
+/// The map's padding is capped but the shadow's shift is not. A new source
+/// pixel can therefore cast beyond the padded tile or admit a distant shadow
+/// into the map. A contour that paints zero coverage also fills any new gap
+/// when the map grows. At full range the LUT is the shadow's own transfer.
+fn shadow_damage((x, a, rx): (&Layer, Rect, i32), other: Option<(&Layer, Rect, i32)>, source_changed: impl FnOnce() -> bool) -> ShadowDamage {
+    use photocraft_compose::effects;
+    use photocraft_doc::{Contour, Effect};
+    let active = |l: &&Layer| l.visible && l.opacity > 0.0 && l.effects.enabled;
+    let layers = std::iter::once(x).chain(other.map(|(l, _, _)| l));
+    let shadows = layers.filter(active).flat_map(|l| &l.effects.items).filter_map(|e| match e {
+        Effect::DropShadow(s) if s.common.enabled && s.common.opacity > 0.0 => Some(s),
+        _ => None,
+    });
+    let distant = shadows.clone().any(|s| s.distance.abs() + s.size > effects::MAX_REACH);
+    let mut custom = shadows.filter(|s| !matches!(s.contour, Contour::Linear)).peekable();
+    let paints_zero = |s: &photocraft_doc::Shadow| effects::ranged_lut(&s.contour, 1.0).and_then(|lut| lut.first().copied()).is_some_and(|v| v > 0.0);
+    if (!distant && custom.peek().is_none()) || !source_changed() || (!distant && !custom.any(paints_zero)) {
+        return ShadowDamage::default();
+    }
+    // Match fx_cache::effect_region: union the sources before clipping, and
+    // pad even an empty source. Ordinary composite bounds do neither.
+    let region = |l: &Layer, canvas: Rect| {
+        let m = effects_reach(l);
+        photocraft_compose::effect_source_bounds(l, canvas).inflate(m).intersect(&canvas.inflate(m))
+    };
+    // Only now grow by ancestor effects. A clipped-out map casts nothing.
+    let grow = |r: Rect, reach, canvas: Rect| if r.is_empty() { r } else { r.inflate(reach).intersect(&canvas) };
+    let old = region(x, a);
+    let mut bounds = grow(old, rx, a);
+    let Some((y, b, ry)) = other else { return ShadowDamage { bounds, repaint: true } };
+    let new = region(y, b);
+    bounds = bounds.union(&grow(new, ry, b));
+    ShadowDamage { bounds, repaint: distant || old != new }
+}
+
+/// Switching a rectangular mask changes coverage even over unchanged shadows.
+/// A group's ordinary bounds clip each child separately, so they can miss a
+/// shadow crossing the gap to an off-canvas child. Keep the map in document
+/// coordinates and grow it by the effects of every group above it.
+fn descendant_shadow_bounds(group: &Layer, canvas: Rect, reach: i32) -> Rect {
+    let mut out = Rect::EMPTY;
+    let mut groups = vec![(group, reach)];
+    while let Some((parent, reach)) = groups.pop() {
+        if !parent.visible {
+            continue;
+        }
+        let Some(children) = parent.children() else { continue };
+        let reach = reach.saturating_add(effects_reach(parent));
+        let mut base_visible = true;
+        for child in children {
+            if !child.clipped {
+                base_visible = child.visible;
+            }
+            if !base_visible || !child.visible {
+                continue;
+            }
+            out = out.union(&shadow_damage((child, canvas, reach), None, || true).bounds);
+            if child.is_group() {
+                groups.push((child, reach));
+            }
+        }
+    }
+    out
+}
+
+/// An unbounded step may have stopped before visiting an affected layer. Only
+/// when a paint hint would narrow it, check exterior effects and group masks independently.
+pub(crate) fn unbounded_exterior_damage(a: &Document, b: &Document) -> Rect {
+    use std::collections::HashMap;
+    fn bases(doc: &Document) -> HashMap<LayerId, (&Layer, &[Layer], i32)> {
+        let mut bases = HashMap::new();
+        let mut lists = vec![(&doc.layers[..], 0i32)];
+        while let Some((layers, reach)) = lists.pop() {
+            for (i, l) in layers.iter().enumerate() {
+                if let Some(children) = l.children() {
+                    lists.push((children, reach.saturating_add(effects_reach(l))));
+                }
+                let group_base = l.is_group() && !l.clipped && (l.vector_mask.is_some() || layers.get(i + 1).is_some_and(|next| next.clipped));
+                if group_base || photocraft_compose::effects::has_effects(l) {
+                    bases.insert(l.id, (l, &layers[i + 1..], reach));
+                }
+            }
+        }
+        bases
+    }
+    let mut before = bases(a);
+    let mut out = Rect::EMPTY;
+    for (id, (y, ys, ry)) in bases(b) {
+        let Some((x, xs, rx)) = before.remove(&id) else {
+            out = out.union(&shadow_damage((y, b.bounds(), ry), None, || true).bounds);
+            continue;
+        };
+        // Check tile identity before querying map bounds on an unrelated subtree.
+        let changed = || a.size != b.size || !stack_pixels_equal(std::slice::from_ref(x), std::slice::from_ref(y), video_frames_equal);
+        let shadow = shadow_damage((x, a.bounds(), rx), Some((y, b.bounds(), ry)), changed);
+        if shadow.repaint || (!shadow.bounds.is_empty() && tile_damage(x, y).is_none()) {
+            out = out.union(&shadow.bounds);
+        }
+        let group = clipping_changes_group(a, x, xs, b, y, ys);
+        if group || clipping_changes_exterior(a, x, xs, ys) || clipping_changes_exterior(b, y, xs, ys) {
+            for (doc, layer, reach) in [(a, x, rx), (b, y, ry)] {
+                let Some(r) = photocraft_compose::layer_change_bounds(doc, id) else { return b.bounds() };
+                out = out.union(&r);
+                if group {
+                    out = out.union(&descendant_shadow_bounds(layer, doc.bounds(), reach));
+                }
+            }
+        }
+    }
+    for (x, _, rx) in before.into_values() {
+        out = out.union(&shadow_damage((x, a.bounds(), rx), None, || true).bounds);
+    }
+    out
+}
+
 /// Pixels a single history step can have changed between `a` and `b` (the documents on either
 /// side of an edit, its undo or its redo): the union of the change bounds of every layer whose
 /// pixels differ, so a local edit recomposites only that area instead of the whole canvas. A
 /// layer only one side has (a duplicate, a paste, a deleted layer) counts where it draws (see
-/// [`one_sided_bounds`]); one that draws nothing ([`inert_at`]) changes nothing. `None`
+/// [`one_sided_bounds`]). Even a layer that draws nothing ([`inert_at`]) can switch the
+/// effects or mask of its clipping base ([`clipping_changes_exterior`], [`clipping_changes_group`]). `None`
 /// (composite everything) when the step touched anything the layer walk cannot bound:
 /// document-level fields the compositor reads (canvas size, mode, depth, profile, global light,
 /// patterns, channels, palettes), kind changes, reorders of clipped layers, layers added or
@@ -452,8 +648,13 @@ pub fn selection_only_change(a: &Document, b: &Document) -> bool {
 /// smart-object cache, fill cache) damages only the tiles that changed ([`tile_damage`]), so
 /// undoing a brush dab on a full-canvas layer redraws the dab's tiles, not the canvas (#9329).
 pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
+    edit_damage(a, b).0
+}
+
+/// Keep exterior effects and clipping-base mask changes that a local paint hint cannot bound.
+pub(crate) fn edit_damage(a: &Document, b: &Document) -> (Option<Rect>, Rect) {
     if !doc_pixels_equal(a, b) {
-        return None;
+        return (None, Rect::EMPTY);
     }
     /// What the groups around a sibling list add to a change inside it: the summed reach of
     /// their effects, and whether any lays effects out over its frame.
@@ -474,7 +675,7 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
         around: Around,
         a: &Document,
         b: &Document,
-        out: &mut Rect,
+        (out, exterior, source_changed): (&mut Rect, &mut Rect, &mut bool),
     ) -> bool {
         let depth = b.depth;
         // The effects of the groups around reach past a change inside them (a parent's drop shadow).
@@ -484,14 +685,17 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
         let near = |canvas: Rect| canvas.inflate(around.reach);
         // Pair the layers by id, stepping over layers only one side has: one that draws nothing
         // changes no pixels (a new empty layer or group, #1771), any other only where it draws.
-        let one_sided = |layers: &[Layer], k: usize, path: &Ancestors, canvas: Rect, out: &mut Rect| {
+        let one_sided = |layers: &[Layer], k: usize, path: &Ancestors, canvas: Rect, (out, exterior): (&mut Rect, &mut Rect)| {
             let Some(r) = one_sided_bounds(layers, k, path, depth, near(canvas)) else { return false };
-            add(out, grow(r, canvas));
+            let shadow = shadow_damage((&layers[k], canvas, around.reach), None, || true).bounds;
+            add(exterior, shadow);
+            add(out, grow(r, canvas).union(&shadow));
             true
         };
         // A reorder: the layers that moved change pixels only where they draw (or, for an
         // adjustment, reach) at each end, as hiding them there and showing them here would.
         let Some(moved) = moved_ids(xs, ys) else { return false };
+        *source_changed = !moved.is_empty();
         for &id in &moved {
             let (Some(xk), Some(yk)) = (xs.iter().position(|l| l.id == id), ys.iter().position(|l| l.id == id)) else { return false };
             let (x, y) = (&xs[xk], &ys[yk]);
@@ -532,14 +736,16 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
                     continue;
                 }
                 (_, Some(y)) if xs.iter().all(|x| x.id != y.id) => {
-                    if !one_sided(ys, j, py, b.bounds(), out) {
+                    *source_changed = true;
+                    if !one_sided(ys, j, py, b.bounds(), (out, exterior)) {
                         return false;
                     }
                     j += 1;
                     continue;
                 }
                 (Some(x), _) if ys.iter().all(|y| y.id != x.id) => {
-                    if !one_sided(xs, i, px, a.bounds(), out) {
+                    *source_changed = true;
+                    if !one_sided(xs, i, px, a.bounds(), (out, exterior)) {
                         return false;
                     }
                     i += 1;
@@ -575,30 +781,9 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
                     }
                 }
             }
-            let tiles = tile_damage(x, y);
-            if tiles != Some(Rect::EMPTY) {
-                // Both sides' extents: a move changes pixels where it left and where it landed.
-                // A clipped adjustment reaches as far as its base (#6535). Grown by what the
-                // groups around reach, as any change inside them (a parent's drop shadow).
-                let (Some(bx), Some(by)) = (
-                    photocraft_compose::change_bounds_in(xs, xk, px, depth, near(a.bounds())),
-                    photocraft_compose::change_bounds_in(ys, yk, py, depth, near(b.bounds())),
-                ) else {
-                    return false;
-                };
-                let whole = grow(bx, a.bounds()).union(&grow(by, b.bounds()));
-                // Only pixels changed: the changed tiles, grown by what the groups around reach,
-                // never more than the whole extents. Effects laid out over a frame repaint it
-                // everywhere when it moves (#4053), so then the whole extents.
-                let frame_moved = around.spans_frame
-                    || (photocraft_compose::effects::spans_frame(y)
-                        && photocraft_compose::effects_frames(x, a.bounds()) != photocraft_compose::effects_frames(y, b.bounds()));
-                let d = match tiles {
-                    Some(t) if !frame_moved => t.inflate(around.reach).intersect(&whole).intersect(&b.bounds()),
-                    _ => whole,
-                };
-                *out = out.union(&d);
-            }
+            // A child entirely off canvas can still extend its group's map.
+            // Track source changes before the children's damage is clipped.
+            let mut children_changed = false;
             match (x.children(), y.children()) {
                 (Some(xc), Some(yc)) => {
                     // A change inside that moves the group's frame (a layer added, removed or
@@ -620,17 +805,66 @@ pub fn step_damage(a: &Document, b: &Document) -> Option<Rect> {
                         spans_frame: around.spans_frame || photocraft_compose::effects::spans_frame(x) || photocraft_compose::effects::spans_frame(y),
                     };
                     let (qx, qy): (Vec<_>, Vec<_>) = (px.iter().copied().chain([(xs, xk)]).collect(), py.iter().copied().chain([(ys, yk)]).collect());
-                    if !walk(xc, yc, (&qx, &qy), inner, a, b, out) {
+                    if !walk(xc, yc, (&qx, &qy), inner, a, b, (out, exterior, &mut children_changed)) {
                         return false;
                     }
                 }
                 (None, None) => {}
                 _ => return false,
             }
+            let tiles = tile_damage(x, y);
+            // A property change already takes both extents. Otherwise the base's
+            // own settings agree, but its clipping run can change independently.
+            let group = clipping_changes_group(a, x, &xs[i..], b, y, &ys[j..]);
+            let protect = group || (tiles.is_some() && clipping_changes_exterior(a, x, &xs[i..], &ys[j..]));
+            let mut shadow = ShadowDamage::default();
+            if protect || tiles != Some(Rect::EMPTY) || children_changed {
+                *source_changed = true;
+                shadow = shadow_damage((x, a.bounds(), around.reach), Some((y, b.bounds(), around.reach)), || true);
+                if shadow.repaint || tiles.is_none() {
+                    add(out, shadow.bounds);
+                    add(exterior, shadow.bounds);
+                }
+            }
+            if protect || tiles != Some(Rect::EMPTY) {
+                // Both sides' extents: a move changes pixels where it left and where it landed.
+                // A clipped adjustment reaches as far as its base (#6535). Grown by what the
+                // groups around reach, as any change inside them (a parent's drop shadow).
+                let (Some(bx), Some(by)) = (
+                    photocraft_compose::change_bounds_in(xs, xk, px, depth, near(a.bounds())),
+                    photocraft_compose::change_bounds_in(ys, yk, py, depth, near(b.bounds())),
+                ) else {
+                    if protect {
+                        *exterior = b.bounds();
+                    }
+                    return false;
+                };
+                let mut whole = grow(bx, a.bounds()).union(&grow(by, b.bounds())).union(&shadow.bounds);
+                if group {
+                    for (layer, doc) in [(x, a), (y, b)] {
+                        whole = whole.union(&descendant_shadow_bounds(layer, doc.bounds(), around.reach));
+                    }
+                }
+                if protect {
+                    add(exterior, whole);
+                }
+                // Only pixels changed: the changed tiles, grown by what the groups around reach,
+                // never more than the whole extents. Effects laid out over a frame repaint it
+                // everywhere when it moves (#4053), so then the whole extents.
+                let frame_moved = around.spans_frame
+                    || (photocraft_compose::effects::spans_frame(y)
+                        && photocraft_compose::effects_frames(x, a.bounds()) != photocraft_compose::effects_frames(y, b.bounds()));
+                let d = match tiles {
+                    Some(t) if !protect && !frame_moved => t.inflate(around.reach).intersect(&whole).intersect(&b.bounds()),
+                    _ => whole,
+                };
+                *out = out.union(&d);
+            }
         }
     }
-    let mut out = Rect::EMPTY;
-    if walk(&a.layers, &b.layers, (&[], &[]), Around { reach: 0, spans_frame: false }, a, b, &mut out) { Some(out) } else { None }
+    let (mut out, mut exterior, mut changed) = (Rect::EMPTY, Rect::EMPTY, false);
+    let bounded = walk(&a.layers, &b.layers, (&[], &[]), Around { reach: 0, spans_frame: false }, a, b, (&mut out, &mut exterior, &mut changed));
+    (bounded.then_some(out), exterior)
 }
 
 /// The layers both sibling lists hold that changed places (`None` when the lists are too long to
@@ -774,8 +1008,8 @@ fn one_sided_bounds(layers: &[Layer], k: usize, ancestors: &Ancestors, depth: ph
     photocraft_compose::change_bounds_in(layers, k, ancestors, depth, canvas)
 }
 
-/// Whether `layers[k]` draws nothing wherever it sits, so adding or removing it leaves the
-/// composite as it was: an empty pixel layer (no tiles, transparent default) or an empty group,
+/// Whether `layers[k]` draws nothing itself (its clipping base is checked separately):
+/// an empty pixel layer (no tiles, transparent default) or an empty group,
 /// in a Normal or Pass Through blend with no mask, vector mask, effects or Advanced Blending.
 /// A clipping base that would gain or lose the clipped layers above it is not inert.
 fn inert_at(layers: &[Layer], k: usize) -> bool {

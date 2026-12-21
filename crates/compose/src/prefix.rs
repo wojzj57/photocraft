@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use photocraft_color::{ColorMode, SampleType};
 use photocraft_doc::{DocId, Document, Layer};
 use photocraft_geom::Rect;
 
@@ -90,6 +91,18 @@ fn bytes_of(rect: Rect) -> u64 {
 /// layers composite with their base.
 fn boundary(layers: &[Layer], k: usize) -> bool {
     k > 0 && (k == layers.len() || layers.get(k).is_some_and(|l| !l.clipped))
+}
+
+/// An unmasked Normal layer at full opacity either replaces the pixel exactly or
+/// stays in float. Other byte candidates may depend on later layers, even in groups.
+fn layer_may_quantize(layer: &Layer) -> bool {
+    if !layer.visible {
+        return false;
+    }
+    if crate::rgb8::qualifies_static(layer, SampleType::U8, ColorMode::Rgb) {
+        return layer.blend != photocraft_color::BlendMode::Normal || layer.opacity != 1.0 || layer.mask.as_ref().is_some_and(|m| m.enabled);
+    }
+    layer.children().is_some_and(|c| c.iter().any(layer_may_quantize))
 }
 
 impl PrefixCache {
@@ -195,9 +208,18 @@ impl PrefixCache {
             // the last one prepared: what they hold below the edit is not known to match.
             let current = inner.generation;
             let next = current.wrapping_add(1);
+            // Only entries ending in the unchanged prefix can survive. Compute its first
+            // candidate once, and check both suffixes (including hiding/removing the last
+            // consumer) without cloning the layer tree or rescanning it for every tile.
+            let unchanged = changed.unwrap_or(0);
+            let first_byte =
+                if doc.depth == SampleType::U8 && doc.mode == ColorMode::Rgb { layers[..unchanged].iter().position(layer_may_quantize) } else { None };
+            let last_visible = |ls: &[Layer]| ls.iter().rposition(|l| l.visible);
+            let last = last_visible(&inner.layers).max(last_visible(&layers));
             let mut freed = 0u64;
             inner.tiles.retain(|_, e| {
-                let keep = e.generation == current && changed.is_none_or(|ch| e.at <= ch) && boundary(&layers, e.at);
+                let tail_dep = first_byte.is_some_and(|i| i < e.at) && last.is_some_and(|i| e.at <= i);
+                let keep = e.generation == current && e.at <= unchanged && !tail_dep && boundary(&layers, e.at);
                 e.generation = next;
                 if !keep {
                     freed = freed.saturating_add(bytes_of(e.buf.rect));
