@@ -1711,6 +1711,11 @@ fn ra(p: vec2<i32>) -> f32 {
     if (inside(p, chunk.size)) { return textureLoad(tex_a, p, 0).r; }
     return 0.0;
 }
+// The B input's value at `p`, zero outside the chunk (`ra` for the second input).
+fn rb(p: vec2<i32>) -> f32 {
+    if (inside(p, chunk.size)) { return textureLoad(tex_b, p, 0).r; }
+    return 0.0;
+}
 fn mout(v: f32) -> vec4<f32> { return vec4(v, 0.0, 0.0, 1.0); }
 
 // Map::shifted, whole-pixel or sub-pixel: p0 = (dx, dy, outside, invert). The invert is taken per
@@ -1884,7 +1889,16 @@ fn bevel_covered(a: f32) -> bool {
     return (bitcast<u32>(a) & 0x7fffffffu) != 0u;
 }
 
-// Positive p0.w: one axis of the unsoftened emboss support, p0.xy = step, p0.w = radius.
+// Positive p0.w: one axis of the binary exterior support, p0.xy = step, p0.w = radius.
+// Legacy (p1 = 0): p1.z > 0.5 marks the horizontal pass, whose B is the unsoftened
+// height at +/-1 for `on_bevel`; one bit is returned.
+// Candidate (p1.x = t > 0): p1 = (t, A flag, horizontal flag, 0), ONE binary
+// support radius w-1 (op.p3.x). The column pass (p1.z=0) reads the R32 shape
+// with the CPU's nonzero coverage predicate and writes the B_w bit (1); the
+// horizontal pass (p1.z=1) reads those 0/1 support bits in A and writes
+// 2*on_bevel + B_w, with on_bevel from the corrected height in B. The two bits
+// stay independent. A's own `w-1` clip needs no separate pass; per-input radii
+// in fx.rs keep windows exact: A at p0.w, B at 1.
 // Otherwise chiselled bevel height from A = dist_inside, B = dist_outside (`effects::bevel_chisel_h`):
 // p0 = (paint (0 outer, 1 both / emboss, 2 inner), size, Chisel Soft).
 @fragment
@@ -1893,10 +1907,48 @@ fn fs_mbevelh(in: VOut) -> @location(0) vec4<f32> {
     if (op.p0.w > 0.0) {
         let r = i32(op.p0.w);
         let step = vec2<i32>(op.p0.xy);
+        let packed = op.p1.x > 0.0; // t > 0 selects the candidate support path
+        let horizontal = op.p1[2] > 0.5;
+        // ONE binary support radius r = w-1 (op.p3.x), the same on both axes. The
+        // coverage-support bit (1) is kept strictly separate from the on_bevel bit
+        // (2) computed from the corrected height's four neighbours; the support can
+        // never cover the shading gate, and neither bit is inferred from the other.
+        let radius = i32(op.p3.x);
+        var hit = false;
         for (var i = -r; i <= r; i++) {
-            if (bevel_covered(ra(p + i * step))) { return mout(1.0); }
+            let v = ra(p + i * step);
+            let d = abs(i);
+            // Column input is the R32 shape (CPU: shape.v != 0.0, any magnitude);
+            // horizontal input is the packed 0/1 support column. Legacy uses
+            // bevel_covered on the shape as before.
+            let covered = select(bevel_covered(v), v >= 1.0, packed && horizontal);
+            if (covered && (!packed || d <= radius)) {
+                hit = true;
+                break;
+            }
         }
-        return mout(0.0);
+        if (packed) {
+            // The column pass writes the binary support bit 1; the horizontal pass
+            // reads it in A and adds on_bevel (bit 2) from the corrected height in B.
+            if (!horizontal) {
+                return mout(select(0.0, 1.0, hit));
+            }
+            let h = rb(p);
+            let bn = max(max(rb(p + vec2(1, 0)), rb(p - vec2(1, 0))), max(rb(p + vec2(0, 1)), rb(p - vec2(0, 1))));
+            let on = select(0.0, 2.0, max(h, bn) > 1e-5);
+            return mout(on + select(0.0, 1.0, hit));
+        }
+        // p1.z: the horizontal pass also carries the original `on_bevel` test on B, the
+        // unsoftened height map, zero-filled at the chunk edge like `ra` (a reused temporary
+        // may be larger than this chunk). The test is max(centre, four neighbours) > 1e-5.
+        // A weak source's nonzero coverage still decides the outside region in fs_mbevelshade,
+        // not this height threshold.
+        if (hit && op.p1.z > 0.5) {
+            let h = rb(p);
+            let bn = max(max(rb(p + vec2(1, 0)), rb(p - vec2(1, 0))), max(rb(p + vec2(0, 1)), rb(p - vec2(0, 1))));
+            hit = max(h, bn) > 1e-5;
+        }
+        return mout(select(0.0, 1.0, hit));
     }
     let din = textureLoad(tex_a, p, 0).r;
     let dout = textureLoad(tex_b, p, 0).r;
@@ -1935,9 +1987,52 @@ fn fs_mbevelh(in: VOut) -> @location(0) vec4<f32> {
 
 // Bevel shading of the blurred height map A over shape S (`layer_tex`): p0 = light vector,
 // sin(altitude); p1 = (depth, outer, shadow (else highlight), contour (LUT row 0)).
+// p1.w < 0 generates the signed lighting field from A alone; p1.w > 1.5 splits that field
+// at its centre (B is the exterior support) without taking its gradient again. Both are
+// dedicated flags of the whole-window emboss path; all legacy branches keep p1.w a 0/1
+// contour flag.
 @fragment
 fn fs_mbevelshade(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
+    // The field generator reads only A, at +/-1; no unbound layer_tex or large coordinate.
+    if (op.p1.w < 0.0) {
+        let gx = (ra(p + vec2(1, 0)) - ra(p - vec2(1, 0))) * 0.5 * op.p1.x;
+        let gy = (ra(p + vec2(0, 1)) - ra(p - vec2(0, 1))) * 0.5 * op.p1.x;
+        let n = vec3(-gx, -gy, 1.0);
+        let len = sqrt(n.x * n.x + n.y * n.y + 1.0);
+        return mout((n.x * op.p0.x + n.y * op.p0.y + n.z * op.p0.z) / len - op.p0.w);
+    }
+    // Final split: read the (blurred) signed field at the centre, then apply the region.
+    // p3 = (0, t, A flag, 0); the packed support in B carries the single B_w
+    // coverage bit (1) and the INDEPENDENT on_bevel bit (2). p3.y > 0 is the
+    // lighting path; p3 all zero is the legacy split with a binary clip support.
+    if (op.p1.w > 1.5) {
+        let s = textureLoad(layer_tex, p, 0).r;
+        let k = ra(p);
+        let sup = textureLoad(tex_b, p, 0).r;
+        let t = op.p3.y;
+        let a_on = op.p3.z > 0.5;
+        let bw = select(0.0, 1.0, sup == 1.0 || sup == 3.0);
+        let on = select(0.0, 1.0, sup >= 2.0);
+        var attenuation = (1.0 - t) + t * bw;
+        if (a_on || !(t > 0.0)) {
+            // A on (or the legacy t=0 split): the original clip is a BINARY mask,
+            // applied exactly once as the attenuation; the outer shading gate stays
+            // the decoded on_bevel bit. A sup with only the on_bevel bit has no
+            // coverage support and stays clipped, while a support-only sup must
+            // stay dark because the shading gate failed. The two bits never merge.
+            attenuation = bw;
+        }
+        // The outer half uses on_bevel even when A is off (the original four-neighbour
+        // height test). Inside the shape the shading is never attenuated, so a faint
+        // source keeps its own contribution.
+        let outside_envelope = select(0.0, 1.0, s < 1.0 - INSIDE_EPS && on > 0.5);
+        let inside = select(0.0, s, s > INSIDE_EPS);
+        let outside = outside_envelope * attenuation * (1.0 - min(s, 1.0));
+        let region = inside + outside;
+        if (region == 0.0) { return mout(0.0); }
+        return mout(split_k(k, region));
+    }
     let s = textureLoad(layer_tex, p, 0).r;
     // effects::bevel_maps' on_bevel: the height above BEVEL_H_EPS (emboss styles: or a
     // 4-neighbour's).
@@ -1957,6 +2052,17 @@ fn fs_mbevelshade(in: VOut) -> @location(0) vec4<f32> {
     if (s > INSIDE_EPS) { inner = bevel_part(p, op.p1.x, s); }
     let od = select(op.p1.x, -op.p1.x, op.p1.y > 2.5);
     return mout(inner + bevel_part(p, od, outside) * (1.0 - min(s, 1.0)));
+}
+
+// Highlight / shadow normalisation of one signed lighting value (`bevel_maps`).
+fn split_k(k: f32, region: f32) -> f32 {
+    let se = op.p0.w;
+    if (op.p1.z > 0.5) {
+        if (k <= 0.0) { return clamp(-k / max(se, 1e-3), 0.0, 1.0) * region; }
+    } else if (k > 0.0) {
+        return clamp(k / max(1.0 - se, 1e-3), 0.0, 1.0) * region;
+    }
+    return 0.0;
 }
 
 // One bevel shading value (`bevel_maps`' shade_into): highlight (p1.z = 0) or shadow amount for

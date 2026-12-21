@@ -12,6 +12,143 @@ fn flag(v: bool) -> f32 {
     f32::from(u8::from(v))
 }
 
+/// The one height width of the high-angle lighting path: the original `bevel_geom`
+/// width `w = ceil(max(size,1)/2)`, an integer stepwise function of size. Four
+/// pre-registered measurements have identical decodes at sizes 12.0009765625,
+/// 12.25, 12.5, 12.75 and 13 (w=7), 14.25 and 15 (w=8), with 14.25 differing from
+/// 13; so no adjacent-width interpolation belongs in the height component.
+pub(super) fn effective_height_width(g: &BevelGeom) -> f32 {
+    g.width
+}
+
+/// One tap of the normalised whole-window tent of integer width `j` (`(j-|i|)/j²`).
+fn whole_tent(i: i32, j: i32) -> f32 {
+    if i.abs() < j { (j - i.abs()) as f32 / (j * j) as f32 } else { 0.0 }
+}
+
+/// `(n, n+1, q)` of the normalised continuous kernel `(1-q) T_n + q T_{n+1}` for a
+/// REAL width `x`; used only by the soften's own continuous kernel, never by the
+/// height width. `q = f(n+1)^2 / ((1-f)n^2 + f(n+1)^2)`; integer `x` gives `q = 0`.
+pub(super) fn effective_width_parts(x: f32) -> (i32, i32, f32) {
+    let x = x.max(1.0);
+    let n = x.floor() as i32;
+    let f = x - n as f32;
+    if f <= 0.0 {
+        return (n, n, 0.0);
+    }
+    let a = (n * n) as f32;
+    let b = ((n + 1) * (n + 1)) as f32;
+    (n, n + 1, f * b / ((1.0 - f) * a + f * b))
+}
+
+/// The original `clip_emboss_exterior` / `rgb8_emboss_exterior` gate, called A below. Its
+/// `w - 1` support and eligibility are unchanged; it is now independent of the lighting
+/// blend, which may be active on fractional or odd widths where A is off.
+pub(super) fn rgb8_transition_shape(bv: &Bevel, g: &BevelGeom) -> bool {
+    bv.style == photocraft_doc::BevelStyle::Emboss
+        && bv.technique == BevelTechnique::Smooth
+        && matches!(bv.gloss_contour, Contour::Linear)
+        && !bv.gloss_anti_alias
+        && bv.contour.is_none()
+        && bv.texture.is_none()
+        && g.width > 2.0
+        && g.width % 2.0 == 0.0
+        && bv.size.fract() == 0.0
+        && bv.soften.fract() == 0.0
+        && bv.soften >= 0.0
+        && bv.size + bv.soften <= fx::MAX_REACH
+        && (0.0..=10.0).contains(&bv.depth)
+}
+
+/// The GPU's `program_for` byte flag equals the CPU's `eight_bit_rgb(doc)` for a Bevel:
+/// the CPU's `fx_rgb8` context, with the DropShadow / Stroke byte-exterior exception that
+/// `byte_exterior` applies only to those two effects. Unlike the CPU's `rgb8_emboss_exterior`
+/// (which also checks `!shape.v.is_empty()`), the program has no shape yet; an empty region
+/// never runs a stage (`sync_fx` returns early), so no map is produced either way.
+///
+/// Weight of the continuous lighting blend, decided separately from A: real `fx_rgb8`,
+/// Smooth Emboss with a Linear gloss contour, no AA / contour / texture element, legal
+/// finite altitude in `0..=90`, finite nonzero depth and finite size / soften within
+/// `MAX_REACH`. `m = |depth| (1 - 1/(2w))` uses the single height width `w`,
+/// `cot = 1 / tan(alt)`, `cot_c = m / (sqrt(1 + m²) + 1)`,
+/// `u = clamp((1 - cot)/(1 - cot_c), 0, 1)`, `t = u² (3 - 2u)`.
+/// Small sizes fade in over one pixel: the old `(x-2)` smoothstep equaled
+/// `smoothstep(clamp(size-4,0,1))` for size in 4..5, so keep that continuous size
+/// weight instead of turning it into a `ceil` jump. The continuous conservative
+/// support bound fades `t` over the last pixel of slack `size/2 - soften - 1`
+/// (reach <= size/2 + 2 soften + 3 vs margin = size + soften + 2), with no
+/// isolated integer release. Cheap gates come before any kernel or LUT is built.
+pub(super) fn smooth_emboss_transition(bv: &Bevel, g: &BevelGeom, light: &GlobalLight, rgb8: bool) -> f32 {
+    let altitude = if bv.use_global_light { light.altitude } else { bv.altitude };
+    if !rgb8
+        || bv.style != photocraft_doc::BevelStyle::Emboss
+        || bv.technique != BevelTechnique::Smooth
+        || !matches!(bv.gloss_contour, Contour::Linear)
+        || bv.gloss_anti_alias
+        || bv.contour.is_some()
+        || bv.texture.is_some()
+        || !altitude.is_finite()
+        || !(0.0..=90.0).contains(&altitude)
+        || bv.depth == 0.0
+        || !bv.depth.is_finite()
+        || !bv.size.is_finite()
+        || !bv.soften.is_finite()
+        || bv.soften < 0.0
+        || bv.size + bv.soften > fx::MAX_REACH
+        || !(0.0..=10.0).contains(&bv.depth)
+    {
+        return 0.0;
+    }
+    let w = effective_height_width(g);
+    let m = bv.depth.abs() * (1.0 - 1.0 / (2.0 * w));
+    if m <= 0.0 {
+        return 0.0;
+    }
+    // The CPU's exact f32 order: tan(90 deg) is a large negative value in f32, so the
+    // endpoint sets cot = 0 and a negative tangent keeps the original path.
+    let tan_alt = altitude.to_radians().tan();
+    let cot = if altitude == 90.0 {
+        0.0
+    } else if tan_alt < 0.0 {
+        return 0.0;
+    } else {
+        1.0 / tan_alt
+    };
+    let cot_c = m / ((1.0 + m * m).sqrt() + 1.0);
+    if cot_c >= 1.0 {
+        return 0.0;
+    }
+    let u = ((1.0 - cot) / (1.0 - cot_c)).clamp(0.0, 1.0);
+    let t = u * u * (3.0 - 2.0 * u);
+    let slack = (bv.size / 2.0 - bv.soften - 1.0).clamp(0.0, 1.0);
+    let small = (bv.size - 4.0).clamp(0.0, 1.0);
+    let fade = |v: f32| v * v * (3.0 - 2.0 * v);
+    t * fade(slack) * fade(small)
+}
+
+/// One axis of the height: `(1 - t) (C_w * C_s) + t T_w` as a single symmetric LUT,
+/// so each axis needs one `MBlur` pass. `C_s` is the unit kernel at `s < 1`; both
+/// kernels are zero outside the region, which the finite-window guard above checks.
+/// `w` is the single integer height width; there is no adjacent-width mixing and
+/// hence only one whole-window tent, sharing the same radius `w - 1`.
+pub(super) fn smooth_emboss_prefilter(w: i32, s: f32, t: f32) -> (i32, Vec<f32>) {
+    let (rw, cw) = fx::tent_kernel(w as f32);
+    let (rs, cs) = if s >= 1.0 { fx::tent_kernel(s) } else { (0, vec![1.0]) };
+    let r = (rw + rs).max(w - 1);
+    let mut k = vec![0.0f32; (2 * r + 1) as usize];
+    let off = r - (rw + rs);
+    for (i, &a) in cw.iter().enumerate() {
+        for (j, &b) in cs.iter().enumerate() {
+            k[(off + i as i32 + j as i32) as usize] += a * b;
+        }
+    }
+    for (i, v) in k.iter_mut().enumerate() {
+        let d = (i as i32 - r).abs();
+        *v = (1.0 - t) * *v + t * whole_tent(d, w);
+    }
+    (r, k)
+}
+
 /// Dilation, whole window and byte Range for an outer glow. Match CPU outer_glow_map
 /// both when building the map and when recovering its byte levels at paint time.
 pub(crate) fn byte_glow(g: &Glow, rgb8: bool) -> Option<(f32, i32, f32)> {
@@ -189,6 +326,10 @@ impl B {
     pub(super) fn bevel(&mut self, bv: &Bevel, light: &GlobalLight, patterns: &[Pattern], anchor: (f64, f64)) -> usize {
         // bevel_maps: a height map, then highlight and shadow shading.
         let g = fx::bevel_geom(bv);
+        let t = smooth_emboss_transition(bv, &g, light, self.rgb8);
+        if t > 0.0 {
+            return self.smooth_emboss_shading(bv, &g, light, t);
+        }
         let mut h = self.bevel_height(bv, &g);
         if let Some(c) = &bv.contour {
             // Contour element: the height through `bevel_contour_lut`.
@@ -208,6 +349,70 @@ impl B {
         self.bevel_shading(h, bv, &g, light)
     }
 
+    /// Continuous RGB8 Smooth Emboss lighting with ONE integer width w: height in two
+    /// directions, one binary support column/row pair B_w of radius w-1 (with on_bevel
+    /// decoded separately from the corrected height), one signed lighting field and its
+    /// two-axis soften with the soften's own continuous kernel, then two colour maps.
+    /// Nine temporary stages in three MAP32 slots; the final two write MAP16.
+    fn smooth_emboss_shading(&mut self, bv: &Bevel, g: &BevelGeom, light: &GlobalLight, t: f32) -> usize {
+        let w = effective_height_width(g) as i32;
+        let s = bv.soften;
+        let support_radius = w - 1; // B_w's binary radius
+        let (pr, pre) = if t >= 1.0 {
+            // t=1 takes the whole-window height directly, with no C_w * C_s LUT.
+            let r = support_radius;
+            (r, (-r..=r).map(|i| whole_tent(i, w)).collect())
+        } else {
+            smooth_emboss_prefilter(w, s, t)
+        };
+        let lut = Arc::new(pre);
+        // Height: the composite LUT in two MBlur passes (ordinary float LUT path).
+        let mut hy = stage(Kernel::MBlur, Some(In::Shape), None, [0.0, pr as f32, 0.0, 0.0], pr);
+        hy.lut = Some(lut.clone());
+        let hy = self.push(hy);
+        let mut hx = stage(Kernel::MBlur, Some(hy), None, [1.0, pr as f32, 0.0, 0.0], pr);
+        hx.lut = Some(lut);
+        let h = self.push(hx);
+
+        // Binary support column then row, both of the SAME radius w-1. p1 = (t, A flag,
+        // horizontal flag) and p3.x = radius; the shader keeps the coverage support
+        // bit and the on_bevel bit independent so one can never replace the other.
+        let a_on = self.rgb8 && rgb8_transition_shape(bv, g);
+        let mut col = stage(Kernel::MBevelH, Some(In::Shape), None, [0.0, 1.0, 0.0, support_radius as f32], support_radius);
+        col.p1 = [t, flag(a_on), 0.0, 0.0];
+        col.p3 = [support_radius as f32, 0.0, 0.0, 0.0];
+        let col = self.push(col);
+        // Horizontal support from the column, reading A at ±(w-1); B is the corrected
+        // height at ±1 (zero-filled at the chunk edge), for the original on_bevel test.
+        // `input_radius` knows the support radius and B's ±1 read.
+        let mut sup = stage(Kernel::MBevelH, Some(col), Some(h), [1.0, 0.0, 0.0, support_radius as f32], support_radius);
+        sup.p1 = [t, flag(a_on), 1.0, 0.0]; // p1.z: horizontal (final) support pass
+        sup.p3 = [support_radius as f32, 0.0, 0.0, 0.0];
+        sup.radius = support_radius;
+        let sup = self.push(sup);
+
+        // One signed lighting field with the ORIGINAL g.depth, then two axes of
+        // (1 - t) identity + t T_xs, where x_s = soften.max(1.0) is the soften's own
+        // continuous effective width. Plain B::conv floats, never shadow_tent's byte
+        // path; the field stays in MAP32.
+        let k = self.bevel_light_field(h, g.depth, bv, light);
+        let (ns, _, qs) = effective_width_parts(s.max(1.0));
+        let rs = ns - 1 + i32::from(qs > 0.0);
+        let taps: Vec<f32> = (-rs..=rs).map(|i| (1.0 - t) * f32::from(i == 0) + t * ((1.0 - qs) * whole_tent(i, ns) + qs * whole_tent(i, ns + 1))).collect();
+        let k = self.conv(k, (rs, taps));
+        let altitude = if bv.use_global_light { light.altitude } else { bv.altitude };
+        let se = altitude.to_radians().sin();
+        for (out, which) in [0.0, 1.0].into_iter().enumerate() {
+            let mut st = stage(Kernel::MBevelShade, Some(k), Some(sup), [se, se, se, se], 0);
+            st.p1 = [1.0, 2.0, which, 2.0]; // p1.w > 1.5: split the signed field
+            st.p3 = [0.0, t, flag(a_on), 0.0];
+            st.s = Some(In::Shape);
+            st.out = Some(out);
+            self.stages.push(st);
+        }
+        2
+    }
+
     /// The bevel's height map: a tent blur of the shape for Smooth, distance ramps for the chisel techniques.
     fn bevel_height(&mut self, bv: &Bevel, g: &BevelGeom) -> In {
         if bv.technique == BevelTechnique::Smooth {
@@ -224,6 +429,18 @@ impl B {
         let h = self.push(stage(Kernel::MBevelH, Some(din), Some(dout), [paint, size, flag(soft), 0.0], 0));
         // Only emboss styles blur a Chisel Soft ramp, as in `effects::bevel_height`.
         if soft && g.paint == BevelPaint::Both { self.conv(h, fx::tent_kernel(g.chisel_soft)) } else { h }
+    }
+
+    /// The lighting field `k = n · L - sin(alt)` of a height map, before it is split into the
+    /// highlight and shadow colours or multiplied by a region. A dedicated p1.w flag writes
+    /// the signed field into a MAP32 temporary.
+    fn bevel_light_field(&mut self, h: In, depth: f32, bv: &Bevel, light: &GlobalLight) -> In {
+        let (angle, altitude) = if bv.use_global_light { (light.angle, light.altitude) } else { (bv.angle, bv.altitude) };
+        let (sa, ca) = angle.to_radians().sin_cos();
+        let (se, ce) = altitude.to_radians().sin_cos();
+        let mut s = stage(Kernel::MBevelShade, Some(h), None, [ca * ce, -sa * ce, se, se], 1);
+        s.p1 = [depth, 0.0, 0.0, -1.0]; // p1.w < 0: the signed-field generator
+        self.push(s)
     }
 
     /// `h` with the Texture element's pattern luminance added.
@@ -252,26 +469,17 @@ impl B {
             BevelPaint::Both => 2.0,
         };
         let outer_chisel = g.paint == BevelPaint::Outer && bv.technique != BevelTechnique::Smooth;
-        // Mirror effects::bevel::clip_emboss_exterior. Both colours read the same binary
-        // support from B. A still supplies the original lighting gradients.
-        let support = if self.rgb8
-            && bv.style == photocraft_doc::BevelStyle::Emboss
-            && bv.technique == BevelTechnique::Smooth
-            && lut.is_none()
-            && !bv.gloss_anti_alias
-            && bv.contour.is_none()
-            && bv.texture.is_none()
-            && g.width > 2.0
-            && g.width % 2.0 == 0.0
-            && bv.size.fract() == 0.0
-            && bv.soften.fract() == 0.0
-            && bv.soften >= 0.0
-            && bv.size + bv.soften <= fx::MAX_REACH
-            && (0.0..=10.0).contains(&bv.depth)
-        {
+        // A: the original `clip_emboss_exterior` shape gate with its unchanged `w - 1`
+        // radius. Both colours read the same binary support from B, whose horizontal pass
+        // also applies the original on_bevel test to the height at ±1. A still supplies
+        // the original lighting gradients. This path is used when the lighting blend is
+        // off, so no second exterior processing can run.
+        let support = if self.rgb8 && rgb8_transition_shape(bv, g) {
             let r = g.width as i32 - 1;
             let column = self.push(stage(Kernel::MBevelH, Some(In::Shape), None, [0.0, 1.0, 0.0, r as f32], r));
-            Some(self.push(stage(Kernel::MBevelH, Some(column), None, [1.0, 0.0, 0.0, r as f32], r)))
+            let mut sup = stage(Kernel::MBevelH, Some(column), Some(h), [1.0, 0.0, 0.0, r as f32], r);
+            sup.p1[2] = 1.0; // the original on_bevel, on the unsoftened height in B
+            Some(self.push(sup))
         } else {
             None
         };

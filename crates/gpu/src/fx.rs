@@ -120,7 +120,7 @@ impl MapProgram {
             let s = &self.stages[i];
             for inp in [s.a, s.b, s.s].into_iter().flatten() {
                 if let In::Val(k) = inp {
-                    let grown = w.inflate(s.radius).intersect(&region);
+                    let grown = w.inflate(Self::input_radius(s, inp)).intersect(&region);
                     need[k] = if need[k].is_empty() { grown } else { need[k].union(&grown) };
                 }
             }
@@ -132,12 +132,16 @@ impl MapProgram {
     fn stage_reach(&self, field_reach: &dyn Fn(FieldKind) -> i32) -> Vec<i32> {
         let mut reach: Vec<i32> = Vec::with_capacity(self.stages.len());
         for s in &self.stages {
-            let of = |i: Option<In>| match i {
-                Some(In::Val(k)) => reach.get(k).copied().unwrap_or(0),
-                Some(In::Field(f)) => field_radius(f, field_reach(f)),
-                _ => 0,
+            // Upstream reach plus this input's own read radius, added (never cancelled)
+            // and then maxed over the inputs; a Field and an absent input keep their old
+            // treatment. `windows` grows each input by exactly the same radius.
+            let base = |i: Option<In>| match i {
+                Some(In::Val(k)) => reach.get(k).copied().unwrap_or(0) + Self::input_radius(s, In::Val(k)),
+                Some(In::Field(f)) => field_radius(f, field_reach(f)) + Self::input_radius(s, In::Field(f)),
+                Some(inp) => Self::input_radius(s, inp),
+                None => 0,
             };
-            let r = of(s.a).max(of(s.b)).max(of(s.s)) + s.radius;
+            let r = base(s.a).max(base(s.b)).max(base(s.s));
             reach.push(r);
         }
         reach
@@ -147,6 +151,23 @@ impl MapProgram {
     /// at least this far inside it.
     pub fn reach(&self, field_reach: &dyn Fn(FieldKind) -> i32) -> i32 {
         self.stage_reach(field_reach).into_iter().zip(&self.stages).filter(|(_, s)| s.out.is_some()).map(|(r, _)| r).max().unwrap_or(0)
+    }
+
+    /// How far a stage reads from one of its inputs around the output pixel. Only the
+    /// horizontal unsoftened-support stage (`p1.z > 0.5` in `fs_mbevelh` with `p0.w > 0`)
+    /// reads its inputs at different radii: A (the support column) at `radius`, B (the
+    /// four-neighbour height) at 1, and the shape at the centre. Growing B by `radius` would
+    /// inflate the page apron by the height's reach; growing A by less would understate it.
+    pub(crate) fn input_radius(s: &Stage, inp: In) -> i32 {
+        if s.kernel == Kernel::MBevelH && s.p0[3] > 0.0 && s.p1[2] > 0.5 && s.b.is_some() {
+            if Some(inp) == s.a {
+                return s.radius;
+            }
+            if Some(inp) == s.b {
+                return 1;
+            }
+        }
+        s.radius
     }
 
     /// Physical temporary index per stage (None for final maps), reusing temporaries after

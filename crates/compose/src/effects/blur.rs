@@ -294,3 +294,117 @@ pub(super) fn tent_axes(m: &mut Map, w: f32, whole: bool, x_store: impl Fn(f64) 
     rows_par(&t, &mut b, mh, |s, d| tent_line(s, d, w, whole, &y_store));
     m.v = transpose_map(&b, mh, mw);
 }
+/// The high-angle height kernel is the ORIGINAL integer whole-window tent
+/// `T_w` of width `w=ceil(max(size,1)/2)`. No adjacent-width mixing: the
+/// reference quantises the size to this whole width, and integer anchors keep
+/// the original geometry. `tent_axes(..., true)` is the exact `T_w` pass.
+pub(super) fn height_width_axes(m: &mut Map, w: f32) {
+    tent_axes(m, w, true, |v| v as f32, |v| v as f32)
+}
+
+/// `(1-t)`·original-series + `t`·integer whole-window height, mixed per ROW;
+/// `t=0` reproduces the original height-soften order exactly, `t=1` the pure
+/// `T_w` kernel.
+pub(super) fn blend_height_axes(m: &mut Map, width: f32, soften: f32, t: f32, w: f32) {
+    if t <= 0.0 {
+        tent(m, width);
+        if soften >= 1.0 {
+            tent(m, soften);
+        }
+        return;
+    }
+    if t >= 1.0 {
+        height_width_axes(m, w);
+        return;
+    }
+    let (mw, mh) = (m.w, m.h);
+    let mut a = vec![0.0f32; m.v.len()];
+    rows_par(&m.v, &mut a, mw, |s, d| blend_height_line(s, d, width, soften, t, w));
+    let tr = transpose_map(&a, mw, mh);
+    let mut b = vec![0.0f32; tr.len()];
+    rows_par(&tr, &mut b, mh, |s, d| blend_height_line(s, d, width, soften, t, w));
+    m.v = transpose_map(&b, mh, mw);
+}
+
+fn blend_height_line(src: &[f32], dst: &mut [f32], width: f32, soften: f32, t: f32, w: f32) {
+    let mut a = vec![0.0f32; src.len()];
+    let mut mid = vec![0.0f32; src.len()];
+    tent_line(src, &mut mid, width, false, &|v| v as f32);
+    if soften >= 1.0 {
+        tent_line(&mid, &mut a, soften, false, &|v| v as f32);
+    } else {
+        a.copy_from_slice(&mid);
+    }
+    let mut b = vec![0.0f32; src.len()];
+    tent_line(src, &mut b, w, true, &|v| v as f32);
+    for ((o, x), y) in dst.iter_mut().zip(&a).zip(&b) {
+        *o = (1.0 - t) * x + t * y;
+    }
+}
+
+/// `(1-t)`·identity + `t`·continuous SOFTEN kernel. Soften keeps its own
+/// continuous effective width `x=max(1,soften)` and the round-5 normalised
+/// weight `q`, independent of the height's integer width; integer soften takes
+/// the exact `T_n` path with `q=0`. Two adjacent whole-window `tent_line`
+/// calls on the SAME input line, mixed by `q`; bounded per-row vectors only.
+pub(super) fn blend_lighting_axes(m: &mut Map, t: f32, x: f32) {
+    if t <= 0.0 || x <= 1.0 {
+        return;
+    }
+    if t >= 1.0 {
+        soften_width_axes(m, x);
+        return;
+    }
+    let (n, n1, q) = parts(x);
+    let (mw, mh) = (m.w, m.h);
+    let mut a = vec![0.0f32; m.v.len()];
+    rows_par(&m.v, &mut a, mw, |s, d| blend_lighting_line(s, d, t, (n, n1, q)));
+    let tr = transpose_map(&a, mw, mh);
+    let mut b = vec![0.0f32; tr.len()];
+    rows_par(&tr, &mut b, mh, |s, d| blend_lighting_line(s, d, t, (n, n1, q)));
+    m.v = transpose_map(&b, mh, mw);
+}
+
+pub(super) fn soften_width_axes(m: &mut Map, x: f32) {
+    let (n, n1, q) = parts(x);
+    if n1 == n {
+        tent_axes(m, n as f32, true, |v| v as f32, |v| v as f32);
+        return;
+    }
+    let (mw, mh) = (m.w, m.h);
+    let mut a = vec![0.0f32; m.v.len()];
+    rows_par(&m.v, &mut a, mw, |s, d| ew_line(s, d, n, n1, q));
+    let tr = transpose_map(&a, mw, mh);
+    let mut b = vec![0.0f32; tr.len()];
+    rows_par(&tr, &mut b, mh, |s, d| ew_line(s, d, n, n1, q));
+    m.v = transpose_map(&b, mh, mw);
+}
+
+fn parts(x: f32) -> (usize, usize, f32) {
+    let x = x.max(1.0);
+    let n = x.floor() as usize;
+    let f = x - n as f32;
+    if f <= 0.0 {
+        return (n, n, 0.0);
+    }
+    let q = f * (n + 1) as f32 * (n + 1) as f32 / ((1.0 - f) * n as f32 * n as f32 + f * (n + 1) as f32 * (n + 1) as f32);
+    (n, n + 1, q)
+}
+
+fn ew_line(src: &[f32], dst: &mut [f32], n: usize, n1: usize, q: f32) {
+    let mut a = vec![0.0f32; src.len()];
+    let mut b = vec![0.0f32; src.len()];
+    tent_line(src, &mut a, n as f32, true, &|v| v as f32);
+    tent_line(src, &mut b, n1 as f32, true, &|v| v as f32);
+    for ((o, x), y) in dst.iter_mut().zip(&a).zip(&b) {
+        *o = (1.0 - q) * x + q * y;
+    }
+}
+
+fn blend_lighting_line(src: &[f32], dst: &mut [f32], t: f32, parts: (usize, usize, f32)) {
+    let mut w = vec![0.0f32; src.len()];
+    ew_line(src, &mut w, parts.0, parts.1, parts.2);
+    for ((o, x), y) in dst.iter_mut().zip(src).zip(&w) {
+        *o = (1.0 - t) * x + t * y;
+    }
+}

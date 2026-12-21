@@ -1,4 +1,4 @@
-use super::blur::tent;
+use super::blur::{blend_height_axes, blend_lighting_axes, tent};
 use super::distance::{INSIDE_EPS, bevel_dists, par_fill, par_units};
 use super::paint::{apply_lut, bevel_contour_lut, contour_lut, lut_at, offset, satin_lut};
 use super::{Bevel, BevelStyle, BevelTechnique, GlobalLight, MAX_REACH, Map, Pattern, Placement, PreparedPatterns, Rect};
@@ -61,11 +61,18 @@ pub fn bevel_geom(b: &Bevel) -> BevelGeom {
 /// edge), slightly blurred for Chisel Soft. The distance puts the edge by the anti-aliased
 /// coverage of its pixels ([`bevel_dist_inside`]), so a facet is planar at any angle. Soften blurs
 /// the result.
-fn bevel_height(shape: &Map, b: &Bevel, g: &BevelGeom, tex: &TextureCtx, patterns: &PreparedPatterns<'_>) -> Map {
+fn bevel_height(shape: &Map, b: &Bevel, g: &BevelGeom, tex: &TextureCtx, patterns: &PreparedPatterns<'_>, t: f32) -> Map {
     let size = b.size.max(1.0);
     let mut h = if b.technique == BevelTechnique::Smooth {
         let mut h = shape.clone();
-        tent(&mut h, g.width);
+        if t > 0.0 {
+            // Only the target domain takes the interpolated height: its soften is
+            // already part of that per-row blend. The original order (height, then
+            // contour/texture, then a final soften) stays exactly for t=0.
+            blend_height_axes(&mut h, g.width, b.soften, t, g.width);
+        } else {
+            tent(&mut h, g.width);
+        }
         h
     } else {
         let [din, dout] = bevel_dists(shape, size);
@@ -115,7 +122,7 @@ fn bevel_height(shape: &Map, b: &Bevel, g: &BevelGeom, tex: &TextureCtx, pattern
             },
         );
     }
-    if b.soften >= 1.0 {
+    if b.soften >= 1.0 && t == 0.0 {
         tent(&mut h, b.soften);
     }
     h
@@ -173,48 +180,168 @@ pub fn bevel_chisel_h(paint: BevelPaint, size: f32, din: f32, dout: f32, soft: b
     }
 }
 
-/// An unsoftened, whole-window tent has positive taps exactly at |i| < width on each
-/// axis. Its height is zero exactly when that square contains no source coverage.
-/// Inside that support the original lighting determines the intensity.
-/// Keep the eligibility and support in sync with the GPU's `bevel_shading`.
-pub(super) fn clip_emboss_exterior(shape: &Map, b: &Bevel, maps: &mut [Map]) {
+/// The ONLY height width for high-angle lighting: the original geometry's
+/// integer `w=ceil(max(size,1)/2)` (Q2 render-side quantisation). Integer
+/// anchors keep the original `g.width`; no fractional width or adjacent-kernel
+/// mixing is used. Soften has its own independent continuous kernel in `blur`.
+pub(super) fn height_width(b: &Bevel) -> f32 {
+    (b.size.max(1.0) / 2.0).ceil().max(1.0)
+}
+
+/// The plain RGB8 smooth emboss whose exterior the compositor bounds by the original
+/// coverage. One shared eligibility check, so the whole-window height and the
+/// signed-lighting soften cannot reach an unverified domain.
+/// Keep in sync with the GPU's `bevel_shading`.
+pub(super) fn rgb8_emboss_exterior(shape: &Map, b: &Bevel) -> Option<f32> {
     let width = bevel_geom(b).width;
-    if shape.v.is_empty()
+    (!shape.v.is_empty()
+        && b.style == BevelStyle::Emboss
+        && b.technique == BevelTechnique::Smooth
+        && matches!(b.gloss_contour, super::Contour::Linear)
+        && !b.gloss_anti_alias
+        && b.contour.is_none()
+        && b.texture.is_none()
+        && width > 2.0
+        && width % 2.0 == 0.0
+        && b.size.fract() == 0.0
+        && b.soften.fract() == 0.0
+        && b.soften >= 0.0
+        && b.size + b.soften <= MAX_REACH
+        && (0.0..=10.0).contains(&b.depth))
+    .then_some(width)
+}
+
+/// Continuous high-angle lighting blend, decided separately from the exterior
+/// clip. The height uses the original INTEGER width `w=ceil(max(size,1)/2)`;
+/// the physical partition therefore uses `m=|depth|(1-1/(2w))`: at
+/// `cot(alt)=1` (45 deg) the steep facet is still brightest; at
+/// `cot_c=m/(sqrt(1+m^2)+1)` the steep facet first turns darker than a flat
+/// face at every azimuth. The SOFTEN kernel keeps its own independent
+/// fractional effective width `x=max(1,soften)` (see `blend_lighting_axes`),
+/// so no fractional width is used for the height. A smooth weight with zero
+/// first derivative at both ends interpolates between them. `t=0` keeps the
+/// original height-soften path and `t=1` the single signed-lighting field; no
+/// hard switch, no fitted constant, and no dependence on any asset or test
+/// value. Real RGB8 context, legal finite parameters and a continuous
+/// conservative support bound are required.
+pub(super) fn whole_window_blend(shape: &Map, b: &Bevel, fx_rgb8: bool, altitude: f32) -> f32 {
+    if !fx_rgb8
+        || shape.v.is_empty()
         || b.style != BevelStyle::Emboss
         || b.technique != BevelTechnique::Smooth
         || !matches!(b.gloss_contour, super::Contour::Linear)
         || b.gloss_anti_alias
         || b.contour.is_some()
         || b.texture.is_some()
-        || width <= 2.0
-        || width % 2.0 != 0.0
-        || b.size.fract() != 0.0
-        || b.soften.fract() != 0.0
+        || !altitude.is_finite()
+        || !(0.0..=90.0).contains(&altitude)
+        || b.depth == 0.0
+        || !b.depth.is_finite()
+        || !b.size.is_finite()
+        || !b.soften.is_finite()
         || b.soften < 0.0
         || b.size + b.soften > MAX_REACH
         || !(0.0..=10.0).contains(&b.depth)
     {
-        return;
+        return 0.0;
     }
+    let w = height_width(b);
+    let m = b.depth.abs() * (1.0 - 1.0 / (2.0 * w));
+    if m <= 0.0 {
+        return 0.0;
+    }
+    // 90 deg is a legal endpoint: cot(90)=0, the same full blend as the limit
+    // from below. Only a negative (illegal) tangent keeps the original path.
+    let tan_alt = altitude.to_radians().tan();
+    // tan(90 deg) is a large negative f32 value; use the exact degree endpoint
+    // and clamp the cotangent to the legal non-negative range. No epsilon on
+    // the parameters, only the geometric identity cot(90 deg)=0.
+    let cot = if altitude == 90.0 {
+        0.0
+    } else if tan_alt < 0.0 {
+        return 0.0;
+    } else {
+        1.0 / tan_alt
+    };
+    let cot_c = m / ((1.0 + m * m).sqrt() + 1.0);
+    if cot_c >= 1.0 {
+        return 0.0;
+    }
+    let t = ((1.0 - cot) / (1.0 - cot_c)).clamp(0.0, 1.0);
+    let t = t * t * (3.0 - 2.0 * t);
+    // Continuous conservative support bound (RADII only, no full kernel):
+    // old height <= size/2+1, old soften <= s+1, post-soften <= s, +1 normal
+    // => reach <= size/2+2s+3; margin=size+s+2 => slack >= size/2-s-1.
+    // Fade smoothly over the last pixel of slack; margin and the original
+    // exterior clip are unchanged.
+    let slack = b.size / 2.0 - b.soften - 1.0;
+    let u = slack.clamp(0.0, 1.0);
+    let fade = u * u * (3.0 - 2.0 * u);
+    // Small widths have no measured whole-window geometry; the original
+    // smoothstep(x-2,0,1) is equivalent to smoothstep(size-4,0,1) on the
+    // continuous size, so keep it continuous (never a ceil jump).
+    let small = (b.size - 4.0).clamp(0.0, 1.0);
+    let small = small * small * (3.0 - 2.0 * small);
+    t * fade * small
+}
 
-    // Visit the right edge of each window. Track when the last covered sample
-    // leaves the left edge, avoiding sums, cancellation residue and thresholds.
-    fn support(n: usize, r: usize, covered: impl Fn(usize) -> bool) -> impl Iterator<Item = bool> {
-        let mut end = 0;
-        (0..n + r)
-            .map(move |i| {
-                if i < n && covered(i) {
-                    end = i + 2 * r + 1;
+/// Shared exterior support on one axis: a binary square of radius `r=w-1`.
+fn exterior_mark(n: usize, r: usize, covered: impl Fn(usize) -> bool) -> impl Iterator<Item = bool> {
+    let mut end = 0;
+    (0..n + r)
+        .map(move |i| {
+            if i < n && covered(i) {
+                end = i + 2 * r + 1;
+            }
+            i < end
+        })
+        .skip(r)
+}
+
+/// Exterior attenuation for the lighting path, used only when the original
+/// clip is OFF and `t>0`. Only `shape==0` exterior pixels are touched;
+/// faint covered pixels keep their original lighting. With one width `w`
+/// there is only one binary support `B_w`, so the factor is
+/// `(1-t)+t*B_w` and no second radius or packed marks are needed.
+pub(super) fn attenuate_lighting_exterior(shape: &Map, w: f32, t: f32, maps: &mut [Map]) {
+    let r = (w as usize).saturating_sub(1);
+    let (wd, h) = (shape.w, shape.h);
+    let columns = par_fill(h, wd, false, |x0, column| {
+        for (v, hit) in column.iter_mut().zip(exterior_mark(h, r, |y| shape.v[y * wd + x0] != 0.0)) {
+            *v = hit;
+        }
+    });
+    let (hi_map, sh_map) = maps.split_at_mut(1);
+    par_units(
+        shape.v.len(),
+        &mut hi_map[0].v,
+        wd,
+        &mut sh_map[0].v,
+        wd,
+        || (),
+        |_, y, hi, sh| {
+            for (x, hit) in exterior_mark(wd, r, |x| columns[x * h + y]).enumerate() {
+                if shape.v[y * wd + x] == 0.0 {
+                    let keep = (1.0 - t) + t * f32::from(u8::from(hit));
+                    hi[x] *= keep;
+                    sh[x] *= keep;
                 }
-                i < end
-            })
-            .skip(r)
-    }
+            }
+        },
+    );
+}
+
+/// An unsoftened, whole-window tent has positive taps exactly at |i| < width on each
+/// axis. Its height is zero exactly when that square contains no source coverage.
+/// Inside that support the original lighting determines the intensity.
+/// Keep the eligibility and support in sync with the GPU's `bevel_shading`.
+pub(super) fn clip_emboss_exterior(shape: &Map, b: &Bevel, maps: &mut [Map]) {
+    let Some(width) = rgb8_emboss_exterior(shape, b) else { return };
 
     let [hi, sh] = maps else { return };
     let (w, h, r) = (shape.w, shape.h, width as usize - 1);
     let columns = par_fill(h, w, false, |x, column| {
-        for (v, hit) in column.iter_mut().zip(support(h, r, |y| shape.v[y * w + x] != 0.0)) {
+        for (v, hit) in column.iter_mut().zip(exterior_mark(h, r, |y| shape.v[y * w + x] != 0.0)) {
             *v = hit;
         }
     });
@@ -226,7 +353,7 @@ pub(super) fn clip_emboss_exterior(shape: &Map, b: &Bevel, maps: &mut [Map]) {
         w,
         || (),
         |_, y, hi, sh| {
-            for (x, hit) in support(w, r, |x| columns[x * h + y]).enumerate() {
+            for (x, hit) in exterior_mark(w, r, |x| columns[x * h + y]).enumerate() {
                 if !hit && shape.v[y * w + x] == 0.0 {
                     hi[x] = 0.0;
                     sh[x] = 0.0;
@@ -236,11 +363,46 @@ pub(super) fn clip_emboss_exterior(shape: &Map, b: &Bevel, maps: &mut [Map]) {
     );
 }
 
+/// `n · light − sin(altitude)` over the height map: the signed value both colours
+/// split, before any region or alpha weighting.
+fn signed_lighting(hmap: &Map, depth: f32, light_v: [f32; 3], se: f32) -> Map {
+    let v = par_fill(hmap.w, hmap.h, 0.0, |y, row| {
+        let y = y as i64;
+        for x in 0..hmap.w as i64 {
+            let gx = (hmap.get(x + 1, y) - hmap.get(x - 1, y)) * 0.5 * depth;
+            let gy = (hmap.get(x, y + 1) - hmap.get(x, y - 1)) * 0.5 * depth;
+            let n = [-gx, -gy, 1.0];
+            let len = (n[0] * n[0] + n[1] * n[1] + 1.0).sqrt();
+            row[x as usize] = (n[0] * light_v[0] + n[1] * light_v[1] + n[2] * light_v[2]) / len - se;
+        }
+    });
+    Map { w: hmap.w, h: hmap.h, v }
+}
+
 /// Bevel highlight and shadow maps: `[hi, sh]` (inner or outer) or `[hi, sh, hi_out, sh_out]`
-/// (emboss styles).
+/// (emboss styles). `t` is the document's continuous whole-window blend; without it
+/// the height keeps its original soften and the signed field is not built.
 pub(super) fn bevel_maps(shape: &Map, b: &Bevel, light: &GlobalLight, tex: &TextureCtx, patterns: &PreparedPatterns<'_>) -> (Vec<Map>, BevelPaint) {
+    bevel_maps_with(shape, b, light, tex, patterns, 0.0)
+}
+
+/// [`bevel_maps`] with the document's continuous whole-window blend. Only
+/// `build_maps_prepared` supplies a nonzero `t`, from its real `fx_rgb8` context.
+/// Each of the two separable passes interpolates between the original kernel and
+/// the whole-window kernel of the same width, so `t=0` reproduces the original
+/// height-soften path and `t=1` the whole-window height + signed-lighting path.
+/// The 2D intermediate is an interpolation of kernel paths, NOT a blend of two
+/// full renders: one height map and one signed field, each built once.
+pub(super) fn bevel_maps_with(
+    shape: &Map,
+    b: &Bevel,
+    light: &GlobalLight,
+    tex: &TextureCtx,
+    patterns: &PreparedPatterns<'_>,
+    t: f32,
+) -> (Vec<Map>, BevelPaint) {
     let g = bevel_geom(b);
-    let hmap = bevel_height(shape, b, &g, tex, patterns);
+    let hmap = bevel_height(shape, b, &g, tex, patterns, t);
     let (angle, altitude) = if b.use_global_light { (light.angle, light.altitude) } else { (b.angle, b.altitude) };
     let (sa, ca) = angle.to_radians().sin_cos();
     let (se, ce) = altitude.to_radians().sin_cos();
@@ -266,9 +428,22 @@ pub(super) fn bevel_maps(shape: &Map, b: &Bevel, light: &GlobalLight, tex: &Text
     // too, as Photoshop does (oracles bevel-inner-gloss-ramp-peak / -double-ring-aa: faces at
     // the full highlight and a 0.69 shadow). The Linear contour changes nothing either way.
     let gloss = contour_lut(&b.gloss_contour);
+    // One signed lighting field for the whole-window domain: `n · light − sin(alt)`,
+    // softened exactly once (or left alone at t=0) before either colour splits or any
+    // region weighting. The inner and outside halves of a non-pillow emboss use the
+    // same depth sign, so they share this one field; the original per-pixel shading
+    // stays for t=0. No clone or second convolution inside `shade_into`.
+    let k = (t > 0.0).then(|| {
+        // The original `g.depth` is the normal's gradient scale for all t;
+        // no separate effective-width scale, so no width-dependent switch.
+        let mut k = signed_lighting(&hmap, g.depth, light_v, se);
+        blend_lighting_axes(&mut k, t, b.soften.max(1.0));
+        k
+    });
     let shade_into = |depth: f32, region_kind: u8| -> (Map, Map) {
         let (mut hi, mut sh) = (Map::new(shape.w, shape.h, 0.0), Map::new(shape.w, shape.h, 0.0));
-        // Rows on threads: every pixel reads only `hmap` and `shape`.
+        // Rows on threads: every pixel reads only `hmap`, `shape` (and, in the
+        // target domain, the one signed field). Same arithmetic for both branches.
         par_units(
             hi.v.len(),
             &mut hi.v,
@@ -280,13 +455,17 @@ pub(super) fn bevel_maps(shape: &Map, b: &Bevel, light: &GlobalLight, tex: &Text
                 let y = y as i64;
                 for x in 0..shape.w as i64 {
                     let i = y as usize * shape.w + x as usize;
-                    let gx = (hmap.get(x + 1, y) - hmap.get(x - 1, y)) * 0.5 * depth;
-                    let gy = (hmap.get(x, y + 1) - hmap.get(x, y - 1)) * 0.5 * depth;
-                    let n = [-gx, -gy, 1.0];
-                    let len = (n[0] * n[0] + n[1] * n[1] + 1.0).sqrt();
-                    let shade = (n[0] * light_v[0] + n[1] * light_v[1] + n[2] * light_v[2]) / len;
                     let region = if region_kind == 0 { shape.v[i] } else { f32::from(shape.v[i] < 1.0 - INSIDE_EPS && on_bevel(x, y)) };
-                    let k = gloss.as_ref().map_or(shade, |l| lut_at(l, shade)) - se;
+                    let k = if let Some(k) = &k {
+                        k.v[i]
+                    } else {
+                        let gx = (hmap.get(x + 1, y) - hmap.get(x - 1, y)) * 0.5 * depth;
+                        let gy = (hmap.get(x, y + 1) - hmap.get(x, y - 1)) * 0.5 * depth;
+                        let n = [-gx, -gy, 1.0];
+                        let len = (n[0] * n[0] + n[1] * n[1] + 1.0).sqrt();
+                        let shade = (n[0] * light_v[0] + n[1] * light_v[1] + n[2] * light_v[2]) / len;
+                        gloss.as_ref().map_or(shade, |l| lut_at(l, shade)) - se
+                    };
                     if k > 0.0 {
                         hi_row[x as usize] = (k / (1.0 - se).max(1e-3)).clamp(0.0, 1.0) * region;
                     } else {
