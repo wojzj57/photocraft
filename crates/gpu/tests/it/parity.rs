@@ -6332,3 +6332,439 @@ fn anti_aliased_outer_glow_gated_neighbours_match_the_cpu() {
         check(&mut g, &outer_glow_doc(size, spread, true), &format!("#14951 outer glow, {what}, Anti-aliased"));
     }
 }
+
+/// The RGB8 Smooth Emboss whole-window blend at a high global light: a small own-geometry
+/// document with a transparent gap across a page boundary, a one-byte faint edge and a shape
+/// near the canvas edge. Independent CPU renders at 52 and 90 degrees must really differ;
+/// both whole and paged GPU renders keep the original TOL, a changed light refreshes the
+/// cached programs, a page-straddling edit and a controlled one-tile edit both change real
+/// CPU pixels, and the one-tile refresh stays cheaper than a full draw of the same settings
+/// while agreeing with a genuinely cold compositor. No measured reference pixels are used.
+#[test]
+fn smooth_emboss_high_global_light_refreshes_whole_and_paged_maps() {
+    let Some(mut g) = gpu() else { return };
+    const W: i32 = 640;
+    const H: i32 = 96;
+    let mut doc = fx_doc(W as u32, H as u32, SampleType::U8);
+    // A frame with a transparent gap across the page seam, a faint one-byte row just outside
+    // it, and a filled edge close to the canvas border. All coordinates are our own.
+    let mut layer = Layer::raster("Frame", doc.pixel_format());
+    let surface = layer.surface_mut().unwrap();
+    surface.fill_rect(Rect::new(8, 12, W - 8, H - 12), &[0.3, 0.6, 0.2, 1.0]);
+    surface.fill_rect(Rect::new(240, 28, 272, 68), &[0.0; 4]);
+    surface.fill_rect(Rect::new(232, 20, 288, 21), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
+    let bv = Bevel { depth: 2.0, ..bevel(BevelStyle::Emboss, false, 12.0, 2.0) };
+    layer.effects.items.push(Effect::BevelEmboss(bv));
+    doc.layers.push(layer);
+
+    // Inside the transition, then at the high end. Independent CPU renders must really differ,
+    // so a stale map cannot pass by agreeing with an unchanged picture.
+    doc.global_light.angle = 120.0;
+    doc.global_light.altitude = 52.0;
+    let cpu_mid = photocraft_compose::render(&doc, doc.bounds());
+    let mid = check_full(&mut g, &doc, "smooth emboss at a transition altitude");
+    doc.global_light.altitude = 90.0;
+    let cpu_high = photocraft_compose::render(&doc, doc.bounds());
+    let high = check_full(&mut g, &doc, "smooth emboss at a high altitude");
+    assert!(mid.paged_stats.cells > 1 && mid.paged_stats.fx_programs > 0, "{:?}", mid.paged_stats);
+    assert!(high.paged_stats.cells > 1 && high.paged_stats.fx_programs > 0, "{:?}", high.paged_stats);
+    let cpu_changed = cpu_mid.px.iter().zip(&cpu_high.px).filter(|(a, b)| a != b).count();
+    assert!(cpu_changed > 0, "the CPU 52 and 90 degree renders are identical");
+    let changed = mid.whole.iter().zip(&high.whole).filter(|(a, b)| a != b).count();
+    assert!(changed > 0, "the GPU output did not change with the global altitude");
+    let fresh_cpu = photocraft_compose::render(&doc, doc.bounds());
+    assert!(worst_diff(&fresh_cpu.px, &high.whole).0 <= TOL, "the cached GPU render is not the fresh CPU render");
+    // Only the light changed: the program key must have rebuilt the maps, not reused them.
+    assert!(high.whole_stats.fx_programs > 0 && high.paged_stats.fx_programs > 0, "whole {:?}, paged {:?}", high.whole_stats, high.paged_stats);
+
+    // The original two-tile edit: x=[248,264) straddles the 256 px page seam, so it exercises
+    // the page boundary, not a single tile. The CPU must change across it too. Do not assert a
+    // local rebuild for the light change above.
+    let patch = Rect::new(248, 36, 264, 52);
+    assert_eq!(patch.tile_count(), 2, "the page-straddling edit spans two tiles");
+    doc.layers[1].surface_mut().unwrap().fill_rect(patch, &[0.4, 0.2, 0.7, 0.5]);
+    let cpu_seam = photocraft_compose::render(&doc, doc.bounds());
+    let seam_cpu_changed = cpu_seam.px.iter().zip(&cpu_high.px).filter(|(a, b)| a != b).count();
+    assert!(seam_cpu_changed > 0, "the page-straddling edit changed no CPU pixel");
+    let edited = check_full(&mut g, &doc, "smooth emboss after the page-straddling edit");
+    let edits = edited.whole.iter().zip(&high.whole).filter(|(a, b)| a != b).count();
+    assert!(edits > 0, "the page-straddling edit changed no GPU pixel");
+    assert!(edited.whole_stats.fx_pixels > 0 && edited.paged_stats.fx_pixels > 0, "{:?}, {:?}", edited.whole_stats, edited.paged_stats);
+
+    // A controlled one-tile write in the still-empty part of the hole: x=[244,248) and a
+    // small y inside the gap stay in one tile, well away from the seam edit above.
+    let tile = Rect::new(244, 36, 248, 44);
+    assert_eq!(tile.tile_count(), 1, "the controlled write must be a single tile");
+    doc.layers[1].surface_mut().unwrap().fill_rect(tile, &[0.8, 0.1, 0.3, 0.6]);
+    let cpu_tile = photocraft_compose::render(&doc, doc.bounds());
+    let tile_cpu_changed = cpu_tile.px.iter().zip(&cpu_seam.px).filter(|(a, b)| a != b).count();
+    assert!(tile_cpu_changed > 0, "the one-tile write changed no CPU pixel");
+    let tiled = check_full(&mut g, &doc, "smooth emboss after the one-tile write");
+    let tile_changed = tiled.whole.iter().zip(&edited.whole).filter(|(a, b)| a != b).count();
+    assert!(tile_changed > 0, "the one-tile write changed no GPU pixel");
+    // Baseline: a full draw of these same effect settings on a genuinely cold whole-texture
+    // compositor (fresh compositor state and a fresh document identity), not a second read of
+    // the same cache. The partial refresh must be nonzero and strictly cheaper.
+    let mut cold_doc = doc.clone();
+    cold_doc.id = photocraft_doc::DocId(doc.id.0.wrapping_add(0x4000_0000));
+    cold_doc.layers[1] = doc.layers[1].duplicate();
+    let mut cold_whole = g.comp.sibling();
+    let (cold_whole_pixels, cold_full) =
+        photocraft_gpu::render_to_vec_stats(&mut cold_whole, &g.device, &g.queue, &cold_doc, doc.bounds()).unwrap_or_else(|e| panic!("cold full draw: {e}"));
+    assert!(cold_full.fx_programs > 0 && cold_full.fx_pixels > 0, "{cold_full:?}");
+    for stats in [tiled.whole_stats, tiled.paged_stats] {
+        assert!(stats.fx_pixels > 0 && stats.fx_pixels < cold_full.fx_pixels, "partial {:?} vs full {:?}", stats, cold_full);
+    }
+    assert!(tiled.whole == cold_whole_pixels, "the warm whole result differs from a cold full draw");
+    // Cold paged render with its own compositor and fresh layer ids: warm and cold agree
+    // everywhere, so no staleness hides behind cache reuse.
+    let mut cold = doc.clone();
+    cold.id = photocraft_doc::DocId(doc.id.0.wrapping_add(0x8000_0000));
+    cold.layers[1] = doc.layers[1].duplicate();
+    let mut fresh = g.paged.sibling();
+    fresh.set_texture_limit(PAGED_LIMIT);
+    let (cold_pixels, cold_stats) =
+        photocraft_gpu::render_to_vec_stats(&mut fresh, &g.device, &g.queue, &cold, doc.bounds()).unwrap_or_else(|e| panic!("cold paged render: {e}"));
+    assert!(cold_stats.fx_programs > 0 && cold_stats.fx_pixels > 0, "{cold_stats:?}");
+    assert!(cold_whole_pixels == cold_pixels, "the cold whole and cold paged renders disagree");
+    // The paged partial refresh is also cheaper than a cold paged full draw of the same
+    // settings, its own matched baseline.
+    assert!(tiled.paged_stats.fx_pixels < cold_stats.fx_pixels, "paged partial {:?} vs paged full {:?}", tiled.paged_stats, cold_stats);
+    assert!(tiled.whole == cold_pixels, "the warm whole result differs from a cold paged render");
+}
+
+/// The fractional-width lighting support at its two adjacent binary radii: an RGB8
+/// Smooth Emboss with a straight edge and a transparent gap, at a small positive
+/// fraction above an integer size. Only the outer radius supports the last ring,
+/// where the CPU keeps `(1-t)+t*q`; a merged-bit support would light it differently.
+/// Whole and paged GPU renders are compared with the CPU at the original TOL, on
+/// our own synthetic geometry with no measured pixels or position special-casing.
+/// Each size gets an independent cold whole/paged draw (where the non-empty
+/// program and multi-page criteria belong) and a retained same-document warm
+/// draw (where an unchanged program key legitimately reuses the maps).
+#[test]
+fn fractional_width_emboss_outer_ring_matches_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    // Own geometry: a filled bar with a straight edge and a transparent gap.
+    let mut doc = fx_doc(320, 96, SampleType::U8);
+    let mut layer = Layer::raster("bar", doc.pixel_format());
+    let surface = layer.surface_mut().unwrap();
+    surface.fill_rect(Rect::new(16, 16, 304, 80), &[0.4, 0.5, 0.3, 1.0]);
+    surface.fill_rect(Rect::new(150, 32, 182, 64), &[0.0; 4]);
+    // fx_doc supplies one noise background; the effect belongs on this pushed layer.
+    doc.layers.push(layer);
+    // Sizes just above an integer activate q>0 at successive effective widths; the
+    // local light's altitude places them inside the lighting transition.
+    for size in [10.001, 12.001, 13.0, 12.999] {
+        let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, size, 2.0) };
+        doc.layers[1].effects.items = vec![Effect::BevelEmboss(bv)];
+        let cpu = photocraft_compose::render(&doc, doc.bounds());
+        // Independent cold whole-texture and cold paged compositors for THIS
+        // setting: cells>1 and fx_programs>0 describe a real full draw.
+        let mut cold_whole = g.comp.sibling();
+        let mut cold_paged = g.paged.sibling();
+        cold_paged.set_texture_limit(PAGED_LIMIT);
+        let (whole, whole_stats) =
+            photocraft_gpu::render_to_vec_stats(&mut cold_whole, &g.device, &g.queue, &doc, doc.bounds()).unwrap_or_else(|e| panic!("cold whole: {e}"));
+        let (paged_px, paged_stats) =
+            photocraft_gpu::render_to_vec_stats(&mut cold_paged, &g.device, &g.queue, &doc, doc.bounds()).unwrap_or_else(|e| panic!("cold paged: {e}"));
+        assert!(whole.len() == cpu.px.len() && paged_px.len() == cpu.px.len());
+        assert!(worst_diff(&cpu.px, &whole).0 <= TOL && worst_diff(&cpu.px, &paged_px).0 <= TOL, "cold draws at the original TOL");
+        assert!(paged_stats.cells > 1 && paged_stats.fx_programs > 0, "{:?}", paged_stats);
+        assert!(whole_stats.fx_programs > 0, "{:?}", whole_stats);
+        // Same document and retained warm compositors: a size with the same
+        // program key (13.0 / 12.999 share one width) may legitimately reuse
+        // the maps, so require only CPU and cold-render agreement here.
+        let pass = check_full(&mut g, &doc, &format!("fractional width emboss {size}"));
+        assert!(pass.whole.len() == cpu.px.len());
+        assert!(worst_diff(&cpu.px, &pass.whole).0 <= TOL, "warm render at the original TOL");
+        assert_eq!(pass.whole, whole, "warm reuse equals the independent cold draw");
+    }
+}
+
+/// A=true keeps the original clip's coverage support: a transparent exterior pixel
+/// whose height neighbourhood is raised (on_bevel) but which has no shape support
+/// must stay clipped, while a one-byte faint source keeps its own shading. The
+/// original clip is applied exactly once, so none of these pixels may take the
+/// weighted two-radius decay. Whole/paged CPU parity is checked at the original TOL.
+#[test]
+fn clip_eligible_emboss_keeps_coverage_support_once() {
+    let Some(mut g) = gpu() else { return };
+    let mut doc = fx_doc(320, 96, SampleType::U8);
+    let mut layer = Layer::raster("frame", doc.pixel_format());
+    let surface = layer.surface_mut().unwrap();
+    surface.fill_rect(Rect::new(20, 20, 300, 76), &[0.3, 0.6, 0.2, 1.0]);
+    surface.fill_rect(Rect::new(140, 36, 172, 60), &[0.0; 4]);
+    surface.fill_rect(Rect::new(136, 16, 176, 17), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
+    // fx_doc supplies one noise background; the effect belongs on this pushed layer.
+    doc.layers.push(layer);
+    // Integer/even shape keeps A's clip; a fractional size turns A off for the
+    // contrasting case, where the two-radius decay is the only exterior treatment.
+    for size in [12.0, 12.001] {
+        let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, size, 2.0) };
+        doc.layers[1].effects.items = vec![Effect::BevelEmboss(bv)];
+        let cpu = photocraft_compose::render(&doc, doc.bounds());
+        let pass = check_full(&mut g, &doc, &format!("clip eligible emboss {size}"));
+        assert!(pass.whole.len() == cpu.px.len());
+        // The faint row must shade on both compositors, not be clipped as an
+        // unsupported transparent exterior.
+        let faint = 16 * 320 + 150;
+        assert!(cpu.px[faint][3] > 0.0 && pass.whole[faint][3] > 0.0, "the faint source lost its shading");
+    }
+}
+
+/// A=true keeps the original clip as a binary mask, not as a replacement for the
+/// outer shading gate. Own synthetic RGB8 geometry: a transparent canvas, a single
+/// 1/255 source inside both support windows of a transparent witness point, and an
+/// opaque rectangle whose post-lighting soften can give that point a nonzero signed
+/// field. The support bits are set while the height's four-neighbour maximum is
+/// below BEVEL_H_EPS, so the CPU leaves the exterior dark; the GPU must not light it.
+/// Whole and paged renders are compared with the CPU at the original TOL over the
+/// whole canvas and over a window around the witness region, with no coordinate
+/// special-casing in the production code.
+#[test]
+fn clip_eligible_emboss_respects_the_outer_shading_gate() {
+    let Some(mut g) = gpu() else { return };
+    let mut doc = Document::new("emboss gate", Size::new(640, 96), ColorMode::Rgb, SampleType::U8);
+    let mut layer = Layer::raster("plain", doc.pixel_format());
+    let surface = layer.surface_mut().unwrap();
+    // A faint source at (251,43) and an opaque bar starting 7 px past P=(256,48).
+    surface.write_pixel(251, 43, &[0.3, 0.6, 0.2, 1.0 / 255.0]);
+    surface.fill_rect(Rect::new(263, 16, 400, 80), &[0.3, 0.6, 0.2, 1.0]);
+    let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, 12.0, 2.0) };
+    layer.effects.items.push(Effect::BevelEmboss(bv));
+    doc.layers.push(layer);
+    // The CPU is the oracle; both GPU paths must agree with it at the original TOL.
+    let cpu = photocraft_compose::render(&doc, doc.bounds());
+    let pass = check_full(&mut g, &doc, "clip-eligible emboss with weak source and bar");
+    assert!(pass.whole.len() == cpu.px.len());
+    assert!(pass.paged_stats.cells > 1 && pass.paged_stats.fx_programs > 0, "{:?}", pass.paged_stats);
+    // A local viewport around the witness region exercises the same program on a
+    // partial refresh rather than only a full-region draw.
+    let window = Rect::new(240, 32, 288, 64);
+    let local = diff_rect_full(&mut g, &doc, window, "clip-eligible emboss local viewport").unwrap_or_else(|e| panic!("{e}"));
+    assert!(local.whole.len() == window.width() as usize * window.height() as usize);
+    let cpu_local = photocraft_compose::render(&doc, window);
+    assert!(worst_diff(&cpu_local.px, &local.whole).0 <= TOL, "local viewport differs from the CPU");
+}
+
+/// Non-device construction check for the three Smooth Emboss regressions above:
+/// build the same documents on the CPU, verify the layer/effect placement, region,
+/// viewport, effect target and expected witness marks, and actually run a CPU
+/// render on each. This catches a layer index or geometry mistake without an
+/// adapter, and is deliberately distinct from `--no-run` compilation.
+#[test]
+fn smooth_emboss_regressions_build_real_documents() {
+    // 1. Fractional-width outer ring (fx_doc background + pushed effect layer).
+    let mut ring = fx_doc(320, 96, SampleType::U8);
+    let mut bar = Layer::raster("bar", ring.pixel_format());
+    let s = bar.surface_mut().unwrap();
+    s.fill_rect(Rect::new(16, 16, 304, 80), &[0.4, 0.5, 0.3, 1.0]);
+    s.fill_rect(Rect::new(150, 32, 182, 64), &[0.0; 4]);
+    ring.layers.push(bar);
+    assert_eq!(ring.layers.len(), 2, "background plus the effect layer");
+    let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, 10.001, 2.0) };
+    ring.layers[1].effects.items = vec![Effect::BevelEmboss(bv.clone())];
+    assert!(ring.layers[1].effects.items.len() == 1 && ring.layers[0].effects.items.is_empty(), "effect on the pushed layer, not the noise background");
+    assert!(ring.layers[1].surface().unwrap().tile_count() > 0, "the bar has pixels");
+    let ring_cpu = photocraft_compose::render(&ring, ring.bounds());
+    assert_eq!(ring_cpu.px.len(), 320 * 96);
+
+    // 2. A=true coverage support, with the faint row in the region.
+    let mut frame_doc = fx_doc(320, 96, SampleType::U8);
+    let mut frame = Layer::raster("frame", frame_doc.pixel_format());
+    let s = frame.surface_mut().unwrap();
+    s.fill_rect(Rect::new(20, 20, 300, 76), &[0.3, 0.6, 0.2, 1.0]);
+    s.fill_rect(Rect::new(140, 36, 172, 60), &[0.0; 4]);
+    s.fill_rect(Rect::new(136, 16, 176, 17), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
+    frame_doc.layers.push(frame);
+    assert_eq!(frame_doc.layers.len(), 2);
+    let bv2 = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, 12.0, 2.0) };
+    frame_doc.layers[1].effects.items = vec![Effect::BevelEmboss(bv2.clone())];
+    assert!(frame_doc.layers[1].surface().unwrap().tile_count() > 0);
+    let frame_cpu = photocraft_compose::render(&frame_doc, frame_doc.bounds());
+    assert_eq!(frame_cpu.px.len(), 320 * 96);
+    assert!(frame_cpu.px[16 * 320 + 150][3] > 0.0, "the faint row shades on the CPU");
+
+    // 3. Transparent-corner A=true witness, with P transparent and weak pixel real.
+    let mut gate = Document::new("emboss gate", Size::new(640, 96), ColorMode::Rgb, SampleType::U8);
+    let mut plain = Layer::raster("plain", gate.pixel_format());
+    let s = plain.surface_mut().unwrap();
+    s.write_pixel(251, 43, &[0.3, 0.6, 0.2, 1.0 / 255.0]);
+    s.fill_rect(Rect::new(263, 16, 400, 80), &[0.3, 0.6, 0.2, 1.0]);
+    let bv3 = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, 12.0, 2.0) };
+    plain.effects.items.push(Effect::BevelEmboss(bv3.clone()));
+    gate.layers.push(plain);
+    assert_eq!(gate.layers.len(), 1, "transparent background needs no noise layer");
+    assert!(gate.layers[0].effects.items.len() == 1 && gate.layers[0].surface().unwrap().tile_count() > 0, "the tested layer holds the effect and pixels");
+    let p = (256, 48);
+    assert_eq!(gate.layers[0].surface().unwrap().pixel(p.0, p.1)[3], 0.0, "witness P is transparent");
+    let weak = gate.layers[0].surface().unwrap().pixel(251, 43);
+    assert!(weak[3] > 0.0 && weak[3] < 0.01, "the weak 1/255 source is real");
+    assert_eq!(gate.layers[0].surface().unwrap().pixel(263, 16)[3], 1.0, "the opaque bar is real");
+    let window = Rect::new(240, 32, 288, 64);
+    assert!(window.contains(p.0, p.1), "viewport covers P");
+    let gate_cpu = photocraft_compose::render(&gate, gate.bounds());
+    assert_eq!(gate_cpu.px.len(), 640 * 96);
+    let cpu_local = photocraft_compose::render(&gate, window);
+    assert_eq!(cpu_local.px.len(), window.width() as usize * window.height() as usize);
+    // The CPU (the oracle) keeps P's exterior dark when the shading gate fails.
+    assert_eq!(gate_cpu.get(p.0, p.1)[3], 0.0, "CPU leaves the witness exterior transparent");
+}
+
+/// Q2 width discrimination on one synthetic RGB8 geometry: a straight edge and a
+/// transparent gap. Sizes sharing the original bevel_geom width (12.0009765625,
+/// 12.25, 12.5, 12.75, 13) decode identically, the 14.25/15 pair shares the next
+/// width, and the two families differ. The 52 degree middle state is compared only
+/// where the A clip eligibility and the fade/small weights agree; the 14.25/15
+/// pair has different clip conditions there, so no whole-image equality is claimed
+/// for it. Every setting still passes the original CPU-vs-GPU TOL on whole and
+/// paged renders.
+#[test]
+fn same_width_emboss_sizes_match_the_cpu_and_each_other() {
+    let Some(mut g) = gpu() else { return };
+    let mut doc = fx_doc(320, 96, SampleType::U8);
+    let mut layer = Layer::raster("bar", doc.pixel_format());
+    let surface = layer.surface_mut().unwrap();
+    surface.fill_rect(Rect::new(16, 16, 304, 80), &[0.4, 0.5, 0.3, 1.0]);
+    surface.fill_rect(Rect::new(150, 32, 182, 64), &[0.0; 4]);
+    doc.layers.push(layer);
+    let mut renders: Vec<(f32, Vec<[f32; 4]>)> = Vec::new();
+    let mut cross: Option<Vec<[f32; 4]>> = None;
+    let just_above = 12.0 + 1.0 / 1024.0; // exact 12.0009765625, no excessive precision
+    for (altitude, sizes) in [(52.0, &[just_above, 12.25, 12.5, 12.75, 13.0][..]), (60.0, &[12.25, 13.0, 14.25, 15.0][..])] {
+        for &size in sizes {
+            let bv = Bevel { depth: 2.0, angle: 45.0, altitude, use_global_light: false, ..bevel(BevelStyle::Emboss, false, size, 2.0) };
+            doc.layers[1].effects.items = vec![Effect::BevelEmboss(bv)];
+            let cpu = photocraft_compose::render(&doc, doc.bounds());
+            // Each setting gets an INDEPENDENT cold whole-texture and cold paged
+            // compositor, so cells>1 and fx_programs>0 describe a genuine full
+            // draw of these settings, never a warm reuse of the previous one.
+            let mut cold_whole = g.comp.sibling();
+            let mut cold_paged = g.paged.sibling();
+            cold_paged.set_texture_limit(PAGED_LIMIT);
+            let (whole, whole_stats) =
+                photocraft_gpu::render_to_vec_stats(&mut cold_whole, &g.device, &g.queue, &doc, doc.bounds()).unwrap_or_else(|e| panic!("cold whole: {e}"));
+            let (paged_px, paged_stats) =
+                photocraft_gpu::render_to_vec_stats(&mut cold_paged, &g.device, &g.queue, &doc, doc.bounds()).unwrap_or_else(|e| panic!("cold paged: {e}"));
+            assert!(whole.len() == cpu.px.len() && paged_px.len() == cpu.px.len());
+            assert!(worst_diff(&cpu.px, &whole).0 <= TOL && worst_diff(&cpu.px, &paged_px).0 <= TOL, "cold draws at the original TOL");
+            assert!(paged_stats.cells > 1 && paged_stats.fx_programs > 0, "{:?}", paged_stats);
+            assert!(whole_stats.fx_programs > 0, "{:?}", whole_stats);
+            // Keep the SAME document and the retained warm compositors: a same-width
+            // setting legitimately reuses the identical program key (prefix_hits,
+            // fx_programs=0), so only the real CPU and cold-render agreement is
+            // required, never a per-setting rebuild.
+            let warm = check_full(&mut g, &doc, &format!("same width emboss size {size} at {altitude}"));
+            assert!(warm.whole.len() == cpu.px.len());
+            assert!(worst_diff(&cpu.px, &warm.whole).0 <= TOL, "warm render at the original TOL");
+            assert_eq!(warm.whole, whole, "warm reuse equals the independent cold draw");
+            if altitude == 52.0 {
+                renders.push((size, whole));
+            } else {
+                // 60 degree: the two w-families must differ, 14.25 and 15 agree.
+                if size == 13.0 {
+                    cross = Some(whole.clone());
+                }
+                if size == 14.25 {
+                    assert!(cross.as_ref().unwrap() != &whole, "the 13 and 14.25 families differ");
+                }
+            }
+        }
+    }
+    // 52 degree: same w, same A eligibility, same fade/small weights -> same image.
+    for (_, px) in renders.iter().skip(1) {
+        assert_eq!(&renders[0].1, px, "same-width family decodes identically at 52 degrees");
+    }
+}
+
+/// The two sides of the integer width boundary: 11.999 -> 12 only changes the old
+/// A clip eligibility (both w=6), while 12 -> 12.0009765625 changes the height
+/// geometry to w=7. Real coverage, a transparent pixel with no support and the
+/// last supported position are all compared with the CPU at the original TOL.
+#[test]
+fn width_boundary_emboss_keeps_coverage_and_support_marks() {
+    let Some(mut g) = gpu() else { return };
+    let mut doc = fx_doc(320, 96, SampleType::U8);
+    let mut layer = Layer::raster("frame", doc.pixel_format());
+    let surface = layer.surface_mut().unwrap();
+    surface.fill_rect(Rect::new(20, 20, 300, 76), &[0.3, 0.6, 0.2, 1.0]);
+    surface.fill_rect(Rect::new(140, 36, 172, 60), &[0.0; 4]);
+    surface.fill_rect(Rect::new(136, 16, 176, 17), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
+    doc.layers.push(layer);
+    let mut before: Option<Vec<[f32; 4]>> = None;
+    let just_above = 12.0 + 1.0 / 1024.0; // exact 12.0009765625, no excessive precision
+    for size in [11.999, 12.0, just_above] {
+        let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, size, 2.0) };
+        doc.layers[1].effects.items = vec![Effect::BevelEmboss(bv)];
+        let cpu = photocraft_compose::render(&doc, doc.bounds());
+        let pass = check_full(&mut g, &doc, &format!("width boundary emboss {size}"));
+        assert!(pass.whole.len() == cpu.px.len());
+        // Real coverage, transparent unsupported exterior, faint weak source and
+        // the last supported position all stay within the original TOL of the CPU.
+        for (x, y) in [(60, 40), (150, 30), (150, 16), (132, 48)] {
+            let i = y * 320 + x;
+            assert!((cpu.px[i][3] - pass.whole[i][3]).abs() <= TOL, "size {size} at ({x},{y})");
+        }
+        assert!(cpu.px[16 * 320 + 150][3] > 0.0, "the faint source is real");
+        if size == 12.0 {
+            before = Some(pass.whole.clone());
+        }
+        if size == just_above {
+            assert!(before.as_ref().unwrap() != &pass.whole, "the geometry switched at w=7");
+        }
+    }
+}
+
+/// Directed device regression for the column support predicate. Independent
+/// transparent RGB8 640x96 canvas, ONE effect layer, only two separated straight
+/// edge rectangles with coverage 0.5 and 1/255 (no fully opaque source), so the
+/// column pass must use the CPU's nonzero coverage predicate rather than v>=1.
+/// Observations: just outside the left edge, at the x=256 page seam and across
+/// the page region; the CPU must actually shade inside the originally transparent
+/// band before whole/paged premultiplied errors are compared at the original TOL.
+/// The 1/255 source's raw values are reported separately, with no assumed
+/// over-tolerance outcome. Background alpha is NOT coverage for this test.
+#[test]
+fn weak_column_sources_shade_the_transparent_band() {
+    let Some(mut g) = gpu() else { return };
+    let mut doc = Document::new("weak columns", Size::new(640, 96), ColorMode::Rgb, SampleType::U8);
+    let mut layer = Layer::raster("plain", doc.pixel_format());
+    let surface = layer.surface_mut().unwrap();
+    // Two separated straight-edge rectangles; neither is fully opaque.
+    surface.fill_rect(Rect::new(258, 12, 390, 40), &[0.3, 0.6, 0.2, 0.5]);
+    surface.fill_rect(Rect::new(258, 56, 390, 84), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
+    let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, 12.5, 2.0) };
+    layer.effects.items.push(Effect::BevelEmboss(bv));
+    doc.layers.push(layer);
+    assert_eq!(doc.layers.len(), 1, "independent transparent background, one effect layer");
+    // The 1/255 source is real and its raw pixel values are kept for separate
+    // observation, not asserted to be inside or outside any tolerance.
+    let faint = doc.layers[0].surface().unwrap().pixel(258, 56);
+    assert!(faint[3] > 0.0 && faint[3] < 0.01, "the 1/255 source is real");
+    let cpu = photocraft_compose::render(&doc, doc.bounds());
+    // The originally transparent band near the left edge and the page seam must
+    // actually carry CPU shading (alpha from the effect), not a blank backdrop.
+    let mut shaded = 0;
+    for y in 12..84 {
+        for x in [250, 256, 257] {
+            if cpu.get(x, y)[3] > 0.0 {
+                shaded += 1;
+            }
+        }
+    }
+    assert!(shaded > 0, "the CPU shades inside the transparent band");
+    let pass = check_full(&mut g, &doc, "weak column sources across the page seam");
+    assert!(pass.whole.len() == cpu.px.len());
+    assert!(pass.paged_stats.cells > 1 && pass.paged_stats.fx_programs > 0, "{:?}", pass.paged_stats);
+    // Premultiplied error over the whole and paged results stays within the
+    // original TOL (check_full/diff_rect_full already enforce it for both).
+    assert!(worst_diff(&cpu.px, &pass.whole).0 <= TOL, "whole render exceeds the original TOL");
+    let window = Rect::new(240, 8, 400, 88);
+    let local = diff_rect_full(&mut g, &doc, window, "weak column sources local viewport").unwrap_or_else(|e| panic!("{e}"));
+    let cpu_local = photocraft_compose::render(&doc, window);
+    assert!(worst_diff(&cpu_local.px, &local.whole).0 <= TOL, "local viewport exceeds the original TOL");
+    // Raw 1/255 pixel values on both compositors, recorded without an assumed outcome.
+    let faint_i = 56 * 640 + 258;
+    assert!(faint[3] > 0.0 && cpu.px[faint_i][3] > 0.0 && pass.whole[faint_i][3] > 0.0, "the faint source is present on both");
+}

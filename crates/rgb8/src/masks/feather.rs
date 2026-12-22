@@ -93,6 +93,16 @@ impl<'a> GroupFeather<'a> {
                 if read.x1 > area.x1 { area.x1.saturating_sub(reach) } else { area.x1 },
                 if read.y1 > area.y1 { area.y1.saturating_sub(reach) } else { area.y1 },
             );
+            // Only a rectangle close to all four edges with an ordinary
+            // interior can repay a short-plane blur. Everything else keeps
+            // the exact original stages, including their prefix trimming.
+            let short = read.x0 < area.x0
+                && read.x1 > area.x1
+                && read.y0 < area.y0
+                && read.y1 > area.y1
+                && !inner.is_empty()
+                && area.contains_rect(&inner)
+                && matches!(vm.path.subpaths.as_slice(), [sub] if crate::rectangles::axis_aligned(sub));
             // For a single leading edge, the corrected band and its halo
             // are a prefix. Omit the unused tail without moving either origin.
             let mut read = read;
@@ -120,7 +130,7 @@ impl<'a> GroupFeather<'a> {
             }
             values[..top * stride].fill(outside);
             values[(top + h) * stride..].fill(outside);
-            gaussian(&mut values, stride, rows, sigma);
+            blur(values.as_mut_slice(), stride, rows, reach as usize, sigma, short, gaussian);
             let mut surface = Surface::with_default(cache::FORMAT, &[outside]);
             write_crop(&mut surface, &mut values, read, core);
             drop(values);
@@ -131,11 +141,79 @@ impl<'a> GroupFeather<'a> {
             // plane fit in one block, so the ordinary build does too.
             if !inner.is_empty() {
                 let mut ordinary = render(&compiled, area);
-                gaussian(&mut ordinary, area.width() as usize, area.height() as usize, sigma);
+                blur(&mut ordinary, area.width() as usize, area.height() as usize, reach as usize, sigma, short, gaussian);
                 write_crop(&mut surface, &mut ordinary, area, inner);
             }
             surface
         })
+    }
+}
+
+/// Bit-identical rows, not merely geometrically equal ones.
+fn identical(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// Blur one plane in place. For an eligible four-edge case, first try the
+/// same blur on a shorter copy that omits a provably flat run of rows:
+/// `blur_line` advances its sliding sum by `above - leaving`, exactly `+0.0`
+/// across a constant run, and `below` takes that same value, so every box
+/// pass keeps its state; `reach + 1` guard rows on each side put the whole
+/// joined window in the flat run. The horizontal pass, transpose and reverse
+/// are unchanged: rows are independent, and the plane keeps its width and its
+/// first and last rows. A short copy is used only when it is at most half the
+/// original height, so the short plane plus its transpose fits within the
+/// original plane's own blur budget. Any failed proof blurs the original
+/// plane verbatim, with no second rasterization.
+fn blur(values: &mut [f32], w: usize, h: usize, reach: usize, sigma: f32, short: bool, gaussian: fn(&mut [f32], usize, usize, f32)) {
+    let guard = reach.saturating_add(1);
+    if !short || w == 0 || h < guard.saturating_mul(2).saturating_add(1) {
+        gaussian(values, w, h, sigma);
+        return;
+    }
+    let row = |i: usize| &values[i * w..(i + 1) * w];
+    let mut best = (0usize, 0usize);
+    let mut start = 0;
+    for i in 1..h {
+        if !identical(row(i), row(i - 1)) {
+            if i - start > best.1 - best.0 {
+                best = (start, i);
+            }
+            start = i;
+        }
+    }
+    if h - start > best.1 - best.0 {
+        best = (start, h);
+    }
+    let (keep, tail) = (best.0.saturating_add(guard), best.1.saturating_sub(guard));
+    if keep == 0 || keep >= tail {
+        gaussian(values, w, h, sigma);
+        return;
+    }
+    let removed = tail - keep;
+    let kept = h - removed;
+    if kept > h / 2 {
+        gaussian(values, w, h, sigma);
+        return;
+    }
+    let mut plane = Vec::new();
+    if plane.try_reserve_exact(w.saturating_mul(kept)).is_err() {
+        gaussian(values, w, h, sigma);
+        return;
+    }
+    plane.extend_from_slice(&values[..keep * w]);
+    plane.extend_from_slice(&values[tail * w..]);
+    gaussian(&mut plane, w, kept, sigma);
+    // The blurred flat run must still be bit-identical at the join.
+    if !identical(&plane[(keep - 1) * w..keep * w], &plane[keep * w..(keep + 1) * w]) {
+        drop(plane);
+        gaussian(values, w, h, sigma);
+        return;
+    }
+    values[..keep * w].copy_from_slice(&plane[..keep * w]);
+    values[(keep + removed) * w..].copy_from_slice(&plane[keep * w..]);
+    for row in (keep..keep + removed).rev() {
+        values.copy_within((keep - 1) * w..keep * w, row * w);
     }
 }
 

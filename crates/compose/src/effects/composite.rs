@@ -1,4 +1,4 @@
-use super::bevel::{BevelPaint, TextureCtx, bevel_geom, bevel_maps, satin_map};
+use super::bevel::{BevelPaint, TextureCtx, bevel_geom, bevel_maps, bevel_maps_with, satin_map};
 use super::distance::{INSIDE_EPS, Metric, dist_outside_by, local_coverage, stroke_inside_distance, stroke_outside_exact};
 use super::paint::{
     byte_shadow_map, byte_shadow_width, dissolves_in, glow_map, paint_burst, paint_color, paint_fx, paint_glow, paint_gradient_overlay, paint_pattern, rgb,
@@ -135,9 +135,23 @@ pub(crate) fn build_maps_prepared(
                 }
             }
             Effect::BevelEmboss(b) => {
-                let (mut maps, paint) = bevel_maps(&shape, b, light, tex, patterns);
+                // The continuous whole-window blend is decided here, where the document's
+                // real RGB8 context is known; no other caller of `bevel_maps` can enter it.
+                let altitude = if b.use_global_light { light.altitude } else { b.altitude };
+                let t = super::bevel::whole_window_blend(&shape, b, fx_rgb8, altitude);
+                let (mut maps, paint) = if t > 0.0 { bevel_maps_with(&shape, b, light, tex, patterns, t) } else { bevel_maps(&shape, b, light, tex, patterns) };
                 if fx_rgb8 {
-                    super::bevel::clip_emboss_exterior(&shape, b, &mut maps);
+                    // When the original clip is eligible, run it exactly once and
+                    // leave its domain untouched. Otherwise, only when the
+                    // lighting blend is active, attenuate the shape==0 exterior
+                    // with the single integer-width binary support.
+                    let clip = super::bevel::rgb8_emboss_exterior(&shape, b);
+                    if clip.is_some() {
+                        super::bevel::clip_emboss_exterior(&shape, b, &mut maps);
+                    } else if t > 0.0 {
+                        let w = super::bevel::height_width(b);
+                        super::bevel::attenuate_lighting_exterior(&shape, w, t, &mut maps);
+                    }
                 }
                 bevel_paint[i] = paint;
                 maps

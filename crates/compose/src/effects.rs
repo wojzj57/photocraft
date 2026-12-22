@@ -436,6 +436,9 @@ mod outer_glow_size_one_tests;
 mod tests;
 
 #[cfg(test)]
+mod whole_window_emboss_tests;
+
+#[cfg(test)]
 mod outer_glow_range_one_tests;
 
 #[cfg(test)]

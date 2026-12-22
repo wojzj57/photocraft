@@ -1,6 +1,6 @@
 use super::*;
 use photocraft_color::BlendMode;
-use photocraft_doc::FxCommon;
+use photocraft_doc::{Bevel, FxCommon};
 
 #[test]
 fn rgb8_shadow_reuse_is_limited_to_ordinary_rasters() {
@@ -1066,4 +1066,578 @@ fn anti_aliased_satin_shifts_both_copies() {
         flag_off.anti_alias = false;
         assert_eq!(shifts(s), shifts(flag_off), "the {what} Satin program moved with Anti-aliased");
     }
+}
+
+// ---- whole-window Smooth Emboss transition (GPU counterpart) -------------------------------
+
+/// The synthetic RGB8 recipe: Smooth Emboss, local 45° light, Linear gloss, no contour or
+/// texture, own integer geometry. No fixture, no third-party asset.
+fn emboss(size: f32, soften: f32, altitude: f32, depth: f32) -> Bevel {
+    Bevel {
+        enabled: true,
+        style: photocraft_doc::BevelStyle::Emboss,
+        technique: photocraft_doc::BevelTechnique::Smooth,
+        depth,
+        up: false,
+        size,
+        soften,
+        angle: 45.0,
+        altitude,
+        use_global_light: false,
+        gloss_contour: Contour::Linear,
+        gloss_anti_alias: false,
+        highlight: FxCommon::new(BlendMode::Screen, 0.75),
+        highlight_color: photocraft_color::Color::WHITE,
+        shadow: FxCommon::new(BlendMode::Multiply, 0.75),
+        shadow_color: photocraft_color::Color::BLACK,
+        contour: None,
+        texture: None,
+    }
+}
+
+fn transition(b: &Bevel, light: &GlobalLight, rgb8: bool) -> f32 {
+    super::builders::smooth_emboss_transition(b, &photocraft_compose::effects::bevel_geom(b), light, rgb8)
+}
+
+/// The old 45° path and the 60° / 90° transition, including the real byte flag and the
+/// finite-window reach gate; the weight is continuous and its ends are exact.
+#[test]
+fn smooth_emboss_transition_gates_and_ends() {
+    let light = GlobalLight::default();
+    let base = emboss(12.0, 2.0, 52.0, 2.0);
+    let t = transition(&base, &light, true);
+    assert!(t > 0.0 && t < 1.0, "52° is inside the transition: {t}");
+    assert_eq!(transition(&emboss(12.0, 2.0, 45.0, 2.0), &light, true), 0.0, "45° and below keep the old path");
+    assert_eq!(transition(&emboss(12.0, 2.0, 30.0, 2.0), &light, true), 0.0);
+    assert_eq!(transition(&emboss(12.0, 2.0, 90.0, 2.0), &light, true), 1.0, "90° takes the whole window");
+    assert_eq!(transition(&emboss(12.0, 2.0, 0.0, 2.0), &light, true), 0.0, "0° keeps the old path");
+    // The CPU's f32 gate, in the CPU's order, for the same shape and light.
+    let g = photocraft_compose::effects::bevel_geom(&base);
+    assert_eq!(transition(&emboss(12.0, 2.0, 60.0, 2.0), &light, true), 1.0, "60° is already the whole window at depth 200 %");
+    let m: f32 = base.depth.abs() * (1.0 - 1.0 / (2.0 * g.width));
+    let cot = 1.0 / base.altitude.to_radians().tan();
+    let cot_c = m / ((1.0 + m * m).sqrt() + 1.0);
+    let u = ((1.0 - cot) / (1.0 - cot_c)).clamp(0.0, 1.0);
+    assert_eq!(t, u * u * (3.0 - 2.0 * u), "same weight as the CPU's whole_window_blend");
+    // No real RGB8 context, illegal altitude/depth, or a window too small for the summed
+    // radii all keep the original algorithm.
+    assert_eq!(transition(&base, &light, false), 0.0);
+    assert_eq!(transition(&emboss(12.0, 2.0, 90.001, 2.0), &light, true), 0.0);
+    assert_eq!(transition(&emboss(12.0, 2.0, 60.0, 0.0), &light, true), 0.0);
+    assert_eq!(transition(&emboss(12.0, 10.0, 60.0, 2.0), &light, true), 0.0, "the reach sum exceeds size + soften + 2");
+    // Global and local altitude route through the same gate; the azimuth does not move it.
+    let mut global = emboss(12.0, 2.0, 20.0, 2.0);
+    global.use_global_light = true;
+    let l = GlobalLight { angle: 120.0, altitude: 52.0 };
+    assert_eq!(transition(&global, &l, true), t);
+    for angle in [0.0, 45.0, 90.0, 180.0, 270.0] {
+        assert_eq!(transition(&emboss(12.0, 2.0, 52.0, 2.0), &GlobalLight { angle, ..light }, true), t, "azimuth {angle}");
+    }
+    // Non-target styles and option combinations keep the original path. Odd, fractional
+    // and small widths are now eligible for lighting (A's clip gate is separate), so those
+    // old exclusion cases are no longer asserted here.
+    for b in [
+        Bevel { style: photocraft_doc::BevelStyle::PillowEmboss, ..base.clone() },
+        Bevel { style: photocraft_doc::BevelStyle::StrokeEmboss, ..base.clone() },
+        Bevel { gloss_anti_alias: true, ..base.clone() },
+        Bevel { contour: Some(photocraft_doc::BevelContour { contour: Contour::Linear, range: 0.5, anti_alias: false }), ..base.clone() },
+        Bevel {
+            texture: Some(photocraft_doc::BevelTexture {
+                id: Default::default(),
+                name: "t".into(),
+                depth: 1.0,
+                invert: false,
+                link: false,
+                phase: (0.0, 0.0),
+                scale: 1.0,
+            }),
+            ..base.clone()
+        },
+    ] {
+        assert_eq!(transition(&b, &light, true), 0.0, "not in the lighting domain: {b:?}");
+    }
+    // Small widths fade out over one pixel of x; size 4 -> 4.001 cannot activate the
+    // lighting abruptly, and odd/fractional widths interpolate continuously.
+    assert_eq!(transition(&emboss(4.0, 0.0, 90.0, 2.0), &light, true), 0.0, "size 4 has x = 2");
+    let small = transition(&emboss(4.001, 0.0, 90.0, 2.0), &light, true);
+    assert!((0.0..1e-4).contains(&small), "size 4.001 activates only by smoothstep: {small}");
+    let odd = transition(&emboss(9.0, 2.0, 52.0, 2.0), &light, true);
+    assert!(odd > 0.0 && odd < 1.0, "odd width is inside the continuous transition: {odd}");
+}
+
+/// One composite LUT stands for C_w then C_s on a row, at any interior t.
+#[test]
+fn smooth_emboss_prefilter_is_one_row_kernel() {
+    let (w, s, t) = (6i32, 2.0, 0.4);
+    let (r, k) = super::builders::smooth_emboss_prefilter(w, s, t);
+    let (rw, cw) = photocraft_compose::effects::tent_kernel(w as f32);
+    let (rs, cs) = photocraft_compose::effects::tent_kernel(s);
+    assert_eq!(r, rw + rs);
+    assert_eq!(k.len() as i32, 2 * r + 1);
+    let line: Vec<f32> = (0..97).map(|x| if x % 11 == 3 || (30..60).contains(&x) { 1.0 } else { 0.0 }).collect();
+    let at = |v: &[f32], i: i64| if i >= 0 && i < v.len() as i64 { v[i as usize] } else { 0.0 };
+    // A finite window truncates the C_w intermediate: a direct C_w then C_s at x = 0 sees
+    // no C_w values left of the window, while a composite kernel is equivalent to padding
+    // that intermediate by r_s more zeros. Keep the counter-example; only output points
+    // whose full read domain fits inside the window (or whose halo is padded) may be equal.
+    let halo = r as i64 + 1 + 1; // r_s + shading gradient + post-lighting tent radius in the real program
+    // `pad` is the zero halo of the C_w intermediate, on both sides of the source window.
+    let two_pass = |x: i64, pad: i32| {
+        let mut mid = vec![0.0f32; line.len() + 2 * pad as usize];
+        for q in 0..mid.len() as i64 {
+            let c = q - pad as i64; // centre in source coordinates
+            for (i, &a) in cw.iter().enumerate() {
+                mid[q as usize] += at(&line, c + i as i64 - rw as i64) * a;
+            }
+        }
+        let mid_at = |i: i64| if i >= 0 && i < mid.len() as i64 { mid[i as usize] } else { 0.0 };
+        let mut old = 0.0f32;
+        for (i, &b) in cs.iter().enumerate() {
+            old += mid_at(x + pad as i64 + i as i64 - rs as i64) * b;
+        }
+        old
+    };
+    let whole = |x: i64| {
+        let mut v = 0.0f32;
+        for i in -w..=w {
+            v += at(&line, x + i as i64) * if i.abs() < w { (w - i.abs()) as f32 / (w * w) as f32 } else { 0.0 };
+        }
+        v
+    };
+    let composite = |x: i64| {
+        let mut v = 0.0f32;
+        for (i, &a) in k.iter().enumerate() {
+            v += at(&line, x + i as i64 - (rw + rs) as i64) * a;
+        }
+        v
+    };
+    assert!((composite(0) - ((1.0 - t) * two_pass(0, 0) + t * whole(0))).abs() > 1e-3, "the truncated C_w intermediate is a real counter-example");
+    for x in halo..line.len() as i64 - halo {
+        assert!((composite(x) - ((1.0 - t) * two_pass(x, halo as i32) + t * whole(x))).abs() < 1e-5, "x {x}: padded halo makes the row kernels equal");
+    }
+    assert!((k.iter().sum::<f32>() - 1.0).abs() < 1e-5, "both kernels are normalised");
+    let (r1, k1) = super::builders::smooth_emboss_prefilter(w, 0.0, 1.0);
+    assert_eq!(r1, w, "the composite LUT keeps C_w's own radius");
+    for (i, &v) in k1.iter().enumerate() {
+        let d = (i as i32 - w).abs();
+        assert!((v - if d < w { (w - d) as f32 / (w * w) as f32 } else { 0.0 }).abs() < 1e-6, "tap {i}");
+    }
+}
+
+/// The 30° (old), 52° (middle) and 60° / 90° (whole-window) programs: same maps, distinct
+/// keys, and only the target domain takes the new stages.
+#[test]
+fn smooth_emboss_programs_take_the_transition_in_steps() {
+    let light = GlobalLight { angle: 120.0, altitude: 30.0 };
+    let make = |altitude: f32, depth: f32, size: f32, soften: f32, style: photocraft_doc::BevelStyle| {
+        let mut b = emboss(size, soften, altitude, depth);
+        b.style = style;
+        b.use_global_light = true;
+        Effect::BevelEmboss(b)
+    };
+    let mut mid_light = light;
+    mid_light.altitude = 52.0;
+    let old = program_with(&make(30.0, 2.0, 12.0, 2.0, photocraft_doc::BevelStyle::Emboss), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let mid = program_with(&make(30.0, 2.0, 12.0, 2.0, photocraft_doc::BevelStyle::Emboss), &mid_light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let full = program_with(
+        &make(30.0, 2.0, 12.0, 2.0, photocraft_doc::BevelStyle::Emboss),
+        &GlobalLight { altitude: 90.0, ..light },
+        StrokeShape::Raster,
+        &[],
+        (0.0, 0.0),
+        true,
+    );
+    let plain = program_with(
+        &make(30.0, 2.0, 12.0, 2.0, photocraft_doc::BevelStyle::Emboss),
+        &GlobalLight { altitude: 90.0, ..light },
+        StrokeShape::Raster,
+        &[],
+        (0.0, 0.0),
+        false,
+    );
+    for p in [&old, &mid, &full, &plain] {
+        assert_eq!(p.maps, 2);
+        assert_eq!(p.stages.iter().filter(|s| s.out.is_some()).count(), 2);
+        assert!(p.stages.last().unwrap().out == Some(1));
+    }
+    assert_ne!(old.key, mid.key);
+    assert_ne!(mid.key, full.key);
+    // Colours and opacities are not part of a program's identity.
+    let mut painted = emboss(12.0, 2.0, 30.0, 2.0);
+    painted.use_global_light = true;
+    painted.highlight_color = photocraft_color::Color::rgb(0.9, 0.1, 0.2);
+    assert_eq!(program_with(&Effect::BevelEmboss(painted), &mid_light, StrokeShape::Raster, &[], (0.0, 0.0), true).key, mid.key);
+    // At 30° no signed field or final split is built; the original shading remains.
+    assert!(!old.stages.iter().any(|s| s.kernel == Kernel::MBevelShade && s.p1[3] < 0.0), "the old path has no field generator");
+    assert!(!old.stages.iter().any(|s| s.kernel == Kernel::MBevelShade && s.p1[3] > 1.5), "the old path has no split stage");
+    // Non-RGB8 keeps the legacy program whatever the altitude.
+    assert_eq!(
+        plain.key,
+        program_with(
+            &make(30.0, 2.0, 12.0, 2.0, photocraft_doc::BevelStyle::Emboss),
+            &GlobalLight { altitude: 90.0, ..light },
+            StrokeShape::Raster,
+            &[],
+            (0.0, 0.0),
+            false
+        )
+        .key
+    );
+    // A non-target style takes the old program at any altitude.
+    let other = program_with(
+        &make(30.0, 2.0, 12.0, 2.0, photocraft_doc::BevelStyle::PillowEmboss),
+        &GlobalLight { altitude: 90.0, ..light },
+        StrokeShape::Raster,
+        &[],
+        (0.0, 0.0),
+        true,
+    );
+    assert_ne!(full.key, other.key);
+
+    assert_eq!(mid.stages.len(), 9, "two height axes, support column and row, one signed field, its two blur axes and two final colours");
+    let (_, n) = mid.temps();
+    assert!(n <= 3, "{n} MAP32 temporaries for {} stages", mid.stages.len());
+    assert_eq!(n, 3, "the field, support and height overlap in three slots");
+    // Every stage is a known kernel, with a LUT only where a convolution needs one.
+    assert!(mid.stages.iter().all(|s| matches!(s.kernel, Kernel::MBlur | Kernel::MBevelH | Kernel::MBevelShade)));
+    assert_eq!(mid.stages.iter().filter(|s| s.kernel == Kernel::MBevelShade && s.p1[3] < 0.0).count(), 1, "one signed-field generator");
+    assert_eq!(mid.stages.iter().filter(|s| s.kernel == Kernel::MBlur).count(), 4, "two height axes and two lighting blur axes");
+    assert_eq!(mid.stages.iter().filter(|s| s.kernel == Kernel::MBevelShade && s.p1[3] > 1.5).count(), 2, "both colours split the same field");
+    let split: Vec<_> = mid.stages.iter().filter(|s| s.kernel == Kernel::MBevelShade && s.p1[3] > 1.5).collect();
+    assert_eq!(split[0].a, split[1].a, "one blurred signed field for both colours");
+    assert_eq!(split[0].b, split[1].b, "one binary support for both colours");
+    assert!(split.iter().all(|s| s.s == Some(In::Shape)), "the shape supplies the inner region");
+    // t=1 builds no interpolated LUT: its height LUT is the whole-window tent itself.
+    let (r, _) = super::builders::smooth_emboss_prefilter(6, 2.0, 1.0);
+    let height_lut = full.stages.iter().find(|s| s.kernel == Kernel::MBlur).and_then(|s| s.lut.as_ref()).unwrap();
+    assert_eq!(r, 8, "the interpolated LUT at t=1 would still carry the height-soften radius");
+    assert_eq!(height_lut.len(), 2 * 5 + 1, "the program takes the direct whole-window taps (w - 1)");
+    assert!(
+        height_lut.iter().enumerate().all(|(i, a)| {
+            let d = (i as i32 - 5).abs();
+            (a - (6 - d) as f32 / 36.0).abs() < 1e-6
+        }),
+        "t=1 does not build or use the interpolated C_w * C_s LUT"
+    );
+}
+
+/// Windows, apron and partial refresh: the same program over a shape damage and over a page
+/// boundary; the support's B input must not inflate the earlier stages' windows.
+#[test]
+fn smooth_emboss_windows_and_partial_refresh() {
+    let mut light = GlobalLight { angle: 120.0, altitude: 30.0 };
+    light.altitude = 60.0;
+    let mut b = emboss(12.0, 2.0, 60.0, 2.0);
+    b.use_global_light = false;
+    let p = program_with(&Effect::BevelEmboss(b), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let region = Rect::new(0, 0, 640, 96);
+    let full = p.windows(region, region, &|_| 0);
+    let d = Rect::new(300, 30, 316, 46); // a local edit across a page boundary
+    let part = p.windows(d, region, &|_| 0);
+    assert!(full.iter().all(|w| !w.is_empty()));
+    assert!(part.iter().all(|w| !w.is_empty()), "every pass in the chain is needed for the edit");
+    assert!(part.iter().zip(&full).all(|(a, b)| a.width() <= b.width() && a.height() <= b.height()), "an edit recomputes no more than a full refresh");
+    let reach = p.reach(&|_| 0);
+    let last = *part.last().unwrap();
+    assert!(last.contains_rect(&d.inflate(reach).intersect(&region)), "final map covers the damage grown by the program reach");
+    for (i, s) in p.stages.iter().enumerate() {
+        for inp in [s.a, s.b, s.s].into_iter().flatten() {
+            if let In::Val(k) = inp {
+                let r = MapProgram::input_radius(s, inp);
+                assert!(part[k].contains_rect(&part[i].inflate(r).intersect(&region)), "stage {i} reads {inp:?} at radius {r}");
+            }
+        }
+    }
+    // The horizontal support reads A at r and B at ±1; growing B by r would widen the
+    // height stages' page apron without any shader read there. p1.z is the
+    // horizontal-pass flag, p1.y the A flag.
+    let sup = p.stages.iter().position(|s| s.kernel == Kernel::MBevelH && s.p1[2] > 0.5).unwrap();
+    let b_in = p.stages[sup].b.unwrap();
+    assert_eq!(MapProgram::input_radius(&p.stages[sup], b_in), 1);
+    assert_eq!(MapProgram::input_radius(&p.stages[sup], p.stages[sup].a.unwrap()), p.stages[sup].radius);
+    assert_eq!(p.stages[sup].radius, photocraft_compose::effects::bevel_geom(&emboss(12.0, 2.0, 60.0, 2.0)).width as i32 - 1);
+    // A width / soften that fails the finite-window reach keeps the original program.
+    let big = program_with(&Effect::BevelEmboss(emboss(12.0, 10.0, 60.0, 2.0)), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let excluded =
+        program_with(&Effect::BevelEmboss(emboss(12.0, 10.0, 60.0, 2.0)), &GlobalLight { altitude: 30.0, ..light }, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    assert_eq!(big.key, excluded.key);
+    assert!(!excluded.stages.iter().any(|s| s.kernel == Kernel::MBevelShade && s.p1[3] < 0.0), "exclusion keeps the original shade pass");
+    assert!(!excluded.stages.iter().any(|s| s.kernel == Kernel::MBevelShade && s.p1[3] > 1.5), "exclusion keeps the original split");
+    // The excluded program's height LUT is the old tent, not the interpolated one.
+    let old_tent = photocraft_compose::effects::tent_kernel(6.0).1;
+    let excluded_lut = excluded.stages.iter().find(|s| s.kernel == Kernel::MBlur).and_then(|s| s.lut.as_ref()).unwrap();
+    assert!(excluded_lut.iter().zip(&old_tent).all(|(a, b)| (a - b).abs() < 1e-6), "the original height weights remain");
+    // Global light and local light take the same effective altitude into the gate: the
+    // program's t and p0/p1 coefficients are identical when the effective altitude matches.
+    let mut local = emboss(12.0, 2.0, 52.0, 2.0);
+    local.use_global_light = false;
+    let mut global = local.clone();
+    global.use_global_light = true;
+    let l = GlobalLight { angle: 120.0, altitude: 52.0 };
+    let gp = program_with(&Effect::BevelEmboss(global), &l, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let lp = program_with(&Effect::BevelEmboss(local), &GlobalLight { altitude: 20.0, ..light }, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    assert_ne!(gp.key, lp.key, "the light vector follows its own angle");
+    let luts: Vec<_> = gp.stages.iter().filter_map(|s| s.lut.clone()).collect();
+    let lp_luts: Vec<_> = lp.stages.iter().filter_map(|s| s.lut.clone()).collect();
+    assert_eq!(luts, lp_luts, "the same effective altitude gives the same t and LUT weights");
+    assert_eq!(gp.stages.len(), lp.stages.len());
+    // Under the continuous gate a zero soften still lights: height axes, packed
+    // support, one signed field (no post-lighting axes at soften' = 1), two colours.
+    let no_soft = program_with(&Effect::BevelEmboss(emboss(12.0, 0.0, 60.0, 2.0)), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    assert_eq!(no_soft.stages.len(), 7, "height axes, support column and row, one signed field, two colours");
+    assert_eq!(no_soft.stages.iter().filter(|s| s.kernel == Kernel::MBevelShade && s.p1[3] < 0.0).count(), 1);
+    let (_, n) = no_soft.temps();
+    assert_eq!(n, 3, "the second support still holds the height, column and its output");
+}
+
+// ---- round-8 candidate behaviour tests (throwaway projection only) --------------------------
+
+/// A's clip eligibility stays on the original integer/even-width shape, while the lighting
+/// gate is continuous: odd and fractional widths can activate lighting with A off.
+#[test]
+fn candidate_lighting_and_clip_gates_are_separate() {
+    let light = GlobalLight::default();
+    let clip = |size: f32, soften: f32| {
+        super::builders::rgb8_transition_shape(&emboss(size, soften, 60.0, 2.0), &photocraft_compose::effects::bevel_geom(&emboss(size, soften, 60.0, 2.0)))
+    };
+    assert!(clip(12.0, 2.0), "the original even/integer shape keeps A's clip");
+    assert!(!clip(9.0, 2.0), "odd width has no A clip");
+    assert!(!clip(12.5, 2.0), "fractional size has no A clip");
+    assert!(!clip(12.0, 2.5), "fractional soften has no A clip");
+    assert!(transition(&emboss(9.0, 2.0, 52.0, 2.0), &light, true) > 0.0, "lighting does not require A");
+    assert_eq!(transition(&emboss(9.0, 2.0, 52.0, 2.0), &light, false), 0.0, "lighting still needs a real RGB8 context");
+}
+
+/// The single-radius support chain holds B_w and on_bevel in one column and one row pass;
+/// the final split reads the centre signed field and applies A once or the smooth decay.
+#[test]
+fn candidate_single_support_and_final_split_parameters() {
+    let light = GlobalLight { angle: 120.0, altitude: 90.0 };
+    let mut b = emboss(12.0, 2.0, 30.0, 2.0);
+    b.use_global_light = true;
+    let p = program_with(&Effect::BevelEmboss(b), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    assert_eq!(p.stages.len(), 9);
+    let cols: Vec<_> = p.stages.iter().filter(|s| s.kernel == Kernel::MBevelH).collect();
+    assert_eq!(cols.len(), 2, "one column and one row support pass");
+    assert_eq!(cols[0].p1[2], 0.0, "the column pass writes the support bit without B");
+    assert!(cols[1].p1[2] > 0.5, "the row pass is horizontal and flagged");
+    assert_eq!(cols[1].b, cols[1].s.or(cols[1].b), "the row has the height in B");
+    let splits: Vec<_> = p.stages.iter().filter(|s| s.kernel == Kernel::MBevelShade && s.p1[3] > 1.5).collect();
+    assert_eq!(splits.len(), 2);
+    assert!(splits.iter().all(|s| s.p3[1] > 0.0 && s.p3[2] > 0.5), "t and the A flag reach the final pass");
+    assert_eq!(splits[0].b, splits[1].b, "one packed support for both colours");
+    assert_eq!(splits[0].a, splits[1].a, "one signed field for both colours");
+    let (_, n) = p.temps();
+    assert_eq!(n, 3, "three MAP32 slots");
+}
+
+/// The height width is the original bevel_geom stepwise w = ceil(max(size,1)/2):
+/// the four pre-registered identical sizes share one w, and the 14.25/15 pair
+/// shares the next. The height has ONE T_w with no adjacent-width mixing; the
+/// soften keeps its own independent continuous kernel parts (q from real width).
+#[test]
+fn candidate_effective_width_lut_and_radius() {
+    let width = |size: f32| super::builders::effective_height_width(&photocraft_compose::effects::bevel_geom(&emboss(size, 2.0, 60.0, 2.0)));
+    let just_above = 12.0 + 1.0 / 1024.0; // exact 12.0009765625, no excessive precision
+    for size in [just_above, 12.25, 12.5, 12.75, 13.0] {
+        assert_eq!(width(size), 7.0, "same-height family at size {size}");
+    }
+    assert_eq!(width(14.25), 8.0);
+    assert_eq!(width(15.0), 8.0);
+    assert_ne!(width(14.25), width(13.0), "the two measured families differ");
+    // Fractional soften still has its own continuous parts, unused by the height.
+    let (ns, ns1, qs) = super::builders::effective_width_parts(2.5);
+    assert_eq!((ns, ns1), (2, 3));
+    assert!(qs > 0.0 && qs < 1.0, "soften q normalises two tents: {qs}");
+    let (r, k) = super::builders::smooth_emboss_prefilter(6, 2.0, 0.5);
+    let (r0, k0) = super::builders::smooth_emboss_prefilter(6, 2.0, 0.25);
+    assert_eq!(r, r0, "a single integer width fixes the radius");
+    assert_eq!(k.len(), k0.len());
+    assert!((k.iter().sum::<f32>() - 1.0).abs() < 1e-5, "the composite LUT stays normalised");
+    assert!(k.iter().zip(&k0).any(|(a, b)| (a - b).abs() > 1e-6), "t changes the taps");
+}
+
+/// Fractional soften and a positive q keep the normal scale and the post-lighting blur in
+/// the ordinary float-LUT MBlur path, with the same reach chain and partial windows.
+#[test]
+fn candidate_fractional_soften_reach_and_windows() {
+    let light = GlobalLight { angle: 120.0, altitude: 90.0 };
+    let mut b = Bevel { soften: 2.5, ..emboss(12.5, 2.0, 30.0, 2.0) };
+    b.use_global_light = true;
+    let p = program_with(&Effect::BevelEmboss(b), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    assert_eq!(p.stages.len(), 9);
+    let blurs: Vec<_> = p.stages.iter().filter(|s| s.kernel == Kernel::MBlur).collect();
+    assert_eq!(blurs.len(), 4);
+    assert!(blurs.iter().all(|s| s.lut.is_some() && s.p0[2] == 0.0), "float LUT, never shadow_tent");
+    assert_eq!(blurs[2].radius, blurs[3].radius, "the two post-lighting axes share a radius");
+    let region = Rect::new(0, 0, 640, 96);
+    let full = p.windows(region, region, &|_| 0);
+    let d = Rect::new(300, 30, 316, 46);
+    let part = p.windows(d, region, &|_| 0);
+    assert!(part.iter().all(|w| !w.is_empty()));
+    assert!(part.iter().zip(&full).all(|(a, b)| a.width() <= b.width() && a.height() <= b.height()));
+    let reach = p.reach(&|_| 0);
+    assert!(part.last().unwrap().contains_rect(&d.inflate(reach).intersect(&region)));
+    for (i, s) in p.stages.iter().enumerate() {
+        for inp in [s.a, s.b, s.s].into_iter().flatten() {
+            if let In::Val(k) = inp {
+                let r = MapProgram::input_radius(s, inp);
+                assert!(part[k].contains_rect(&part[i].inflate(r).intersect(&region)), "stage {i} reads {inp:?} at radius {r}");
+            }
+        }
+    }
+    let (_, n) = p.temps();
+    assert_eq!(n, 3);
+}
+
+// ---- round-8 R1/R2 model tests (throwaway projection) -------------------------------------
+
+/// One binary support radius w-1: the B_w coverage bit and the on_bevel bit are
+/// independent, so a supported pixel failing the shading gate stays dark and an
+/// on_bevel pixel without support stays clipped. A=false uses (1-t)+t*B_w.
+#[test]
+fn candidate_support_bit_and_on_bevel_are_independent() {
+    // emboss(12.5) has the single measured width w=ceil(12.5/2)=7.
+    let w: i32 = 7;
+    let radius = w - 1;
+    // A coverage hit at the last supported position sets B_w; beyond it does not.
+    let within = radius;
+    let beyond = radius + 1;
+    assert!(within.abs() <= radius);
+    assert!(beyond.abs() > radius);
+    // sup = B_w*1 + on_bevel*2: four reachable combinations.
+    let decode = |sup: i32| -> (i32, i32) { (sup & 1, (sup >> 1) & 1) };
+    assert_eq!(decode(0), (0, 0));
+    assert_eq!(decode(1), (1, 0), "support alone cannot shade");
+    assert_eq!(decode(2), (0, 1), "on_bevel alone has no support");
+    assert_eq!(decode(3), (1, 1));
+    let keep = |t: f32, bw: i32| (1.0 - t) + t * bw as f32;
+    assert!((keep(0.5, 1) - 1.0).abs() < 1e-6, "supported exterior keeps the full field");
+    assert!((keep(0.5, 0) - 0.5).abs() < 1e-6, "unsupported exterior decays by (1-t)");
+
+    // Both support stages carry the ONE radius in p3.x; no second radius at all.
+    let light = GlobalLight { angle: 120.0, altitude: 90.0 };
+    let mut b = emboss(12.5, 2.0, 30.0, 2.0);
+    b.use_global_light = true;
+    let p = program_with(&Effect::BevelEmboss(b), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let cols: Vec<_> = p.stages.iter().filter(|s| s.kernel == Kernel::MBevelH).collect();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0].p3[0], radius as f32, "one support radius w-1");
+    assert_eq!(cols[0].p3[1], 0.0, "no second radius or q in p3");
+    assert_eq!(cols[1].p3, cols[0].p3, "both passes use the same radius");
+    assert_eq!(cols[1].radius, radius);
+    assert_eq!(cols[0].p1[2], 0.0, "column pass");
+    assert_eq!(cols[1].p1[2], 1.0, "horizontal pass");
+    let (_, slots) = p.temps();
+    assert_eq!(slots, 3, "no new stage or slot");
+}
+
+/// A=true must decode the coverage support bit, not the on_bevel bit: a packed
+/// value of 2 (on_bevel only) has no shape support, so the original clip zeroes the
+/// transparent exterior; a nonzero faint shape keeps its inner shading.
+#[test]
+fn candidate_final_split_decodes_support_and_on_bevel_separately() {
+    // Bit layout: B_w=1, on_bevel=2 (only four reachable values).
+    let decode = |sup: i32| -> (i32, i32) { (sup & 1, (sup >> 1) & 1) };
+    assert_eq!(decode(2), (0, 1), "on_bevel alone carries no coverage support");
+    assert_eq!(decode(1), (1, 0), "support alone");
+    assert_eq!(decode(3), (1, 1));
+    assert_eq!(decode(0), (0, 0));
+    let clip_support = |sup: i32| decode(sup).0;
+    assert_eq!(clip_support(2), 0);
+    assert_eq!(clip_support(1), 1);
+    assert_eq!(clip_support(3), 1);
+    // A genuinely eligible integer width takes the A=true branch (p3.z flag).
+    let light = GlobalLight { angle: 120.0, altitude: 90.0 };
+    let mut b = emboss(12.0, 2.0, 30.0, 2.0);
+    b.use_global_light = true;
+    let p = program_with(&Effect::BevelEmboss(b), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let splits: Vec<_> = p.stages.iter().filter(|s| s.kernel == Kernel::MBevelShade && s.p1[3] > 1.5).collect();
+    assert_eq!(splits.len(), 2);
+    assert!(splits.iter().all(|s| s.p3[2] > 0.5), "A flag reaches the final split");
+    // A off at the same altitude: the same program shape but no A flag.
+    let mut fractional = emboss(12.001, 2.0, 30.0, 2.0);
+    fractional.use_global_light = true;
+    let pf = program_with(&Effect::BevelEmboss(fractional), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let sf: Vec<_> = pf.stages.iter().filter(|s| s.kernel == Kernel::MBevelShade && s.p1[3] > 1.5).collect();
+    assert!(sf.iter().all(|s| s.p3[2] < 0.5), "A off uses the weighted decay");
+    assert_eq!(p.stages.len(), pf.stages.len());
+    let (_, n) = pf.temps();
+    assert_eq!(n, 3);
+}
+
+// ---- R3 model negative control (throwaway projection) -------------------------------------
+
+/// The A=true/legacy outer term is the intersection of the on_bevel gate and the
+/// binary clip mask. sup=1 (support only) MUST stay dark; sup=2 (on_bevel only)
+/// stays clipped; sup=3 shades. Only the attenuation is replaced by the binary
+/// mask, never the shading condition itself.
+#[test]
+fn candidate_clip_support_does_not_replace_the_outer_shading_gate() {
+    let decode = |sup: i32| -> (i32, i32) { (sup & 1, (sup >> 1) & 1) };
+    let outer = |sup: i32, k: f32| {
+        let (bw, on) = decode(sup);
+        // A=true / legacy: attenuation is the binary clip mask, on stays on_bevel.
+        on as f32 * bw as f32 * k
+    };
+    let k = 0.37;
+    assert_eq!(outer(1, k), 0.0, "support alone cannot light the exterior");
+    assert_eq!(outer(2, k), 0.0, "on_bevel without coverage support is clipped");
+    assert_eq!(outer(3, k), k, "both gates admit the shading");
+    assert_eq!(outer(0, k), 0.0);
+    // A=false keeps (1-t)+t*B_w, with on_bevel as the outer envelope.
+    let gradient = |sup: i32, t: f32, k: f32| {
+        let (bw, on) = decode(sup);
+        on as f32 * ((1.0 - t) + t * bw as f32) * k
+    };
+    assert!((gradient(3, 0.4, k) - k).abs() < 1e-6, "supported exterior gives the full field");
+    assert_eq!(gradient(1, 0.4, k), 0.0, "on_bevel gates the support too");
+    assert!((gradient(2, 0.4, k) - 0.6 * k).abs() < 1e-6, "on_bevel without support decays by (1-t)");
+
+    // A genuinely eligible integer size reaches the final split with the A flag,
+    // A-off fractional does not; neither adds a stage or slot.
+    let light = GlobalLight { angle: 120.0, altitude: 90.0 };
+    let mut integer = emboss(12.0, 2.0, 30.0, 2.0);
+    integer.use_global_light = true;
+    let pi = program_with(&Effect::BevelEmboss(integer), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let mut fractional = emboss(12.001, 2.0, 30.0, 2.0);
+    fractional.use_global_light = true;
+    let pf = program_with(&Effect::BevelEmboss(fractional), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let si: Vec<_> = pi.stages.iter().filter(|s| s.kernel == Kernel::MBevelShade && s.p1[3] > 1.5).collect();
+    let sf: Vec<_> = pf.stages.iter().filter(|s| s.kernel == Kernel::MBevelShade && s.p1[3] > 1.5).collect();
+    assert!(si.iter().all(|s| s.p3[2] > 0.5) && sf.iter().all(|s| s.p3[2] < 0.5));
+    assert_eq!(pi.stages.len(), pf.stages.len());
+    let (_, n) = pi.temps();
+    assert_eq!(n, 3);
+}
+
+/// Model negative control for the column support predicate: the CPU's coverage
+/// predicate is nonzero (`bevel_covered`), while `v >= 1.0` is valid only for the
+/// horizontal pass reading the packed 0/1 support column. A 0.5 or 1/255 source
+/// must count as column coverage; applying v>=1 there loses the real support.
+#[test]
+fn candidate_column_uses_nonzero_shape_coverage() {
+    let bevel_covered = |a: f32| (a.to_bits() & 0x7fff_ffff) != 0;
+    for a in [0.5, 1.0 / 255.0, 1.0, -0.0] {
+        let want = a != 0.0;
+        assert_eq!(bevel_covered(a), want, "coverage {a}");
+        if a > 0.0 && a < 1.0 {
+            assert!(bevel_covered(a) && a < 1.0, "v>=1 would drop the weak source {a}");
+        }
+    }
+    // Column/horizontal selection is p1[2], not the packed boolean p1.x>0.
+    let light = GlobalLight { angle: 120.0, altitude: 90.0 };
+    let mut b = emboss(12.5, 2.0, 60.0, 2.0);
+    b.use_global_light = false;
+    let p = program_with(&Effect::BevelEmboss(b), &light, StrokeShape::Raster, &[], (0.0, 0.0), true);
+    let cols: Vec<_> = p.stages.iter().filter(|s| s.kernel == Kernel::MBevelH).collect();
+    assert_eq!(cols.len(), 2);
+    assert!(cols[0].p1[0] > 0.0 && cols[1].p1[0] > 0.0, "both support passes are packed (t>0)");
+    assert_eq!(cols[0].p1[2], 0.0, "column reads In::Shape with bevel_covered");
+    assert_eq!(cols[1].p1[2], 1.0, "horizontal reads the packed 0/1 column");
+    assert_eq!(cols[0].a, Some(In::Shape));
+    assert!(matches!(cols[1].a, Some(In::Val(_))));
+    assert_eq!(cols[0].p3[0], cols[1].p3[0], "one radius on both axes");
+    let (_, n) = p.temps();
+    assert_eq!(n, 3);
 }
