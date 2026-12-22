@@ -1,0 +1,239 @@
+# Fork b-series promotion: repackage a verified a-series release's exact six assets as a stable
+# release. No rebuild: the same commit's bytes would not be reproducible (wasm-opt, timestamps,
+# tool versions), so the a release's digests are the contract. Modelled on D:/Arca/orca's
+# fork-windows-promotion.yml, with the digest check extended to all six deliverables.
+#
+# plan -> package (download + verify) -> verify (evidence) -> publish. Publication is gated by
+# vars.PHOTOCRAFT_FORK_RELEASE_ENABLED and the fork-promotion environment.
+name: Fork promotion
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Verified a-series tag (e.g. v0.24.6-a3)
+        required: true
+        type: string
+
+permissions: {}
+
+# One repository-wide publish lane, shared with fork-prerelease.yml.
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'wojzj57/photocraft' && github.ref == 'refs/heads/main'
+    name: Resolve the selected a release and reserve a b number
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      base_version: ${{ steps.plan.outputs.base_version }}
+      source_tag: ${{ steps.plan.outputs.source_tag }}
+      should_build: ${{ steps.plan.outputs.should_build }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd026a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Resolve selected a release and reserve a b number
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          DIGESTS_FILE: ${{ runner.temp }}/source-digests.json
+        run: |
+          set -euo pipefail
+          python3 .github/workflows/fork-release-policy.py selftest
+          python3 .github/workflows/fork-release-plan.py promotion "$GITHUB_OUTPUT"
+      - name: Upload the source digest contract
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-promotion-digests-${{ steps.plan.outputs.tag }}
+          path: ${{ runner.temp }}/source-digests.json
+          if-no-files-found: error
+          retention-days: 14
+
+  package:
+    needs: plan
+    if: github.repository == 'wojzj57/photocraft' && needs.plan.outputs.should_build == 'true'
+    name: Download and verify the a release's six assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd026a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Download the digest contract
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-promotion-digests-${{ needs.plan.outputs.tag }}
+          path: ${{ runner.temp }}/digests
+      - name: Download the six assets from the selected a release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ needs.plan.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/assets"
+          gh release download "$SOURCE_TAG" --repo wojzj57/photocraft --dir "$RUNNER_TEMP/assets"
+      - name: Check every asset against the a release's digests
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.base_version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/assets"
+          python3 - "$VERSION" "$RUNNER_TEMP/digests/source-digests.json" "$GITHUB_WORKSPACE/.github/workflows" <<'PY'
+          import importlib.util, json, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("fork_release_policy", Path(sys.argv[3]) / "fork-release-policy.py")
+          p = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(p)
+          version, digests_path = sys.argv[1], sys.argv[2]
+          with open(digests_path, encoding="utf-8") as f:
+              digests = json.load(f)
+          names = sorted(x.name for x in Path(".").iterdir() if x.is_file())
+          p.assert_asset_set(names, version)
+          for name in names:
+              digest, size = p.digest_of(Path(name))
+              if digests.get(name) != digest:
+                  raise SystemExit(f"Promotion asset {name} differs from the selected a release")
+              print(f"ok {name}: {digest} ({size} bytes)")
+          PY
+          chmod +x photocraft-cli && ./photocraft-cli --version
+          for exe in photocraft.exe photocraft-cli.exe; do
+            head -c 2 "$exe" | grep -q 'MZ' || { echo "$exe is not a PE binary" >&2; exit 1; }
+          done
+      - name: Upload the promotion assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-promotion-assets-${{ needs.plan.outputs.tag }}
+          path: ${{ runner.temp }}/assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  verify:
+    needs: [plan, package]
+    if: github.repository == 'wojzj57/photocraft' && needs.plan.outputs.should_build == 'true'
+    name: Verify the promotion evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd026a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Download the promotion assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-promotion-assets-${{ needs.plan.outputs.tag }}
+          path: ${{ runner.temp }}/assets
+      - name: Build and verify the b-series evidence
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          SOURCE_TAG: ${{ needs.plan.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          W="$GITHUB_WORKSPACE/.github/workflows"
+          D="$RUNNER_TEMP/assets"
+          E="$RUNNER_TEMP/evidence.json"
+          python3 "$W/fork-release-evidence.py" build "$D" "$E" "$TAG" "$VERSION" "$BASE_VERSION" b "$COMMIT"
+          python3 "$W/fork-release-evidence.py" verify "$D" "$E" "$TAG" b "$COMMIT"
+          python3 "$W/fork-release-publish.py" verify b "$D" "$E" "$TAG" "$COMMIT" "$SOURCE_TAG"
+      - name: Upload the verified b-series evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-evidence-${{ needs.plan.outputs.tag }}
+          path: |
+            ${{ runner.temp }}/assets/
+            ${{ runner.temp }}/evidence.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Job summary
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          SOURCE_TAG: ${{ needs.plan.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Fork promotion $TAG — verified, not published"
+            echo
+            echo "Promoted from \`$SOURCE_TAG\` with byte-identical assets."
+            echo "Publication is gated by \`vars.PHOTOCRAFT_FORK_RELEASE_ENABLED\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [plan, verify]
+    if: >
+      github.repository == 'wojzj57/photocraft' &&
+      needs.plan.outputs.should_build == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      vars.PHOTOCRAFT_FORK_RELEASE_ENABLED == 'true'
+    name: Publish the b-series release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: fork-promotion
+    permissions:
+      contents: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd026a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Download the verified evidence and assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-evidence-${{ needs.plan.outputs.tag }}
+          path: ${{ runner.temp }}/release
+      - name: Publish the verified b-series release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PHOTOCRAFT_FORK_RELEASE_AUTHORIZED: '1'
+          TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          SOURCE_TAG: ${{ needs.plan.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          W="$GITHUB_WORKSPACE/.github/workflows"
+          D="$RUNNER_TEMP/release/assets"
+          E="$RUNNER_TEMP/release/evidence.json"
+          python3 "$W/fork-release-evidence.py" verify "$D" "$E" "$TAG" b "$COMMIT"
+          python3 "$W/fork-release-publish.py" publish b "$D" "$E" "$TAG" "$COMMIT" "$SOURCE_TAG"
