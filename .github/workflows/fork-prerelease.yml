@@ -4,7 +4,8 @@
 # public base version; the lane lives in the tag, release notes and fork-release-evidence.json.
 #
 # plan -> package (Windows x64, Linux x64, web, lite) -> verify -> publish. Publication is
-# gated by vars.PHOTOCRAFT_FORK_RELEASE_ENABLED (default off) and the fork-prerelease environment.
+# gated by vars.PHOTOCRAFT_FORK_RELEASE_ENABLED (default off). The nightly-signer trust-closure
+# contract forbids app workflows from binding a GitHub environment directly.
 name: Fork prerelease
 
 on:
@@ -294,7 +295,8 @@ jobs:
           set -euo pipefail
           dist="$RUNNER_TEMP/lite-out"
           # SOURCE_TREE is derived from the pinned checkout, never from the product ZIP.
-          export SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')"
+          SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')"
+          export SOURCE_TREE
           python3 .github/workflows/lite-report.py "$dist/verification.json" "$dist/$ZIP_NAME" "$dist/$ZIP_NAME.sha256" -
       # One build, two subsets: the CLI-only and WASM/glue-only packages are cut from the
       # same verified Lite ZIP. The 17-member layout is read back from the ZIP itself.
@@ -453,7 +455,6 @@ jobs:
     name: Publish the a-series prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment: fork-prerelease
     permissions:
       contents: write
     steps:

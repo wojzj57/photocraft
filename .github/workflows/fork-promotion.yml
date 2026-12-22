@@ -4,7 +4,8 @@
 # fork-windows-promotion.yml, with the digest check extended to all six deliverables.
 #
 # plan -> package (download + verify) -> verify (evidence) -> publish. Publication is gated by
-# vars.PHOTOCRAFT_FORK_RELEASE_ENABLED and the fork-promotion environment.
+# vars.PHOTOCRAFT_FORK_RELEASE_ENABLED. The nightly-signer trust-closure contract forbids
+# app workflows from binding a GitHub environment directly.
 name: Fork promotion
 
 on:
@@ -205,7 +206,6 @@ jobs:
     name: Publish the b-series release
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment: fork-promotion
     permissions:
       contents: write
     steps:
