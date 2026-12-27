@@ -333,25 +333,34 @@ pub fn shape_bounds(sh: &photocraft_doc::ShapeLayer) -> Option<Rect> {
 
 /// The layer's effective mask over `rect` (row-major), read once per tile: the pixel mask
 /// times the rasterized vector mask.
+/// Exact read radius for the only feather entry the private short-plane path
+/// handles: `GroupFeather::new` limits itself to `vm.feather == 1.0`, where U's
+/// `feather_sigma` gives sigma² = 7/6, so `BoxPass::for_sigma` has r = 0 and
+/// three passes read 3(r+1) = 3 samples. `grow`'s geometric margin (6 px) is a
+/// different quantity and must not be substituted for this read radius.
+/// Any other sigma falls back to the ordinary combined-mask path.
+fn one_pixel_feather_reach(sigma: f32) -> usize {
+    const SIGMA_1PX_SQ: f32 = 7.0 / 6.0;
+    if (sigma * sigma - SIGMA_1PX_SQ).abs() < 1e-4 { 3 } else { 0 }
+}
+
 pub(crate) fn mask_vals(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Vec<f32>> {
-    // Feathers blur across tiles: read the cached, canvas-wide combined mask.
-    if masks::has_feather(layer)
-        && let Some(s) = masks::combined_mask(layer, cx.canvas)
-    {
-        let mut v = photocraft_raster::scratch::take_cap(rect.width() as usize * rect.height() as usize);
-        s.read_region_into(rect, &mut v);
-        return Some(v);
-    }
-    let vector = layer.vector_mask.as_ref().map(|vm| cx.vector_masks.values(vm, rect));
-    let Some(m) = layer.mask.as_ref() else { return vector };
-    let mut v = photocraft_raster::scratch::take_cap(rect.width() as usize * rect.height() as usize);
-    m.values_into(rect, &mut v);
-    if let Some(vm) = vector {
-        for (a, b) in v.iter_mut().zip(vm) {
-            *a *= b;
-        }
-    }
-    Some(v)
+    let feathered = masks::has_feather(layer)
+        .then(|| {
+            use photocraft_vector::{CompiledVectorMask, feather};
+            photocraft_rgb8::masks::GroupFeather::new(
+                layer,
+                cx.canvas,
+                cx.fx_rgb8,
+                feather::feather_sigma,
+                one_pixel_feather_reach,
+                feather::path_area,
+            )
+            .map(|mask| mask.surface(CompiledVectorMask::new, CompiledVectorMask::render_sequential, feather::gaussian))
+            .or_else(|| masks::combined_mask(layer, cx.canvas))
+        })
+        .flatten();
+    photocraft_rgb8::masks::sample(layer, rect, feathered, |vm| cx.vector_masks.values(vm, rect))
 }
 
 /// Hand a [`mask_vals`] result back to the scratch pool once its tile is done.

@@ -31,7 +31,11 @@ impl Compositor {
         // What changed: everything (new settings / size), the position only, some tiles, or
         // nothing.
         let mut damage = Rect::EMPTY;
-        let prev = self.fx.get(&key).filter(|e| e.shape_key == shape_key).map(|e| e.region);
+        // A moved group may reuse a matching shape despite a changed shape key.
+        // Its children must still have rendered in the same mode and depth.
+        let format = (doc.mode, doc.depth);
+        let cached = self.fx.get(&key).filter(|e| e.format == format).map(|e| (e.region, e.shape_key == shape_key));
+        let prev = cached.filter(|c| c.1).map(|c| c.0);
         let mut rebuild = true;
         if prev == Some(region)
             && let Some(e) = self.fx.get(&key)
@@ -69,6 +73,7 @@ impl Compositor {
                 key,
                 FxEntry {
                     doc: doc.id,
+                    format,
                     region,
                     shape_key,
                     tiles: [None, None],
@@ -113,11 +118,7 @@ impl Compositor {
         }
 
         // Programs, and the distance fields they read (max reach per field).
-        // Filled shapes stroke their outline (the effect shape); others estimate it.
-        let stroke_shape = fx::StrokeShape::of(layer);
-        let anchor = layer.effects.reference.unwrap_or((f64::from(f.bounds.x0), f64::from(f.bounds.y0)));
-        let progs: Vec<fx::MapProgram> =
-            layer.effects.items.iter().filter(|e| e.enabled()).map(|e| fx::program_with(e, &doc.global_light, stroke_shape, &doc.patterns, anchor)).collect();
+        let progs: Vec<fx::MapProgram> = layer.effects.items.iter().filter(|e| e.enabled()).map(|e| fx::program_for(doc, f, e)).collect();
         let want = field_reaches(&progs);
         e.fields.retain(|k, _| want.contains_key(k));
         // Each field to recompute: over which rectangle, exact up to which reach.

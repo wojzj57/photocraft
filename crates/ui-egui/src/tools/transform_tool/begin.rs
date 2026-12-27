@@ -6,16 +6,39 @@ use craft::imaging::ui::transform_preview::{PreviewPixels, PreviewTextures};
 use super::commit::{DEGENERATE_BOX, cancel, commit};
 #[cfg(test)]
 use super::draw::texture_quad;
-use super::preview::{Above, AbovePlan, Prepared, finish_preview, open_preview, prepare_layer, prepare_lone, prepare_several, preview_image};
+use super::preview::{Above, AbovePlan, LayerPreview, Prepared, finish_preview, has_rendered_smart_filters, open_preview, prepare_layer, prepare_lone, prepare_several, preview_image};
 use super::{
     Arc, BezierMesh, CAS_ONLY_SCALES, Color32, DocId, Document, Follow, Homography, LOCKED, LayerContent, LayerId, MadeLayer, OpenPreview, OtherTexels,
     PhotocraftApp, Warp, WarpStyle, default_interpolation, json, settings, swap_mode_texels,
 };
 use crate::state::{FreeTransform, Placed, SessionWarp, placed_state};
 
+/// A warped Smart Object has no placed quad. The prepared source supplies the first usable frame.
+pub(super) fn frame_empty_box(app: &mut PhotocraftApp, frame: Rect) {
+    let Some(t) = app.ui.transform.as_ref() else { return };
+    let old = t.session.rect();
+    if t.layers.is_empty() && (old.width() <= 0.0 || old.height() <= 0.0) {
+        let session = configured(app, TransformSession::new(frame), BoxAllow::default(), true);
+        if let Some(t) = app.ui.transform.as_mut() {
+            t.session = session;
+        }
+    }
+}
+
 /// The source frame `r` (`[x0, y0, x1, y1]`) as the session's frame.
 fn frame_of(r: [f64; 4]) -> Rect {
     Rect::new(r[0], r[1], r[2], r[3])
+}
+
+/// The same rectangle-to-corners mapping for entering Warp and comparing a
+/// mesh with the box: used by the clipping preview's half-turn check.
+pub(super) fn box_warp(rect: [f64; 4], quad: [[f64; 2]; 4]) -> Warp {
+    let h = Homography::rect_to_quad(rect, quad).unwrap_or(Homography::IDENTITY);
+    let mesh = BezierMesh::identity(rect, 1, 1).map_points(|p| {
+        let (x, y) = h.apply(p[0], p[1]);
+        [x, y]
+    });
+    Warp::custom(mesh, rect)
 }
 
 /// What the content allows: editable type refuses distort and perspective, everything else allows all.
@@ -189,10 +212,19 @@ fn begin_with(app: &mut PhotocraftApp, ctx: &egui::Context, entry: Entry) -> Res
     // Keyboard entry keeps the large-layer job and its progress window. A handle already owns
     // a gesture, so it opens the session immediately and prepares the pixels independently.
     let plan = (entry == Entry::Command).then(|| AbovePlan::new(&doc, id));
-    let big = plan.as_ref().is_some_and(|p| p.area().saturating_add(b.size().area()) >= PREPARE_IN_BACKGROUND_PX);
+    let big = plan.as_ref().is_some_and(|p| {
+        p.area().saturating_add(b.size().area()).saturating_add(super::clip::ClipPreview::area(&doc, id)) >= PREPARE_IN_BACKGROUND_PX
+    });
     let prepare = move |canceled: &dyn Fn() -> bool| {
         let plan = plan.unwrap_or_else(|| AbovePlan::new(&source, id));
-        prepare_layer(&source, id, b, max_side, frame_only, plan, canceled)
+        let mode = if frame_only {
+            LayerPreview::Frame
+        } else if source.layer(id).is_some_and(|l| matches!(&l.content, LayerContent::Smart(sm) if has_rendered_smart_filters(sm))) {
+            LayerPreview::Unfiltered
+        } else {
+            LayerPreview::Cached
+        };
+        prepare_layer(&source, id, b, max_side, mode, plan, canceled)
     };
     if entry == Entry::Controls || !big || !app.background_jobs {
         return open_preview(app, ctx, entry, transform, doc, prepare);
@@ -206,8 +238,10 @@ fn begin_with(app: &mut PhotocraftApp, ctx: &egui::Context, entry: Entry) -> Res
         if selected_now(app) != selected {
             return Err("Free Transform: the layer selection changed while it was preparing".into());
         }
-        prepared.install(app, session, revision, selected);
+        // Bind the session before installing: install may write the prepared
+        // texture frame onto the open transform's placed frame.
         app.ui.transform = Some(transform);
+        prepared.install(app, session, revision, selected);
         Ok(())
     };
     let out = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -868,19 +902,18 @@ fn preview_without_smart_warp(app: &mut PhotocraftApp, ctx: &egui::Context, r: [
     flat.warp = None;
     let Ok(Some(surface)) = photocraft_engine::smart_cmds::render(&doc, &flat) else { return false };
     flat.cache = Some(surface);
-    let mut plain = (*doc).clone();
-    if let Some(l) = plain.layer_mut(id) {
-        l.content = LayerContent::Smart(flat);
-    }
     let b = photocraft_geom::Rect::new(r[0].round() as i32, r[1].round() as i32, r[2].round() as i32, r[3].round() as i32);
     if b.is_empty() {
         return false;
     }
     let max_side = ctx.input(|i| i.max_texture_side).max(app.gpu.as_ref().map_or(1, |g| g.max_texture_side()));
     let Some(pv) = app.transform_preview.as_mut() else { return false };
-    let (image, uv) = preview_image(&plain, id, None, b, max_side, pv.styled.is_some());
+    let content = LayerContent::Smart(flat);
+    let source = super::preview::MovingSource::Unfiltered(&content);
+    let (image, uv) = super::preview::moving_preview_image(&doc, id, None, b, max_side, pv.styled.is_some(), source);
     let unwarped = PreviewTextures::new(&mut app.texture_serials, format!("transform-{session}-unwarped"), PreviewPixels::new(image, uv));
-    pv.other_texels = Some(OtherTexels { texture: std::mem::replace(&mut pv.textures, unwarped) });
+    pv.other_texels = Some(OtherTexels { texture: std::mem::replace(&mut pv.textures, unwarped), texture_rect: None, unwarped: None });
+    pv.unwarped = Some(Box::new(super::UnwarpedSource { content, bounds: b, max_side }));
     true
 }
 

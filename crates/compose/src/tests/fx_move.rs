@@ -472,3 +472,19 @@ fn evicting_the_original_keeps_the_moved_entrys_bytes_counted() {
     fx_evict(id, |_| true);
     assert_eq!(fx_layer_bytes(id), 0, "nothing is counted once the last entry goes");
 }
+
+#[test]
+fn moved_shadow_uses_current_opacity_on_clear_pixels() {
+    let _g = held();
+    let mut d = moving_doc(SampleType::U8, Rect::new(30, 30, 70, 60), vec![Effect::DropShadow(shadow_fx(6.0, 4.0))]);
+    d.layers.remove(0);
+    d.layers[0].opacity = 0.5;
+    let _ = flatten(&d);
+    let before = fx_builds(top_id(&d));
+    moved(&mut d.layers[0], 10, 7);
+    d.layers[0].opacity = 1.0;
+    let warm = flatten(&d);
+    assert_eq!(fx_builds(top_id(&d)), before);
+    assert_eq!(warm, cold(&d, d.bounds()));
+}
+

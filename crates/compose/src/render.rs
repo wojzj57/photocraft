@@ -1,4 +1,4 @@
-use super::composite::{composite_stack_at, composite_stack_at_with};
+use super::composite::{composite_stack_at, composite_stack_at_with, composite_stack_range_with};
 use super::content::RENDER_TILE;
 use super::ctx::{Ctx, RenderVectorMasks, prepare_effects_with, prepare_tones};
 use super::prefix::Prepared;
@@ -63,6 +63,11 @@ pub fn render_cached(doc: &Document, rect: Rect, cache: &PrefixCache) -> Buffer 
 /// Tile `t` of `doc`: its backdrop and the root stack, through `prefix` (the cache and the root
 /// layer index this render captures at) when given.
 fn render_tile<A: BufferAlloc>(doc: &Document, t: Rect, cx: &Ctx, prefix: Option<(&PrefixCache, Prepared)>, alloc: &A) -> Result<Buffer, A::Error> {
+    // A document tile starts with nothing after its root stack: the RGB8 byte path is allowed
+    // where its tail analysis finds no later non-byte consumer. Scoped per tile, so Rayon
+    // worker threads each get their own tail state, restored on drop (also on unwind).
+    let tail = if eight_bit_rgb(doc) { crate::rgb8::ByteTail::Safe } else { crate::rgb8::ByteTail::Disabled };
+    let _byte_tail = crate::rgb8::TailGuard::set(tail);
     let Some((cache, p)) = prefix else {
         let mut b = multichannel::backdrop_with(doc, t, alloc)?;
         composite_stack_at_with(&doc.layers, &mut b, cx, advanced::Scope::ROOT, alloc)?;
@@ -75,12 +80,12 @@ fn render_tile<A: BufferAlloc>(doc: &Document, t: Rect, cx: &Ctx, prefix: Option
         _ => (multichannel::backdrop_with(doc, t, alloc)?, 0),
     };
     if from < at {
-        composite_stack_at_with(&doc.layers[from..at], &mut b, cx, advanced::Scope::ROOT, alloc)?;
+        composite_stack_range_with(&doc.layers, from, at, &mut b, cx, advanced::Scope::ROOT, alloc)?;
         if on_grid(doc, t) {
             cache.store(t, p, &b);
         }
     }
-    composite_stack_at_with(&doc.layers[from.max(at)..], &mut b, cx, advanced::Scope::ROOT, alloc)?;
+    composite_stack_range_with(&doc.layers, from.max(at), doc.layers.len(), &mut b, cx, advanced::Scope::ROOT, alloc)?;
     Ok(b)
 }
 
@@ -213,6 +218,12 @@ fn render_tiled_with_alloc<A: BufferAlloc + Sync>(
         }
     }
     Ok(out)
+}
+
+/// Whether `doc` is an 8-bit RGB document; other depths and modes were not measured
+/// for the private RGB8 helpers, so they stay on the generic float path there.
+pub(crate) fn eight_bit_rgb(doc: &super::Document) -> bool {
+    doc.depth == photocraft_color::SampleType::U8 && doc.mode == photocraft_color::ColorMode::Rgb
 }
 
 /// Runs `f` with this thread's document blend flags set ([`psblend::LAB_MIX`], [`psblend::HDR`]),
@@ -447,6 +458,8 @@ pub fn render_layer(layer: &Layer, rect: Rect) -> Buffer {
             patterns: &patterns,
             mode: photocraft_color::ColorMode::Rgb,
             depth: photocraft_color::SampleType::F32,
+            fx_rgb8: false,
+            isolated_clipping_base: None,
             vector_masks: RenderVectorMasks::default(),
             cmyk_shapes: Default::default(),
             fx_maps: Default::default(),
@@ -476,13 +489,38 @@ pub fn render_layer_in(doc: &Document, layer: &Layer, rect: Rect) -> Buffer {
     }
     let patterns = pattern::PreparedPatterns::new(&doc.patterns, pattern::PREPARED_PATTERN_BYTES).in_doc(doc);
     // A lone layer: a deep knockout reveals transparency, not the document's Background.
-    let cx = Ctx { doc: None, ..Ctx::for_doc(doc, &patterns) };
+    // A vector-masked group rendered alone may still have clipped siblings in the document.
+    let isolated_clipping_base =
+        (layer.is_group() && layer.vector_mask.is_some() && photocraft_rgb8::rectangles::clipped_above(doc, layer) != Some(false)).then_some(layer.id);
+    let cx = Ctx { doc: None, isolated_clipping_base, ..Ctx::for_doc(doc, &patterns) };
     let lab = doc.mode == photocraft_color::ColorMode::Lab;
     let hdr = doc.depth == photocraft_color::SampleType::F32;
     let cmyk = cmyk_space(doc);
+    let eight_bit = eight_bit_rgb(doc);
     photocraft_color::convert::with_cmyk_space(cmyk.as_ref(), || {
         let mut buf = Buffer::transparent(rect);
-        in_blend_space(lab, hdr, || composite_stack_at(std::slice::from_ref(layer), &mut buf, &cx, advanced::Scope::ROOT));
+        // A pass-through group alone has the same empty suffix as a one-group
+        // document. Keep the lone-layer knockout context above.
+        let byte_group = eight_bit && layer.is_group() && layer.blend == super::BlendMode::PassThrough;
+        let tail = if byte_group { crate::rgb8::ByteTail::Safe } else { crate::rgb8::ByteTail::Disabled };
+        let _byte_tail = crate::rgb8::TailGuard::set(tail);
+        in_blend_space(lab, hdr, || {
+            let draw = |b: &mut Buffer| composite_stack_at(std::slice::from_ref(layer), b, &cx, advanced::Scope::ROOT);
+            if !byte_group || rect.tile_count() == 1 {
+                return draw(&mut buf);
+            }
+            // Keep the stack's dependency masks to one tile. All tiles share
+            // the same canvas, non-local effect maps and lone-layer context.
+            for coord in rect.tiles() {
+                let t = coord.rect().intersect(&rect);
+                let mut part = Buffer::transparent(t);
+                draw(&mut part);
+                for (y, row) in part.px.chunks_exact(t.width() as usize).enumerate() {
+                    let start = ((t.y0 - rect.y0) as usize + y) * rect.width() as usize + (t.x0 - rect.x0) as usize;
+                    buf.px[start..start + row.len()].copy_from_slice(row);
+                }
+            }
+        });
         buf
     })
 }

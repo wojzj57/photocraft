@@ -1,4 +1,4 @@
-use super::bevel::{BevelPaint, TextureCtx, bevel_geom, bevel_maps, satin_map};
+use super::bevel::{BevelPaint, TextureCtx, bevel_geom, bevel_maps, bevel_maps_with, satin_map};
 use super::distance::{INSIDE_EPS, Metric, dist_outside_by, local_coverage, stroke_inside_distance, stroke_outside_exact};
 use super::paint::{dissolves_in, glow_map, paint_burst, paint_color, paint_fx, paint_glow, paint_pattern, rgb, shadow_map, shape_burst_t};
 use super::{
@@ -10,12 +10,45 @@ use crate::{BufferAlloc, InfallibleBufferAlloc};
 /// Build every effect map for `layer` from its alpha `shape` over `rect`.
 pub fn build_maps(layer: &Layer, shape: Vec<f32>, rect: Rect, light: &GlobalLight, tex: &TextureCtx) -> FxMaps {
     let prepared = PreparedPatterns::new(tex.patterns, PREPARED_PATTERN_BYTES);
-    build_maps_prepared(layer, shape, rect, light, tex, &prepared)
+    build_maps_prepared(layer, shape, rect, light, tex, &prepared, false)
 }
 
 /// How many region-sized arrays [`build_maps_prepared`] builds for `layer` (what
 /// [`FxMaps::bytes`] counts): the shape, each effect's maps, and a stroke's distance fields. Kept
 /// next to the builder so the effect cache's estimate (#8330) follows it.
+/// Only the simple exterior stack has a known byte coverage and colour at
+/// every clear pixel. Never interpret another exterior effect as a shadow.
+fn byte_exterior(layer: &Layer, items: &[&Effect]) -> bool {
+    if !matches!(layer.content, photocraft_doc::LayerContent::Raster(_))
+        || layer.mask.as_ref().is_some_and(|m| m.enabled)
+        || layer.vector_mask.as_ref().is_some_and(|m| m.enabled)
+    {
+        return false;
+    }
+    let mut shadow = false;
+    let mut stroke = false;
+    for item in items {
+        match item {
+            Effect::DropShadow(s) if !shadow && super::paint::byte_shadow_width(s).is_some() => shadow = true,
+            Effect::Stroke(st)
+                if !stroke
+                    && st.position == StrokePosition::Outside
+                    && st.size > 0.0
+                    && st.size.fract() == 0.0
+                    && !stroke_outside_exact(st.size)
+                    && !st.overprint
+                    && matches!(st.paint, FxPaint::Color(_))
+                    && st.common.blend == BlendMode::Normal
+                    && st.common.opacity == 1.0 =>
+            {
+                stroke = true
+            }
+            _ => return false,
+        }
+    }
+    shadow || stroke
+}
+
 pub(crate) fn map_count(layer: &Layer) -> usize {
     let items: Vec<&Effect> = layer.effects.items.iter().filter(|e| e.enabled()).collect();
     let per: usize = items
@@ -43,6 +76,7 @@ pub(crate) fn build_maps_prepared(
     light: &GlobalLight,
     tex: &TextureCtx,
     patterns: &PreparedPatterns<'_>,
+    fx_rgb8: bool,
 ) -> FxMaps {
     let (w, h) = (rect.width() as usize, rect.height() as usize);
     let shape = Map { w, h, v: shape };
@@ -54,7 +88,7 @@ pub(crate) fn build_maps_prepared(
         .map(|(i, e)| match e {
             Effect::DropShadow(s) => vec![shadow_map(&shape, s, light, false, (rect.x0, rect.y0))],
             Effect::InnerShadow(s) => vec![shadow_map(&shape, s, light, true, (rect.x0, rect.y0))],
-            Effect::OuterGlow(g) => vec![glow_map(&shape, g, false, (rect.x0, rect.y0))],
+            Effect::OuterGlow(g) => vec![super::paint::outer_glow_map(&shape, g, (rect.x0, rect.y0), fx_rgb8)],
             Effect::InnerGlow(g) => vec![glow_map(&shape, g, true, (rect.x0, rect.y0))],
             Effect::Satin(s) => vec![satin_map(&shape, s)],
             // Stroke Emboss (#8639): an Inner Bevel of the layer's outline with its Stroke effects
@@ -89,7 +123,20 @@ pub(crate) fn build_maps_prepared(
                 }
             }
             Effect::BevelEmboss(b) => {
-                let (maps, paint) = bevel_maps(&shape, b, light, tex, patterns);
+                // The continuous whole-window blend is decided here, where the document's
+                // real RGB8 context is known; no other caller of `bevel_maps` can enter it.
+                let altitude = if b.use_global_light { light.altitude } else { b.altitude };
+                let t = super::bevel::whole_window_blend(&shape, b, fx_rgb8, altitude);
+                let (mut maps, paint) = if t > 0.0 { bevel_maps_with(&shape, b, light, tex, patterns, t) } else { bevel_maps(&shape, b, light, tex, patterns) };
+                if fx_rgb8 {
+                    let clip = super::bevel::rgb8_emboss_exterior(&shape, b);
+                    if clip.is_some() {
+                        super::bevel::clip_emboss_exterior(&shape, b, &mut maps);
+                    } else if t > 0.0 {
+                        let w = super::bevel::height_width(b);
+                        super::bevel::attenuate_lighting_exterior(&shape, w, t, &mut maps);
+                    }
+                }
                 bevel_paint[i] = paint;
                 maps
             }
@@ -137,7 +184,7 @@ pub(crate) fn build_maps_prepared(
             }
         }
     }
-    FxMaps { rect, arrays: std::sync::Arc::new(FxArrays { shape, per, bevel_paint, din, dout, dout_exact, vdout, vdout_exact, outline, frames }) }
+    FxMaps { rect, arrays: std::sync::Arc::new(FxArrays { fx_rgb8, shape, per, bevel_paint, din, dout, dout_exact, vdout, vdout_exact, outline, frames }) }
 }
 
 /// Far outside any shape (distance fill for cropped distance fields).
@@ -250,7 +297,7 @@ pub(crate) fn composite_with_effects_prepared(
     patterns: &PreparedPatterns<'_>,
     vstroke: Option<VectorStroke<'_>>,
 ) {
-    match composite_with_effects_prepared_with(layer, content, backdrop, (maps, vstroke), layer_bounds, patterns, &InfallibleBufferAlloc) {
+    match composite_with_effects_prepared_with(layer, content, backdrop, (maps, vstroke, None), layer_bounds, patterns, &InfallibleBufferAlloc) {
         Ok(()) => {}
         Err(never) => match never {},
     }
@@ -260,17 +307,31 @@ pub(crate) fn composite_with_effects_prepared_with<A: BufferAlloc>(
     layer: &Layer,
     content: &Buffer,
     backdrop: &mut Buffer,
-    prepared: (&FxMaps, Option<VectorStroke<'_>>),
+    prepared: (&FxMaps, Option<VectorStroke<'_>>, Option<&GlobalLight>),
     layer_bounds: Rect,
     patterns: &PreparedPatterns<'_>,
     alloc: &A,
 ) -> Result<(), A::Error> {
-    let (maps, vstroke) = prepared;
-    let pass = EffectPass::new(layer, maps, content.rect, layer_bounds, patterns, vstroke.as_ref());
+    let (maps, vstroke, exterior_light) = prepared;
+    let mut pass = EffectPass::new(layer, maps, content.rect, layer_bounds, patterns, vstroke.as_ref());
     let big = pass.big;
     let shape = pass.effect_shape(content);
     let rect = backdrop.rect;
     let before = alloc.clone(backdrop)?;
+    // A byte backdrop is usable only with a real RGB8, unmasked, unclipped,
+    // full-opacity Normal raster and a single qualifying shadow/stroke stack.
+    if maps.fx_rgb8
+        && !layer.clipped
+        && layer.blend == BlendMode::Normal
+        && layer.opacity == 1.0
+        && layer.fill_opacity == 1.0
+        && layer.advanced.is_default()
+        && layer.excluded_channels == 0
+        && layer.blend_if.is_default()
+        && byte_exterior(layer, &pass.items)
+    {
+        pass.byte_backdrop = exterior_light.map(|light| (&before, light));
+    }
     // Exterior effects are painted on a backdrop copy extended to `big`.
     let mut work = alloc.filled(big, [0.0; 4])?;
     for y in rect.y0.max(big.y0)..rect.y1.min(big.y1) {
@@ -383,6 +444,8 @@ struct EffectPass<'a> {
     anchor: (f64, f64),
     /// The enabled effects. Multiple instances: the first listed is on top, so paint in reverse.
     items: Vec<&'a Effect>,
+    /// Pre-draw backdrop and light for byte-exact shadows/strokes over clear pixels.
+    byte_backdrop: Option<(&'a Buffer, &'a GlobalLight)>,
 }
 
 impl<'a> EffectPass<'a> {
@@ -406,6 +469,7 @@ impl<'a> EffectPass<'a> {
             sb,
             anchor: layer.effects.reference.unwrap_or((f64::from(sb.x0), f64::from(sb.y0))),
             items: layer.effects.items.iter().filter(|e| e.enabled()).collect(),
+            byte_backdrop: None,
         }
     }
 
@@ -459,6 +523,43 @@ impl<'a> EffectPass<'a> {
     }
 
     /// Paints the effects behind the layer: drop shadows, then outer glows.
+    fn clear_before(&self, i: usize) -> bool {
+        let Some((before, _)) = self.byte_backdrop else { return false };
+        let x = (i64::from(self.big.x0) + (i % self.w) as i64) as i32;
+        let y = (i64::from(self.big.y0) + (i / self.w) as i64) as i32;
+        before.rect.contains(x, y) && before.get(x, y)[3] == 0.0
+    }
+
+    /// Keep only the continuous shadow in the cache. Derive the clear pixels from the
+    /// same (possibly rebased) shape in bounded tiles, independent of cache admission.
+    fn paint_clear_shadow(&self, work: &mut Buffer, m: &mut Map, s: &photocraft_doc::Shadow) {
+        let Some((before, light)) = self.byte_backdrop else { return };
+        let Some(n) = super::paint::byte_shadow_width(s) else { return };
+        let [r, g, b] = rgb(&s.color).map(|v| (255.0 * v).round() / 255.0);
+        let out = self.big.intersect(&before.rect).intersect(&self.maps.rect);
+        let pad = s.size.ceil() as i32 + 2;
+        for tile in out.tiles() {
+            let dst = tile.rect().intersect(&out);
+            let src = dst.inflate(pad).intersect(&self.maps.rect);
+            let mut bytes = None;
+            for y in dst.y0..dst.y1 {
+                for x in dst.x0..dst.x1 {
+                    if before.get(x, y)[3] != 0.0 {
+                        continue;
+                    }
+                    let mask = bytes.get_or_insert_with(|| super::paint::byte_shadow_map(self.maps, src, s, light, n));
+                    let i = (y - self.big.y0) as usize * self.w + (x - self.big.x0) as usize;
+                    m.v[i] = 0.0;
+                    let coverage = mask.v[(y - src.y0) as usize * mask.w + (x - src.x0) as usize];
+                    let alpha = (255.0 * coverage * s.common.opacity).round() / 255.0;
+                    if alpha > 0.0 {
+                        work.px[i] = psblend::composite(s.common.blend, work.px[i], [r, g, b, alpha], 1.0);
+                    }
+                }
+            }
+        }
+    }
+
     fn paint_exterior(&self, work: &mut Buffer, shape: &Map) {
         for (i, e) in self.rev() {
             if let Effect::DropShadow(s) = e {
@@ -469,6 +570,7 @@ impl<'a> EffectPass<'a> {
                     // backdrop), and wholly in a mode that blends with it ([`shadow_see_through`]).
                     knock_out_exterior(&mut m, shape, 1.0 - shadow_see_through(self.layer));
                 }
+                self.paint_clear_shadow(work, &mut m, s);
                 paint_color(work, &m, rgb(&s.color), s.common.blend, s.common.opacity);
             }
         }
@@ -532,7 +634,7 @@ impl<'a> EffectPass<'a> {
         for (i, e) in self.rev() {
             if let Effect::Satin(s) = e {
                 let m = relative_to_shape(self.fx(i, 0), shape);
-                paint_color(lay, &m, rgb(&s.color), s.common.blend, s.common.opacity);
+                self.paint_satin(lay, shape, &m, s);
             }
         }
         for (i, e) in self.rev() {
@@ -549,6 +651,44 @@ impl<'a> EffectPass<'a> {
             if let Effect::InnerShadow(s) = e {
                 let m = relative_to_shape(self.fx(i, 0), shape);
                 paint_color(lay, &m, rgb(&s.color), s.common.blend, s.common.opacity);
+            }
+        }
+    }
+
+    fn paint_satin(&self, lay: &mut Buffer, shape: &Map, m: &Map, satin: &photocraft_doc::Satin) {
+        let color = rgb(&satin.color);
+        let (blend, opacity) = (satin.common.blend, satin.common.opacity);
+        let layer = self.layer;
+        let add = blend == BlendMode::LinearDodge
+            && self.maps.fx_rgb8
+            && layer.blend == BlendMode::Normal
+            && !layer.advanced.blend_interior
+            && layer.fill_opacity == 1.0
+            && layer.opacity == 1.0
+            && !self.relative()
+            && !layer.clipped
+            && !layer.advanced.layer_mask_hides_effects
+            && !layer.advanced.vector_mask_hides_effects
+            && layer.surface().is_some_and(|s| s.format().sample == photocraft_color::SampleType::U8)
+            && layer.vector_mask.as_ref().is_none_or(|m| !m.enabled)
+            && layer
+                .mask
+                .as_ref()
+                .is_none_or(|m| !m.enabled || (m.surface.format() == photocraft_color::PixelFormat::GRAY8 && m.density == 1.0 && m.feather == 0.0));
+        if !add {
+            paint_color(lay, m, color, blend, opacity);
+            return;
+        }
+        for ((p, &a), &coverage) in lay.px.iter_mut().zip(&shape.v).zip(&m.v) {
+            let strength = coverage * opacity;
+            if strength <= 0.0 {
+                continue;
+            }
+            if a == 1.0 && p[3] == 1.0 {
+                let sum = psblend::blend_rgb_fill(blend, [p[0], p[1], p[2]], color, strength);
+                p[..3].copy_from_slice(&sum);
+            } else {
+                *p = psblend::composite(blend, *p, [color[0], color[1], color[2], strength], 1.0);
             }
         }
     }
@@ -714,8 +854,17 @@ impl<'a> EffectPass<'a> {
                 }
             }
         }
-        for ((p, a), c) in work.px.iter_mut().zip(&acc.px).zip(&cover) {
+        for (i, ((p, a), c)) in work.px.iter_mut().zip(&acc.px).zip(&cover).enumerate() {
             if *c <= 0.0 {
+                continue;
+            }
+            if *c < 1.0
+                && p[3] > 0.0
+                && !inside(shape.v[i])
+                && self.clear_before(i)
+                && let FxPaint::Color(color) = &strokes[0].paint
+            {
+                *p = stroke_over_shadow(*p, rgb(color), *c);
                 continue;
             }
             let k = 1.0 - c.min(1.0);
@@ -755,7 +904,16 @@ impl<'a> EffectPass<'a> {
         let mut share = alloc.scalar_filled(self.big, 0.0)?;
         for (i, sh) in share.iter_mut().enumerate() {
             let band = (out_w + 0.5 - d[i]).clamp(0.0, 1.0);
-            let k = if inside(shape.v[i]) { if vector_outline { 0.0 } else { band * outline_share(shape.v[i], lay.px[i][3]) } } else { band };
+            let k = if inside(shape.v[i]) {
+                if vector_outline { 0.0 } else { band * outline_share(shape.v[i], lay.px[i][3]) }
+            } else if self.clear_before(i) {
+                // Measure the outermost interval before clamping. Its endpoint
+                // can retain a byte of coverage, but no pixel beyond it can.
+                let edge = d[i] + 0.5 - out_w;
+                if edge > 1.0 { 0.0 } else { (256.0 - ((510.0 * edge.max(0.0)).round() * 0.5).round()).min(255.0) / 255.0 }
+            } else {
+                band
+            };
             let mut k = k * st.common.opacity;
             if st.common.blend == BlendMode::Dissolve {
                 let (x, y) = (i64::from(big.x0) + (i % w) as i64, i64::from(big.y0) + (i / w) as i64);
@@ -814,6 +972,17 @@ fn outside_field(fields: &StrokeFields, out_w: f32, vector_outline: bool) -> &[f
         (false, false) => fields.dout.as_deref(),
     }
     .unwrap_or_default()
+}
+
+/// On a clear backdrop the lower colour is solely the drop shadow. The
+/// straight-colour interpolation weight is itself rounded to one byte.
+fn stroke_over_shadow(shadow: [f32; 4], stroke: [f32; 3], coverage: f32) -> [f32; 4] {
+    let s = (coverage * 255.0).round();
+    let h = (shadow[3] * 255.0).round();
+    let alpha = (s + (255.0 - s) * h / 255.0).round();
+    let t = (255.0 * s / alpha).round();
+    let mix = |i: usize| ((t * (stroke[i] * 255.0).round() + (255.0 - t) * (shadow[i] * 255.0).round()) / 255.0).round() / 255.0;
+    [mix(0), mix(1), mix(2), alpha / 255.0]
 }
 
 /// The gradient of a Shape Burst stroke, whose positions follow the stroke's outline.

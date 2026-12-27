@@ -8,3 +8,4 @@ mod interrupt_surface;
 mod shape_split_cache;
 mod shape_split_source_budget;
 mod spot_dot_gain;
+mod group_feather;

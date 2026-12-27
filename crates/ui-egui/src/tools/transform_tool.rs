@@ -23,6 +23,7 @@ use crate::PhotocraftApp;
 use crate::state::{FreeTransform, MadeLayer, SessionWarp, Tool};
 
 mod begin;
+mod clip;
 pub(crate) use begin::video_layer_to_convert;
 #[cfg(test)]
 pub(crate) use begin::{SMART_FILTERS_ONE, SMART_FILTERS_PREF, SMART_FILTERS_SEVERAL};
@@ -41,8 +42,10 @@ pub use begin::{
     warps_type,
 };
 pub(crate) use begin::{begin_content_aware, begin_from_controls};
+use clip::ClipSource;
 pub(crate) use commit::{SAVE_FOR_WEB, committing};
 pub use commit::{apply_click, auto_commit, cancel, commit, end_if_left, follow_edits, intercept, is_enabled, on_job_event};
+pub(crate) use draw::preview_doc_id;
 #[cfg(test)]
 pub(crate) use draw::styled_composite;
 pub use draw::{SessionShown, show_in_canvas};
@@ -120,6 +123,8 @@ pub struct OpenPreview {
     pub doc: Arc<Document>,
     pub textures: PreviewTextures,
     pub opacity: f32,
+    /// The moving texture's original document bounds when different from the box's frame.
+    texture_frame: Option<craft::behavior::kurbo::Rect>,
     preparation: preview::Preparation,
     /// The layers stacked over the moving one, drawn over its pixels ([`Above`]).
     above: Option<Above>,
@@ -150,8 +155,16 @@ pub struct OpenPreview {
     /// warp, Free Transform the layer's render with it; leaving or re-entering Warp mode, and
     /// Undo across it, swap them.
     other_texels: Option<OtherTexels>,
+    /// The flat source when the active texture feeds a stored Smart Object warp.
+    unwarped: Option<Box<UnwarpedSource>>,
     /// A box over several layers (#6501): their composite, which `textures` holds.
     several: Option<Several>,
+    /// The moving layer's clipping group (#6700), composited through `styled`.
+    clip: Option<clip::ClipPreview>,
+    /// A lifted selection's source texels for adjustments that can change coverage.
+    lifted_adjustments: Option<Box<preview::LiftedAdjustments>>,
+    /// The document area `textures` cover when it is more than the box's frame.
+    texture_rect: Option<photocraft_geom::Rect>,
 }
 
 /// Whether the open box can draw its moving pixels and the document underneath them.
@@ -171,6 +184,7 @@ impl OpenPreview {
             doc,
             textures,
             opacity: 1.0,
+            texture_frame: None,
             preparation: preview::Preparation::Ready,
             above: None,
             styled: None,
@@ -183,7 +197,11 @@ impl OpenPreview {
             committing: None,
             content_aware: None,
             other_texels: None,
+            unwarped: None,
             several: None,
+            clip: None,
+            lifted_adjustments: None,
+            texture_rect: None,
         }
     }
 }
@@ -225,6 +243,9 @@ impl Several {
             if let Some(l) = d.layer_mut(*id) {
                 l.clipped = false;
             }
+        }
+        for id in ids {
+            preview::preserve_group_masks(live, &mut d, *id, None);
         }
         for (id, surf) in lifted {
             if let Some(s) = d.layer_mut(*id).and_then(|l| l.surface_mut()) {
@@ -268,10 +289,21 @@ fn style_reach(doc: &Document, ids: &[LayerId]) -> i32 {
     reach
 }
 
+/// The placed pixels before the stored warp and the area its mesh maps.
+/// Keep them for mask refreshes without reopening the Smart Object's source.
+struct UnwarpedSource {
+    content: LayerContent,
+    bounds: photocraft_geom::Rect,
+    max_side: usize,
+}
+
 /// The preview texels of the transform mode the session is not in ([`OpenPreview::other_texels`]).
 /// The box each covers is the session's own: its undo steps bring the box with the warp.
 struct OtherTexels {
     texture: PreviewTextures,
+    /// The document area `texture` covers when it is more than the frame.
+    texture_rect: Option<photocraft_geom::Rect>,
+    unwarped: Option<Box<UnwarpedSource>>,
 }
 
 /// Swaps the session's texels with the other mode's, when there are any: the stored warp's edit
@@ -279,6 +311,8 @@ struct OtherTexels {
 fn swap_mode_texels(pv: &mut OpenPreview) {
     if let Some(o) = pv.other_texels.as_mut() {
         std::mem::swap(&mut pv.textures, &mut o.texture);
+        std::mem::swap(&mut pv.texture_rect, &mut o.texture_rect);
+        std::mem::swap(&mut pv.unwarped, &mut o.unwarped);
     }
 }
 

@@ -240,6 +240,7 @@ pub(crate) struct ProgState {
 /// Cached effect state of one layer.
 pub(crate) struct FxEntry {
     pub(crate) doc: DocId,
+    pub(crate) format: (photocraft_color::ColorMode, photocraft_color::SampleType),
     pub(crate) region: Rect,
     pub(crate) shape_key: u64,
     /// Tiles the shape was rendered from (content, mask): damage is their difference.

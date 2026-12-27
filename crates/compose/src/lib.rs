@@ -54,6 +54,7 @@ mod fx_cache;
 mod prefix;
 mod reduced;
 mod render;
+mod rgb8;
 
 pub use composite::{adjustment_quantum, blend_if_active, occludes_below, split_layer_fill, text_gamma};
 #[cfg(test)]
@@ -234,6 +235,8 @@ impl BufferAlloc for FallibleBufferAlloc {
 
 #[cfg(test)]
 mod prefix_tests;
+#[cfg(test)]
+mod rgb8_tests;
 #[cfg(test)]
 mod soft_shape_tests;
 #[cfg(test)]
