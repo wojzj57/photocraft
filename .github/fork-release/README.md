@@ -25,6 +25,8 @@ isolated offline test double exist.
 | `test_github_api.py` | 40 adapter, receipt, streaming, three-checkpoint, publisher-final, parts.txt, persistence, write-boundary and rehearsal tests. |
 | `approval.py` | Pure, offline per-round approval judgement: one `necessary-condition-only` verdict from six trust slots, no socket, CLI, sender, credential or file access. |
 | `test_approval.py` | Offline std-lib-only tests of the approval judgement with synthetic data and a socket test double during execution. |
+| `owner_batch.py` | Isolated LOCAL SIMULATION of the #26 owner-approval / first-batch flow: one fixed owner identity, one human approval per attempt, one explicit create request plus the ordered 29-asset batch, atomic one-time lease and fail-closed rechecks. No socket, CLI, sender, credential or real write. |
+| `test_owner_batch.py` | 42 offline behaviour tests of that simulation with synthetic data; consumes (never weakens) `approval.py` and the real `expected_asset_names` matrix. |
 
 ## Approval module: offline necessary condition only
 
@@ -57,6 +59,62 @@ is installed here.
 
 ```sh
 python -I -S -B -m unittest discover -s .github/fork-release -p "test_approval.py" -v
+```
+
+## Owner approval and first-batch flow: offline simulation only
+
+The #26 decision is that GitHub Actions creates the draft and uploads the
+attachments, the fixed original owner approves by hand, and the owner may both
+initiate and approve. `owner_batch.py` develops and verifies that flow **only
+offline**; the decision itself authorises no real write. It consumes the
+existing `approval.verify_approval` as one `necessary-condition-only` verdict
+(its `scope`, `SCHEMA` and four `REQUIRES` are untouched) and adds the missing
+explicit state machine: an independently fixed `OwnerIdentity` in
+`OwnerPolicy`, a per-attempt `BatchApproval`, an atomic one-time `AttemptLedger`
+lease, and an isolated in-memory `SimulatedLedger` stand-in for the draft.
+
+`ApprovalPreview.display()` is what the human sees and binds before approving:
+repository, version, source (F/Y), run/attempt, inventory, the exact create
+request and its digest, the complete ordered 29 names from
+`fr.expected_asset_names` with each size/sha256, and the H(policy)/H(create)/
+H(source)/H(manifest)/H(batch)/H(preview) summaries. Lite ZIP and its sidecar
+are included; `SHA256SUMS.txt` is last. No draft number is known or invented
+before the create. `record_human_approval` separates the observed *initiator*
+from the *actual approver*: only the frozen official owner identity is accepted
+— there is no general self-review switch that would let another account in,
+even though the owner may initiate and approve the same attempt.
+
+`seal_independent_anchor` accepts ONLY a real `approval.ApprovalVerdict` from
+the first successful review judgement; the writer cannot recompute or replace
+that external anchor. `check_rerun_order` requires a new attempt's approval to
+be strictly later than every settled earlier attempt's approval.
+
+`run_attempt` never writes without that attempt's own approval. It rechecks the
+frozen first-source anchor, the create request, the full ordered manifest and
+the approved batch before every simulated POST, and consumes the one-time lease
+immediately before the first one. The first attempt sends ONE create request;
+after the local 201 it reads back by the **actual** returned ID, verifies
+author/tag/repository/F/marker, then uses the SAME approval for the whole
+ordered batch — no pre-made ID and no second approval. Replaying the same
+attempt adds zero writes. After a partial failure a new attempt needs a NEW
+approval and fills only the missing items of the SAME confirmed draft; it never
+recreates, overwrites or publishes. An unknown/lost create result stops and is
+never resent; a later approved attempt only fills the confirmed draft. Old
+approvals, a changed manifest/target, the wrong person, source drift and no
+approval all stop with zero writes.
+
+**This is a local simulated ledger, not a production guarantee.** Replayable
+pure functions and an in-memory test double do not prove real GitHub comment
+round-trips, protected environments, hidden settings, the writer DAG/output
+anchor, real `WriteAuthorization`/`WriteTransport` behaviour, a real 201 and
+read-back, artifact durability, cloud field availability, token scope,
+cross-attempt persistence or publication. `publish` stays 0; no workflow,
+permission, environment, tag, draft, upload, signature, PR or release was
+created or changed. Nothing here is wired into a workflow or enabled.
+
+```sh
+python -I -S -B -m unittest discover -s .github/fork-release -p "test_owner_batch.py" -v
+python -I -S -B -m unittest discover -s .github/fork-release -p 'test_*.py' -v
 ```
 
 ## Read and write endpoint shapes
