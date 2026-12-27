@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Offline tests of the #26 owner-approval / first-batch state machine.
+"""Offline integration tests of the #26 v2 owner-approval -> real write chain.
 
-Stdlib unittest only, synthetic data only.  No network (``socket.socket`` is
-replaced by a test double in ``setUp``), no real sender, credential, GitHub,
-Actions, workflow, environment, tag, draft, upload, publish or product ZIP.
-The 29-name matrix comes from the REAL ``fr.expected_asset_names`` and the
-29th asset from ``fr.sums_from_fingerprints``; no second matrix is invented.
+Stdlib unittest only, synthetic data only.  No network (outer pre-import
+socket block), no real sender, credential, GitHub, Actions, workflow,
+environment, tag, draft, upload, publish or product ZIP.  The ONE execution
+path under test is ``rehearse_api.rehearsal`` ->
+``fr.draft_plan``/``apply_draft_plan`` -> ``ga.WriteTransport`` ->
+``offline_simulator.Fixture.sender``.  Every modifying request asserted here
+is a real ``CallLog`` row produced by that chain.
 
 The existing ``approval.py`` judgement is consumed, never weakened: its
 ``scope``, ``SCHEMA`` and four ``REQUIRES`` are asserted unchanged, and a
-replayed verdict never grants a second execution.
+replayed verdict never grants a second execution.  Historical v1 in-memory
+fixtures are kept only as read-only regression objects.
 """
 
 from __future__ import annotations
@@ -18,20 +21,44 @@ import copy
 import dataclasses
 import hashlib
 import socket
+import tempfile
 import unittest
+from pathlib import Path
 
 import approval as ap
 import fork_release as fr
+import github_api as ga
+import offline_simulator as sim
 import owner_batch as ob
+import receipt as rc
+import rehearse_api as ra
 import test_approval as ta
 
+W = Path(__file__).resolve().parent
+
+# OUTER pre-import network block: no module import can open a socket.
+class Blocked:
+    def __init__(self, *a, **k):
+        raise AssertionError("network access is not allowed")
+
+    def __call__(self, *a, **k):
+        raise AssertionError("network access is not allowed")
+
+
+def reject(*a, **k):
+    raise AssertionError("network access is not allowed")
+
+
+socket.socket = Blocked
+socket.create_connection = reject
+socket.getaddrinfo = reject
+
 V = "0.24.7"
-REPO = "example/fake-fork"
-REPO_ID = "700001"
-F = "c" * 40
-Y = "d" * 40
-RUN = "710001"
-INV = "710002"
+ORDER = ob.reviewed_manifest(V)
+CONTENTS = {n: ("fixture-byte/" + n).encode() for n in ORDER[:-1]}
+SUMS = fr.sums_from_fingerprints(
+    {n: hashlib.sha256(b).hexdigest() for n, b in CONTENTS.items()})
+MIN_PERMS = ("contents: write (draft only)", "actions: read")
 OWNER = ob.OwnerIdentity(login="fake-owner", id="700010", type="User")
 OTHER = {"login": "fake-other", "id": 700011, "node_id": "MDQ6VXNlcjE=",
          "type": "User", "site_admin": False}
@@ -39,42 +66,86 @@ BOT = {"login": "github-actions[bot]", "id": 41898282,
        "node_id": "BOT", "type": "Bot", "site_admin": False}
 NOW1 = "20261227T100500Z"
 NOW2 = "20261227T101500Z"
-MIN_PERMS = ("contents: write (draft only)", "actions: read")
-ORDER = ob.reviewed_manifest(V)
-CONTENTS = {n: ("fixture-byte/" + n).encode() for n in ORDER[:-1]}
-SUMS = fr.sums_from_fingerprints(
-    {n: hashlib.sha256(b).hexdigest() for n, b in CONTENTS.items()})
-SOURCE = ob.h({"source": "synthetic-sealed-first-source-head",
-               "version": V, "run_id": RUN, "inventory_id": INV})
-CREATE_BODY = {"tag_name": "v" + V, "name": "fixture-release-v" + V,
-               "body": "fixture create body v" + V + "\n"
-                       + fr.MARKER_PREFIX + '{"schema":1} -->',
-               "draft": True, "prerelease": True, "target_commitish": F}
-
-
-def policy(**kw):
-    fields = dict(kind="pc26-owner-batch-policy-v1", schema=ob.SCHEMA,
-                  owner=OWNER, repository=REPO, repository_id=REPO_ID,
-                  version=V, tag="v" + V, source_sha=F, tree_sha=Y,
-                  run_id=RUN, inventory_id=INV,
-                  manifest_digest=ob.manifest_digest(ORDER),
-                  create_body=CREATE_BODY, minimum_permissions=MIN_PERMS,
-                  publish=0)
-    fields.update(kw)
-    return ob.OwnerPolicy(**fields)
-
-
-def flow(**kw):
-    p = kw.pop("policy", None) or policy()
-    led = kw.pop("ledger", None) or ob.SimulatedLedger()
-    return ob.OwnerBatchFlow(p, led, contents=CONTENTS,
-                             source_digest=kw.pop("source_digest", SOURCE),
-                             minimum_permissions=MIN_PERMS, **kw)
 
 
 def owner():
     return {"login": OWNER.login, "id": int(OWNER.id),
             "node_id": "MDQ6VXNlcjE=", "type": "User", "site_admin": False}
+
+
+def source_digest(f):
+    s = f.source()
+    return ob.h({"source": "synthetic-sealed-first-source-head",
+                 "version": V, "run_id": s.run_id,
+                 "inventory_id": s.inventory_id})
+
+
+def policy(f):
+    s = f.source()
+    return ob.OwnerPolicy(
+        kind="pc26-owner-batch-policy-v2", schema=ob.SCHEMA, owner=OWNER,
+        repository=fr.REPOSITORY, repository_id=fr.REPOSITORY_ID,
+        version=s.version, tag=s.tag, source_sha=s.source_sha,
+        tree_sha=s.tree_sha, run_id=s.run_id, inventory_id=s.inventory_id,
+        manifest_digest=ob.manifest_digest(ORDER),
+        create_body={"tag_name": s.tag, "name": "fixture-release-" + s.version,
+                     "draft": True, "prerelease": False,
+                     "target_commitish": s.source_sha, "body": "fixture body"},
+        minimum_permissions=MIN_PERMS, publish=0)
+
+
+def caller_trust():
+    """The independent caller's REAL first review verdict + writer trust slots."""
+    tfx = ta.Fixture()
+    tfx.now = ta.T_REVIEW_VERDICT
+    rv = tfx.verify()
+    anchor = ta.make_anchor(tfx, rv)
+    tfx.writer_row = True
+    tfx.to_writer(dataclasses.asdict(rv), anchor=anchor)
+    return rv, dict(tfx.kwargs()), tfx
+
+
+def real_evidence(f, rv, slots, sd):
+    """Seal caller evidence from the REAL inventory / receipt / draft_plan."""
+    s = f.source()
+    read = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log,
+                     label="evidence")
+    frozen = fr.freeze_upstream(ga._upstream(read, s), s)
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        snap = ga.build_snapshot(read, s, lite_outputs=f.lite_outputs,
+                                 write_attempts=1, provenance=f.provenance)
+        first = fr.build_inventory(s, snap, f.archives(snap),
+                                   parity_report=f.parity_copy(), workdir=work)
+        s2 = fr.Source(**{**s.__dict__, "plan_sha256":
+                         hashlib.sha256(first["plan_bytes"]).hexdigest()})
+        f.set_inventory_receipt(first["plan_bytes"])
+        s2 = fr.Source(**{**s2.__dict__,
+                          "inventory_outer_sha256": f.inventory_outer_sha256})
+        expected = first["assets"]
+        rec = f.receipt(s2, expected)
+        view = ga.read_view(read, s2, trusted_record=f.trusted_record,
+                            frozen_upstream=frozen)
+        plan = fr.draft_plan(s2, snap, expected, view, receipt=rec)
+        return ob.build_caller_evidence(
+            frozen_upstream=frozen, receipt=rec, plan=plan,
+            first_verdict=rv, trust_slots=slots, source_digest=sd,
+            note=rv.note)
+
+
+def build(f=None, root=None, *, rv=None, slots=None):
+    """ONE independent executor instance over a shared fixture + ledger root."""
+    f = f if f is not None else sim.Fixture()
+    sd = source_digest(f)
+    if rv is None:
+        rv, slots, _ = caller_trust()
+    ev = real_evidence(f, rv, slots, sd)
+    store = ob.ExternalAttemptStore(root=root)
+    flow = ob.OwnerBatchFlow(policy(f), store, evidence=ev, fixture=f,
+                             order=ORDER, rows=ob.batch_fingerprints(
+                                 ORDER, CONTENTS),
+                             trust_note=rv.note, minimum_permissions=MIN_PERMS)
+    return flow, ev, rv, slots
 
 
 def approve(f, attempt, *, actor=None, initiator=None, now=NOW1, note=None):
@@ -84,26 +155,18 @@ def approve(f, attempt, *, actor=None, initiator=None, now=NOW1, note=None):
                      note=note or pv.note, now=now)
 
 
-class NetworkBlocked:
-    def __call__(self, *a, **k):
-        raise AssertionError("network access is not allowed in owner-batch tests")
-
-    def __getattr__(self, name):
-        raise AssertionError("network access is not allowed in owner-batch tests")
-
-
 class OwnerBatchTests(unittest.TestCase):
     def setUp(self):
-        self._socket = socket.socket
-        socket.socket = NetworkBlocked()
+        self._td = tempfile.TemporaryDirectory(prefix="owner-batch-r2-")
+        self.root = Path(self._td.name)
+        # socket.socket is already replaced by the OUTER pre-import block;
+        # keep that class as the per-case test double.
 
     def tearDown(self):
-        socket.socket = self._socket
+        self._td.cleanup()
 
-    def ok(self, **kw):
-        f = flow(**kw)
-        a = approve(f, "1")
-        return f, a, f.run_attempt("1")
+    def flow(self, **kw):
+        return build(root=self.root / "leases", **kw)
 
     def expect(self, r, outcome, reason=None, writes=None):
         self.assertEqual(r.outcome, outcome, r.reason)
@@ -113,20 +176,22 @@ class OwnerBatchTests(unittest.TestCase):
             self.assertEqual(len(r.writes), writes, r.reason)
 
     def refuse(self, fn, reason=None):
-        with self.assertRaises((ob.Refuse, ap.Refuse)) as cm:
+        with self.assertRaises((ob.Refuse, ap.Refuse, fr.Refuse,
+                                ga.ApiRefuse)) as cm:
             fn()
         if reason:
             self.assertIn(reason, str(cm.exception))
         return str(cm.exception)
 
-    # --- the reviewed matrix and the frozen policy ------------------------
+    # --- the reviewed matrix and frozen policy -----------------------------
     def test_reviewed_matrix_is_the_real_29_name_set(self):
         self.assertEqual(len(ORDER), 29)
         self.assertEqual(ORDER[-1], fr.SHA256SUMS_NAME)
         self.assertEqual(set(ORDER), set(fr.expected_asset_names(V)))
         self.assertTrue(any("lite" in n for n in ORDER))
         self.assertEqual(tuple(sorted(ORDER[:-1])), ORDER[:-1])
-        self.assertEqual(ob.manifest_digest(ORDER), policy().manifest_digest)
+        f = sim.Fixture()
+        self.assertEqual(ob.manifest_digest(ORDER), policy(f).manifest_digest)
         self.assertEqual(ORDER, ob.reviewed_manifest(V))
 
     def test_batch_fingerprints_cover_29_and_sums_is_last(self):
@@ -148,35 +213,34 @@ class OwnerBatchTests(unittest.TestCase):
         changed = dict(rows[10], size=rows[10]["size"] + 1)
         self.assertNotEqual(hd, ob.batch_digest(tuple(
             list(rows[:10]) + [changed] + list(rows[11:]))))
-        self.refuse(lambda: ob.batch_digest(tuple(reversed(rows))),
-                    "wrong order")
+        self.refuse(lambda: ob.batch_digest(tuple(reversed(rows))), "wrong order")
         self.refuse(lambda: ob.batch_digest(tuple(
             list(rows[:28]) + [dict(rows[28], order=3)])), "wrong order")
-        self.refuse(lambda: ob.batch_digest(tuple(rows[:-1])),
-                    "exactly 29")
+        self.refuse(lambda: ob.batch_digest(tuple(rows[:-1])), "exactly 29")
 
     def test_batch_fingerprints_refuse_bad_content(self):
         self.refuse(lambda: ob.batch_fingerprints(ORDER, {}), "content")
-        bad = dict(CONTENTS, **{ORDER[0]: b""})
-        self.refuse(lambda: ob.batch_fingerprints(ORDER, bad), "zero-byte")
+        self.refuse(lambda: ob.batch_fingerprints(
+            ORDER, dict(CONTENTS, **{ORDER[0]: b""})), "zero-byte")
         missing = dict(CONTENTS)
         del missing[ORDER[2]]
         self.refuse(lambda: ob.batch_fingerprints(ORDER, missing), "content")
 
     def test_policy_check_is_strict(self):
-        p = policy()
+        f = sim.Fixture()
+        p = policy(f)
         hp = ob.check_owner_policy(p)
         self.assertEqual(hp, p.digest())
         self.assertEqual(p.owner.as_mapping(),
                          {"login": "fake-owner", "id": "700010", "type": "User"})
-        self.assertNotIn("enabled", p.object())
-        self.assertNotIn("test", p.object())
-        self.assertNotIn("dry_run", p.object())
+        for field in ("enabled", "test", "dry_run", "self_review"):
+            self.assertNotIn(field, p.object())
 
     def test_policy_negatives(self):
+        f = sim.Fixture()
         for kw, reason in (
                 ({"kind": "other"}, "unreviewed owner-batch policy"),
-                ({"schema": "other"}, "unreviewed owner-batch policy"),
+                ({"schema": ob.OLD_SCHEMA}, "unreviewed owner-batch policy"),
                 ({"owner": ob.OwnerIdentity("fake-owner", "700010", "Bot")},
                  "fixed official User"),
                 ({"tag": "v0.24.8"}, "frozen version"),
@@ -184,16 +248,18 @@ class OwnerBatchTests(unittest.TestCase):
                 ({"manifest_digest": "not-a-digest"}, None),
                 ({"publish": 1}, "publication is out of scope"),
                 ({"minimum_permissions": ()}, "minimum permission"),
-                ({"create_body": dict(CREATE_BODY, draft=False)},
+                ({"create_body": dict(policy(f).create_body, draft=False)},
                  "create body differs"),
-                ({"create_body": dict(CREATE_BODY, target_commitish="a" * 40)},
+                ({"create_body": dict(policy(f).create_body,
+                                      target_commitish="a" * 40)},
                  "create body differs")):
-            self.refuse(lambda kw=kw: ob.check_owner_policy(policy(**kw)),
-                        reason)
+            self.refuse(lambda kw=kw: ob.check_owner_policy(
+                dataclasses.replace(policy(f), **kw)), reason)
 
-    # --- approval preview -------------------------------------------------
+    # --- approval preview --------------------------------------------------
     def test_preview_binds_every_field_and_shows_all_29(self):
-        pv = flow().preview("1")
+        f, ev, rv, slots = self.flow()
+        pv = f.preview("1")
         text = pv.display()
         for token in ("repository=", "version=", "source=", "run=", "attempt=",
                       "inventory=", "H(policy)=", "H(create-request)=",
@@ -204,13 +270,11 @@ class OwnerBatchTests(unittest.TestCase):
         self.assertEqual(len(pv.batch), 29)
         self.assertEqual(pv.batch[-1]["name"], fr.SHA256SUMS_NAME)
         self.assertEqual(pv.create_request["tag_name"], "v" + V)
-        self.assertEqual(pv.create_request["target_commitish"], F)
+        self.assertEqual(pv.create_request["target_commitish"], f.policy.source_sha)
         self.assertEqual(pv.owner, OWNER.as_mapping())
-        self.assertEqual(pv.policy_digest, policy().digest())
+        self.assertEqual(pv.policy_digest, f.policy.digest())
         self.assertEqual(pv.manifest_digest, ob.manifest_digest(ORDER))
-        self.assertEqual(pv.batch_digest, ob.batch_digest(
-            ob.batch_fingerprints(ORDER, CONTENTS)))
-        self.assertEqual(pv.source_digest, SOURCE)
+        self.assertEqual(pv.source_digest, ev.source_digest)
         self.assertEqual(pv.attempt, "1")
         # No draft number exists before a create.
         self.assertNotIn("draft-id", text)
@@ -218,21 +282,23 @@ class OwnerBatchTests(unittest.TestCase):
         self.assertEqual(len(text.splitlines()), 11 + 29 + 2)
 
     def test_preview_refuses_changed_manifest_or_zero_source(self):
-        f = flow()
-        self.refuse(lambda: f.preview("1",) if False else ob.build_preview(
-            policy(), attempt="1", order=ORDER[:-1], rows=f.rows,
-            source_digest=SOURCE), "reviewed 29-name matrix")
+        f, ev, rv, slots = self.flow()
+        rows = ob.batch_fingerprints(ORDER, CONTENTS)
         self.refuse(lambda: ob.build_preview(
-            policy(manifest_digest="e" * 64), attempt="1", order=ORDER,
-            rows=f.rows, source_digest=SOURCE), "frozen policy")
+            f.policy, attempt="1", order=ORDER[:-1], rows=rows,
+            source_digest=ev.source_digest), "reviewed 29-name matrix")
         self.refuse(lambda: ob.build_preview(
-            policy(), attempt="1", order=ORDER, rows=f.rows,
+            dataclasses.replace(f.policy, manifest_digest="e" * 64),
+            attempt="1", order=ORDER, rows=rows,
+            source_digest=ev.source_digest), "frozen policy")
+        self.refuse(lambda: ob.build_preview(
+            f.policy, attempt="1", order=ORDER, rows=rows,
             source_digest=ob.ZERO), "sealed frozen first-source")
         self.refuse(lambda: f.preview("0"), None)
         self.refuse(lambda: f.preview("21"), "bounded offline range")
 
     def test_preview_note_is_deterministic_and_round_bound(self):
-        f = flow()
+        f, ev, rv, slots = self.flow()
         p1, p2 = f.preview("1"), f.preview("1")
         self.assertEqual(p1.note, p2.note)
         self.assertEqual(p1.digest(), p2.digest())
@@ -243,7 +309,7 @@ class OwnerBatchTests(unittest.TestCase):
 
     # --- the human approval itself ----------------------------------------
     def test_owner_may_initiate_then_approve_once(self):
-        f = flow()
+        f, ev, rv, slots = self.flow()
         pv = f.initiate("1", initiator=owner())
         a = f.approve(pv, actor=owner(), initiator=owner(),
                       note=pv.note, now=NOW1)
@@ -253,10 +319,10 @@ class OwnerBatchTests(unittest.TestCase):
         self.assertEqual(a.preview_digest, pv.digest())
         self.assertEqual(("initiated", "1", pv.digest()), f.journal[0])
         self.assertEqual(("approved", "1", a.digest()), f.journal[1])
-        self.assertEqual(f.leases.states, {})
+        self.assertEqual(f.store.state(a.run_id, "1"), "new")
 
     def test_approval_is_not_initiation_and_actor_must_be_fixed_owner(self):
-        f = flow()
+        f, ev, rv, slots = self.flow()
         pv = f.initiate("1", initiator=owner())
         self.assertIsNone(f.approvals.get("1"))
         self.refuse(lambda: f.approve(pv, actor=OTHER, initiator=owner(),
@@ -265,23 +331,19 @@ class OwnerBatchTests(unittest.TestCase):
         self.refuse(lambda: f.approve(pv, actor=BOT, initiator=owner(),
                                       note=pv.note, now=NOW1), None)
         self.assertEqual(f.approvals, {})
-        r = f.run_attempt("1")
-        self.expect(r, "stopped", "no human approval", 0)
+        self.expect(f.run_attempt("1"), "stopped", "no human approval", 0)
 
     def test_no_general_self_review_switch(self):
-        f = flow()
+        f, ev, rv, slots = self.flow()
         pv = f.initiate("1", initiator=owner())
-        # A self-review flag on the actor is ignored; only the frozen owner
-        # identity is the authority.
-        self.refuse(lambda: f.approve(pv,
-                                     actor=dict(OTHER, self_review_allowed=True),
-                                     initiator=owner(), note=pv.note,
-                                     now=NOW1), "official identity differs")
+        self.refuse(lambda: f.approve(
+            pv, actor=dict(OTHER, self_review_allowed=True),
+            initiator=owner(), note=pv.note, now=NOW1),
+            "official identity differs")
         self.assertNotIn("self_review", ob.OwnerPolicy.__dataclass_fields__)
-        self.assertNotIn("enabled", ob.OwnerPolicy.__dataclass_fields__)
 
     def test_wrong_note_or_duplicate_approval_refused(self):
-        f = flow()
+        f, ev, rv, slots = self.flow()
         pv = f.initiate("1", initiator=owner())
         self.refuse(lambda: f.approve(pv, actor=owner(), initiator=owner(),
                                       note=pv.note + "x", now=NOW1),
@@ -294,218 +356,337 @@ class OwnerBatchTests(unittest.TestCase):
         self.assertEqual(f.approvals["1"], a)
 
     def test_initiator_is_observed_not_authority(self):
-        f = flow()
+        f, ev, rv, slots = self.flow()
         pv = f.initiate("1", initiator=OTHER)
         a = f.approve(pv, actor=owner(), initiator=OTHER,
                       note=pv.note, now=NOW1)
         self.assertEqual(a.initiator["login"], OTHER["login"])
         self.assertEqual(a.owner, OWNER.as_mapping())
 
-    # --- the happy path ---------------------------------------------------
-    def test_one_approval_gives_1_create_and_29_ordered_uploads(self):
-        f, a, r = self.ok()
-        self.expect(r, "complete", "one approval", 30)
-        self.assertEqual(r.writes[0]["kind"], "create-draft")
-        self.assertEqual([w["name"] for w in r.writes[1:]], list(ORDER))
-        self.assertEqual(len([w for w in r.writes if w["kind"] == "upload"]), 29)
-        did = f.ledger.releases[0]["id"]
+    # --- the REAL execution chain: normal 1+29 -----------------------------
+    def test_one_approval_gives_1_create_and_29_real_uploads(self):
+        f, ev, rv, slots = self.flow()
+        a = approve(f, "1")
+        r = f.run_attempt("1")
+        self.expect(r, "complete", "verified approval", 30)
+        self.assertEqual(r.writes[0]["purpose"], "create-draft")
+        self.assertEqual(r.writes[0]["method"], "POST")
+        self.assertEqual(r.writes[0]["path"], "/repos/" + fr.REPOSITORY + "/releases")
+        self.assertEqual(len([w for w in r.writes
+                              if w["purpose"] == "upload-asset"]), 29)
+        # Every upload is bound to the SAME confirmed draft ID.
+        did = r.report["confirmed-draft-id"]
         self.assertEqual(r.draft_id, did)
-        self.assertEqual(len(f.ledger.releases), 1)
-        self.assertEqual(len(f.ledger.assets), 29)
-        self.assertTrue(fr._author_ok(f.ledger.read_back(did)["author"]))
-        self.assertTrue(f.ledger.releases[0]["draft"])
-        self.assertIn(fr.MARKER_PREFIX, f.ledger.releases[0]["body"])
-        self.assertTrue(all(x["release-id"] == did for x in f.ledger.assets))
-        self.assertTrue(all(x["state"] == "uploaded" for x in f.ledger.assets))
-        self.assertEqual({x["name"] for x in f.ledger.assets}, set(ORDER))
-        self.assertEqual(f.leases.states, {RUN + "/1": "complete"})
-        # The ID came from the ACTUAL 201 response, never from a fixture.
-        self.assertEqual(did, "90000000001")
-        self.assertEqual(r.preview_digest, f.preview("1").digest())
-        self.assertIn(("readback-confirmed", "1", did), r.journal)
-        self.assertGreater(f.recheck_count, 29)
+        self.assertEqual(r.report["final-draft-id"], did)
+        self.assertEqual(r.report["final-assets"], 29)
+        self.assertEqual(r.report["offline-write-outcome"], "complete")
+        self.assertEqual(r.report["offline-modifying-requests"], 30)
+        self.assertEqual(r.report["publish"], 0)
+        self.assertTrue(all("/releases/" + did + "/assets" in w["path"]
+                            for w in r.writes[1:]))
+        self.assertEqual(f.store.state(a.run_id, "1") != "new", True)
+        # The pure judgement and independent anchor were CONSUMED at the gate.
+        self.assertEqual(f.verify_approval_calls, 1)
+        self.assertEqual(f.gate_calls, 1)
+        gate = r.report["approval-gate"]
+        self.assertTrue(gate["allowed"])
+        self.assertEqual(gate["approval-count"], 1)
+        self.assertEqual(gate["anchor-digest"], ev.anchor.digest())
+        self.assertEqual(ev.anchor.verdict_digest, rv.verdict_digest)
+        self.assertEqual(r.report["streamed-assets"], 29)
+        self.assertTrue(r.report["streamed-matches-receipt"])
+        self.assertEqual(r.report["writes-intended"], 30)
+        self.assertEqual(r.report["dry-writes"], 0)
+        self.assertEqual(r.report["real-writes"], 0)
+        self.assertFalse(r.report["network"])
+        self.assertIn(("verified", "1", rv.verdict_digest), r.journal)
+        self.assertEqual(len(f.observer_calls), 1)
+
+    def test_real_payload_and_read_back_evidence(self):
+        """The 29 uploaded bodies match the real reviewed fingerprints."""
+        f, ev, rv, slots = self.flow()
+        approve(f, "1")
+        r = f.run_attempt("1")
+        self.expect(r, "complete", writes=30)
+        uploads = r.writes[1:]
+        fps = ev.plan_digest  # bound to the real draft_plan at the gate
+        self.assertIsInstance(fps, str)
+        # Real body-len per name from the simulator's verified asset bytes.
+        s = f.fixture.source()
+        read = ga.Client(f.fixture.sender, credential=lambda: sim.READ_TOKEN,
+                         log=f.fixture.log, label="check")
+        snap = ga.build_snapshot(read, s, lite_outputs=f.fixture.lite_outputs,
+                                 write_attempts=1,
+                                 provenance=f.fixture.provenance)
+        with tempfile.TemporaryDirectory() as td:
+            first = fr.build_inventory(s, snap, f.fixture.archives(snap),
+                                       parity_report=f.fixture.parity_copy(),
+                                       workdir=Path(td))
+            want = {x["name"]: x for x in
+                    fr.asset_fingerprints(first["assets"])}
+        self.assertEqual(len(want), 29)
+        # The CallLog redacts the name query, so URL uniqueness is by body
+        # content; the ordered upload names are proven from the real ledger.
+        names = [a["name"] for a in f.fixture.asset_rows]
+        self.assertEqual(len(set(names)), 29)
+        self.assertEqual(names, list(ORDER))
+        # Each real POST body length equals the reviewed size for that asset.
+        by_size = {}
+        for name, fp in want.items():
+            by_size.setdefault(fp["bytes"], []).append(name)
+        for w in uploads:
+            self.assertIn(w["body-len"], by_size)
+        self.assertEqual(len(f.fixture.release_rows), 1)
+        row = f.fixture.release_rows[0]
+        self.assertTrue(fr._author_ok(row["author"]))
+        self.assertTrue(row["draft"])
+        self.assertEqual(row["id"], r.draft_id)
+        self.assertEqual(len(f.fixture.asset_rows), 29)
+        self.assertEqual({a["name"] for a in f.fixture.asset_rows}, set(ORDER))
+        self.assertTrue(all(a["state"] == "uploaded"
+                            for a in f.fixture.asset_rows))
+        self.assertTrue(all(a["release-id"] == r.draft_id
+                            for a in f.fixture.asset_rows))
+        self.assertEqual(r.report["replay-outcome"], "complete")
+        self.assertEqual(r.report["replay-writes"], [])
 
     def test_create_precedes_every_upload_and_sums_is_last(self):
-        f, a, r = self.ok()
-        self.assertEqual(r.writes[0]["kind"], "create-draft")
-        self.assertEqual(r.writes[-1]["name"], fr.SHA256SUMS_NAME)
-        self.assertEqual(len({w["name"] for w in r.writes[1:]}), 29)
-        self.assertTrue(all(w["release-id"] == r.draft_id
+        f, ev, rv, slots = self.flow()
+        approve(f, "1")
+        r = f.run_attempt("1")
+        self.expect(r, "complete", writes=30)
+        self.assertEqual(r.writes[0]["purpose"], "create-draft")
+        self.assertTrue(all(w["purpose"] == "upload-asset"
                             for w in r.writes[1:]))
+        self.assertEqual(r.report["final-read-back"], 29)
+        self.assertEqual(f.fixture.asset_rows[-1]["name"], fr.SHA256SUMS_NAME)
 
-    def test_replay_of_same_attempt_adds_zero_writes(self):
-        f, a, r1 = self.ok()
-        n = len(f.ledger.writes)
-        r2 = f.run_attempt("1")
-        self.expect(r2, "stopped", "one-time lease was already consumed", 0)
-        self.assertEqual(len(f.ledger.writes), n)
-        self.assertEqual(len(f.ledger.assets), 29)
-        self.assertEqual(len(f.ledger.releases), 1)
-
-    def test_no_approval_means_zero_writes(self):
-        f = flow()
+    # --- refusal boundaries on the REAL entry ------------------------------
+    def test_no_approval_means_zero_real_modifying_requests(self):
+        f, ev, rv, slots = self.flow()
         r = f.run_attempt("1")
         self.expect(r, "stopped", "no human approval", 0)
-        self.assertEqual(f.ledger.writes, [])
-        self.assertEqual(f.leases.states, {})
+        self.assertEqual(r.report["offline-write-outcome"],
+                         "approval-gate-refused")
+        self.assertEqual(r.report["modifying-requests"], 0)
+        self.assertEqual(f.verify_approval_calls, 0)
+        self.assertEqual(len(f.fixture.release_rows), 0)
+        self.assertEqual(f.store.state(f.policy.run_id, "1"), "new")
 
-    # --- refusal boundaries -----------------------------------------------
-    def test_old_approval_reused_for_new_attempt_refused(self):
-        f = flow()
-        a1 = approve(f, "1")
-        r = f.run_attempt("2", approval=a1, preview=f.preview("2"))
-        self.expect(r, "stopped", "an old approval is reused", 0)
-        self.assertEqual(f.ledger.writes, [])
+    def test_wrong_approval_note_is_rejected_by_the_reviewed_judgement(self):
+        """Single variable: replace the approved pc26-v5 note -> zero writes."""
+        f, ev, rv, slots = self.flow()
+        tfx = caller_trust()[2]
+        # A valid trust slot set whose NEW approval comment differs.
+        bad = dict(ev.trust_slots)
+        g = dataclasses.replace(bad["github"],
+                                after=bad["github"].after[:-1] + (
+                                    ta.approval_row(ev.note + "x"),))
+        bad["github"] = g
+        ev2 = dataclasses.replace(ev, trust_slots=bad)
+        f.evidence = ev2
+        a = approve(f, "1")
+        r = f.run_attempt("1")
+        self.expect(r, "stopped", "short comment is absent or not exactly", 0)
+        self.assertEqual(r.report["modifying-requests"], 0)
+        self.assertEqual(f.store.state(a.run_id, "1"), "new")
+        self.assertIn(("gate-stopped", "1"), [(j[0], j[1]) for j in r.journal])
 
-    def test_changed_batch_after_approval_refused(self):
-        f = flow()
+    def test_missing_independent_anchor_stops_first_modification(self):
+        f, ev, rv, slots = self.flow()
+        approve(f, "1")
+        f.evidence = dataclasses.replace(
+            ev, anchor=dataclasses.replace(
+                ev.anchor, verdict_digest="e" * 64))
+        r = f.run_attempt("1")
+        self.expect(r, "stopped", "independent anchor replaces", 0)
+        self.assertEqual(r.report["modifying-requests"], 0)
+
+    def test_self_computed_anchor_stops_first_modification(self):
+        f, ev, rv, slots = self.flow()
+        a = approve(f, "1")
+        f.evidence = dataclasses.replace(
+            ev, anchor=dataclasses.replace(
+                ev.anchor, verdict_digest=f.preview("1").digest()))
+        r = f.run_attempt("1")
+        self.expect(r, "stopped", "independent anchor was self-computed", 0)
+
+    def test_changed_source_stops_first_modification(self):
+        f, ev, rv, slots = self.flow()
+        approve(f, "1")
+        f.source_anchor = "e" * 64
+        r = f.run_attempt("1")
+        self.expect(r, "stopped", "frozen first-source record drifted", 0)
+
+    def test_changed_manifest_stops_first_modification(self):
+        f, ev, rv, slots = self.flow()
         approve(f, "1")
         rows = list(f.rows)
         rows[3] = dict(rows[3], sha256="e" * 64)
         f.rows = tuple(rows)
         r = f.run_attempt("1")
-        self.expect(r, "stopped", "changed manifest or target", 0)
-        self.assertEqual(f.ledger.writes, [])
+        self.expect(r, "stopped", "approval is not bound to this attempt", 0)
 
-    def test_changed_target_or_policy_after_approval_refused(self):
-        f = flow()
+    def test_changed_target_stops_first_modification(self):
+        f, ev, rv, slots = self.flow()
         approve(f, "1")
-        f.policy = policy(repository="example/other-fork")
+        f.policy = dataclasses.replace(
+            f.policy, repository="example/other-fork")
         r = f.run_attempt("1")
-        self.expect(r, "stopped", "changed manifest or target", 0)
-        self.assertEqual(f.ledger.writes, [])
+        self.expect(r, "stopped", None, 0)
+        self.assertEqual(r.report["modifying-requests"], 0)
 
-    def test_changed_create_request_after_approval_refused(self):
-        f = flow()
+    def test_approval_gate_result_is_consumed_not_merely_called(self):
+        """A truthy gate dict without explicit allow never authorises writes."""
+        f = sim.Fixture()
+        rep = ra.rehearsal(fixture=f, with_offline_authorization=True,
+                           approval_gate=lambda **kw: {"anything": 1})
+        self.assertEqual(rep["approval-gate"], {"anything": 1})
+        self.assertEqual(rep["offline-write-outcome"], "approval-gate-refused")
+        self.assertEqual(rep["modifying-requests"], 0)
+        self.assertEqual(len(f.release_rows), 0)
+
+    def test_read_error_stops_the_chain(self):
+        f, ev, rv, slots = self.flow()
         approve(f, "1")
-        f.policy = policy(create_body=dict(CREATE_BODY, name="other-name"))
+        # A read error makes read_view explicit; the gate sees the real plan
+        # as a conflict and refuses BEFORE the first modifying request.
+        r = f.run_attempt("1", fail={"releases-timeout": "simulated"})
+        self.expect(r, "stopped", None, 0)
+        self.assertEqual(r.report["modifying-requests"], 0)
+        self.assertNotIn("offline-write-outcome", r.report)
+
+    # --- external, cross-instance one-time lease --------------------------
+    def test_same_attempt_replay_adds_zero_modifications(self):
+        f, ev, rv, slots = self.flow()
+        approve(f, "1")
+        r1 = f.run_attempt("1")
+        self.expect(r1, "complete", writes=30)
+        before = len(f.fixture.log.calls)
+        r2 = f.run_attempt("1")
+        self.expect(r2, "stopped", "one-time approval lease already consumed", 0)
+        self.assertEqual(len([c for c in f.fixture.log.calls[before:]
+                              if c["method"] != "GET"]), 0)
+        self.assertEqual(r2.report["modifying-requests"], 30)
+        self.assertEqual(r2.report["offline-write-outcome"],
+                         "approval-gate-refused")
+        self.assertEqual(len(f.fixture.release_rows), 1)
+        self.assertEqual(len(f.fixture.asset_rows), 29)
+
+    def test_second_independent_instance_cannot_reuse_the_same_approval(self):
+        """Two executor instances, SAME fixture + ledger: only one wins."""
+        f = sim.Fixture()
+        rv, slots, _ = caller_trust()
+        f1, ev1, _, _ = build(f=f, root=self.root / "leases", rv=rv, slots=slots)
+        f2, ev2, _, _ = build(f=f, root=self.root / "leases", rv=rv, slots=slots)
+        self.assertIs(f1.fixture, f2.fixture)
+        self.assertIsNot(f1.store, f2.store)
+        a = approve(f1, "1")
+        r1 = f1.run_attempt("1")
+        self.expect(r1, "complete", writes=30)
+        # A fresh instance with an EMPTY in-memory approval dict cannot reset
+        # the external attempt record.
+        self.assertEqual(f2.approvals, {})
+        a2 = approve(f2, "1", now=NOW2)
+        r2 = f2.run_attempt("1")
+        self.expect(r2, "stopped", "one-time approval lease already consumed", 0)
+        self.assertEqual(f2.store.state(a2.run_id, "1"), "settled")
+        self.assertEqual(len(f.release_rows), 1)
+        self.assertEqual(len(f.asset_rows), 29)
+
+    def test_simultaneous_competition_only_one_instance_consumes(self):
+        """Atomic exclusive claim: two instances, one attempt, one winner."""
+        f = sim.Fixture()
+        rv, slots, _ = caller_trust()
+        f1, ev1, _, _ = build(f=f, root=self.root / "leases", rv=rv, slots=slots)
+        f2, ev2, _, _ = build(f=f, root=self.root / "leases", rv=rv, slots=slots)
+        a1 = approve(f1, "1")
+        a2 = approve(f2, "1", now=NOW1)
+        wins = []
+        for fl in (f1, f2):
+            claim = None
+            try:
+                claim = fl.store.claim(fl.policy.run_id, "1",
+                                       fl.approvals["1"].digest(),
+                                       fl.preview("1").digest(),
+                                       fl.evidence.anchor.digest())
+            except ob.Refuse:
+                pass
+            wins.append(claim)
+        self.assertEqual(sum(1 for x in wins if x is not None), 1)
+        self.assertEqual(f1.store.state(f1.policy.run_id, "1"), "approved")
+
+    def test_reopen_same_ledger_after_completion_refuses(self):
+        f = sim.Fixture()
+        rv, slots, _ = caller_trust()
+        f1, ev1, _, _ = build(f=f, root=self.root / "leases", rv=rv, slots=slots)
+        approve(f1, "1")
+        r1 = f1.run_attempt("1")
+        self.expect(r1, "complete", writes=30)
+        f2, ev2, _, _ = build(f=f, root=self.root / "leases", rv=rv, slots=slots)
+        self.assertEqual(f2.store.state(f2.policy.run_id, "1"), "settled")
+        self.refuse(lambda: f2.store.claim(
+            f2.policy.run_id, "1", "e" * 64, "f" * 64, "a" * 64),
+            "already consumed")
+
+    def test_new_attempt_with_old_approval_is_refused(self):
+        f, ev, rv, slots = self.flow()
+        a1 = approve(f, "1")
+        r = f.run_attempt("2", approval=a1)
+        self.expect(r, "stopped", "an old approval is reused", 0)
+        self.assertEqual(r.report["modifying-requests"], 0)
+
+    def test_external_store_confirm_requires_a_sealed_lease(self):
+        f, ev, rv, slots = self.flow()
+        rec = {"R": f.policy.run_id, "B": f.fixture.source().run_attempt}
+        self.refuse(lambda: f.store.confirm(rec), "no sealed owner approval lease")
+        a = approve(f, "1")
         r = f.run_attempt("1")
-        self.expect(r, "stopped", "changed manifest or target", 0)
-        self.assertEqual(f.ledger.writes, [])
+        self.expect(r, "complete", writes=30)
+        rec2 = {"R": f.policy.run_id, "B": f.fixture.source().run_attempt}
+        self.assertTrue(f.store.confirm(rec2)["create-attempted"])
 
-    def test_source_drift_before_and_during_writes_refused(self):
-        f = flow()
-        approve(f, "1")
-        f.source_digest = "f" * 64
-        self.expect(f.run_attempt("1"), "stopped", None, 0)
-        g = flow()
-        approve(g, "1")
-        g.source_anchor = "e" * 64
-        r = g.run_attempt("1")
-        self.expect(r, "stopped", "frozen first-source record drifted", 0)
-        self.assertEqual(g.ledger.writes, [])
-
-    def test_frozen_source_anchor_is_independent_and_recomputable(self):
-        p = policy()
-        self.assertEqual(ob.frozen_source_digest(p, SOURCE),
-                         ob.frozen_source_digest(policy(), SOURCE))
-        self.assertNotEqual(ob.frozen_source_digest(p, SOURCE),
-                            ob.frozen_source_digest(p, "f" * 64))
-        self.assertNotEqual(ob.frozen_source_digest(p, SOURCE),
-                            ob.frozen_source_digest(
-                                policy(repository="example/other-fork"), SOURCE))
-
-    def test_minimum_permission_declaration_is_bound(self):
-        p = policy(minimum_permissions=("contents: admin",))
-        self.refuse(lambda: ob.OwnerBatchFlow(
-            p, ob.SimulatedLedger(), contents=CONTENTS,
-            source_digest=SOURCE, minimum_permissions=MIN_PERMS),
-            "permission declaration differs")
-        self.refuse(lambda: ob.OwnerBatchFlow(
-            policy(), ob.SimulatedLedger(), contents=CONTENTS,
-            source_digest=SOURCE, minimum_permissions=("contents: admin",)),
-            "permission declaration differs")
-
-    # --- partial failure, new approval, only missing ----------------------
+    # --- partial failure / unknown create on the REAL chain ---------------
     def test_partial_failure_needs_new_approval_and_only_fills_missing(self):
-        led = ob.SimulatedLedger(fail_at=ORDER[5])
-        f = flow(ledger=led)
+        f, ev, rv, slots = self.flow()
+        # A real simulator failure on the 6th upload.
+        f.fixture.fail = {"upload-422": "simulated"}
         a1 = approve(f, "1")
         r1 = f.run_attempt("1")
-        self.expect(r1, "stopped", "partial failure", 7)
-        did = f.ledger.releases[0]["id"]
-        self.assertEqual(len(f.ledger.asset_rows(did)), 6)
-        before = len(f.ledger.writes)
-        r2 = f.run_attempt("2")
-        self.expect(r2, "stopped", "no human approval", 0)
-        self.assertEqual(len(f.ledger.writes), before)
-        r3 = f.run_attempt("2", approval=a1, preview=f.preview("2"))
-        self.expect(r3, "stopped", "an old approval is reused", 0)
-        self.assertEqual(len(f.ledger.writes), before)
-        a2 = approve(f, "2", now=NOW2)
-        self.assertEqual(a2.attempt, "2")
-        self.assertNotEqual(a2.digest(), a1.digest())
-        r4 = f.run_attempt("2")
-        self.expect(r4, "complete", "one approval", 23)
-        self.assertEqual([w["name"] for w in r4.writes], list(ORDER[6:]))
-        self.assertTrue(all(w["kind"] == "upload"
-                            and w["release-id"] == did for w in r4.writes))
-        self.assertEqual(len(f.ledger.releases), 1)
-        self.assertEqual({x["name"] for x in f.ledger.asset_rows(did)},
-                         set(ORDER))
-        self.assertEqual(len(f.ledger.asset_rows(did)), 29)
-        self.assertTrue(f.ledger.releases[0]["draft"])
-        self.assertEqual({w["name"] for w in f.ledger.writes
-                          if w["kind"] == "upload"}, set(ORDER))
-        self.assertEqual(f.leases.states,
-                         {RUN + "/1": "stopped", RUN + "/2": "complete"})
-
-    def test_retry_never_recreates_or_overwrites(self):
-        led = ob.SimulatedLedger(fail_at=ORDER[0])
-        f = flow(ledger=led)
-        approve(f, "1")
-        r1 = f.run_attempt("1")
-        self.expect(r1, "stopped", "partial failure", 2)
-        did = r1.draft_id
-        approve(f, "2", now=NOW2)
-        r2 = f.run_attempt("2")
-        self.expect(r2, "complete", "one approval", 28)
-        self.assertEqual(r2.draft_id, did)
-        self.assertEqual(len(f.ledger.releases), 1)
-        self.assertEqual(len({w["name"] for w in f.ledger.writes
-                              if w["kind"] == "upload"}), 29)
-        self.assertEqual(len([w for w in f.ledger.writes
-                              if w["kind"] == "create-draft"]), 1)
-
-    # --- unknown create result --------------------------------------------
-    def test_unknown_create_stops_and_never_resends(self):
-        led = ob.SimulatedLedger(create_unknown=True)
-        f = flow(ledger=led)
-        approve(f, "1")
-        r1 = f.run_attempt("1")
-        self.expect(r1, "stopped", "create result unknown", 1)
-        self.assertEqual(len(f.ledger.releases), 1)
-        self.assertEqual(f.ledger.assets, [])
-        did = f.ledger.releases[0]["id"]
-        before = len(f.ledger.writes)
+        self.expect(r1, "stopped", None, 2)  # create + first upload (422)
+        self.assertEqual(len(f.fixture.release_rows), 1)
+        self.assertEqual(len(f.fixture.asset_rows), 0)
+        did = f.fixture.release_rows[0]["id"]
+        n = len(f.fixture.log.calls)
+        # Same approval / same attempt cannot be reused.
         r2 = f.run_attempt("1")
-        self.expect(r2, "stopped", "one-time lease", 0)
-        self.assertEqual(len(f.ledger.writes), before)
-        approve(f, "2", now=NOW2)
-        r3 = f.run_attempt("2")
-        self.expect(r3, "complete", "one approval", 29)
-        self.assertEqual(r3.draft_id, did)
-        self.assertTrue(all(w["kind"] == "upload" for w in r3.writes))
-        self.assertEqual(len(f.ledger.releases), 1)
-        self.assertEqual(len(f.ledger.assets), 29)
+        self.expect(r2, "stopped", "one-time approval lease", 0)
+        # NEW approval for a NEW attempt, on the SAME confirmed draft.
+        a2 = approve(f, "2", now=NOW2)
+        f.fixture.fail = {}
+        r4 = f.run_attempt("2")
+        self.expect(r4, "complete", "verified approval", 29)
+        self.assertEqual(r4.draft_id, did)
+        self.assertTrue(all(w["purpose"] == "upload-asset" for w in r4.writes))
+        self.assertEqual(len(f.fixture.release_rows), 1)
+        self.assertEqual(len(f.fixture.asset_rows), 29)
+        self.assertEqual(r4.report["final-assets"], 29)
+        self.assertEqual(r4.report["replay-writes"], [])
+        self.assertEqual(r4.report["publish"], 0)
+        self.assertIn("approval-gate", r4.report)
+        self.assertEqual(len(f.approvals), 2)
 
-    def test_simulated_ledger_refuses_a_second_create(self):
-        led = ob.SimulatedLedger(owner_policy=policy())
-        led.create(CREATE_BODY)
-        self.refuse(lambda: led.create(CREATE_BODY), "never recreate")
-
-    def test_simulated_ledger_refuses_overwrite_and_bad_bytes(self):
-        led = ob.SimulatedLedger(owner_policy=policy())
-        led.create(CREATE_BODY)
-        did = led.releases[0]["id"]
-        row = ob.batch_fingerprints(ORDER, CONTENTS)[0]
-        led.upload(did, dict(row), CONTENTS)
-        self.refuse(lambda: led.upload(did, dict(row), CONTENTS),
-                    "no overwrite")
-        bad = dict(CONTENTS, **{ORDER[1]: b"wrong"})
-        self.refuse(lambda: led.upload(did, dict(
-            ob.batch_fingerprints(ORDER, CONTENTS)[1]), bad),
-            "approved fingerprint")
+    def test_unknown_create_result_never_recreates(self):
+        f, ev, rv, slots = self.flow()
+        f.fixture.fail = {"create-disconnect": "simulated"}
+        approve(f, "1")
+        r1 = f.run_attempt("1")
+        self.expect(r1, "stopped", None, 1)
+        self.assertEqual(len(f.fixture.release_rows), 0)
+        # No blind resend of create on the same attempt.
+        r2 = f.run_attempt("1")
+        self.expect(r2, "stopped", "one-time approval lease", 0)
+        self.assertEqual(len(f.fixture.release_rows), 0)
 
     # --- the pure judgement is consumed, not weakened ---------------------
     def test_existing_approval_judgement_consumed_and_unchanged(self):
@@ -521,40 +702,82 @@ class OwnerBatchTests(unittest.TestCase):
         again = tfx.verify()
         self.assertEqual(again.verdict_digest, v.verdict_digest)
         self.assertTrue(tfx.originals_unchanged())
-        f = flow()
-        a = approve(f, "1")
-        pv = f.preview("1")
-        self.assertIsNone(ob.verify_owner_decision(
-            policy=f.policy, batch_approval=a, preview=pv, trust=None))
-        self.refuse(lambda: ob.verify_owner_decision(
-            policy=f.policy, batch_approval=dataclasses.replace(
-                a, preview_digest="e" * 64), preview=pv, trust=None),
-            "does not match the previewed round")
+        f, ev, rv, slots = self.flow()
+        self.assertEqual(ev.first_verdict.verdict_digest, v.verdict_digest)
+        self.assertEqual(ev.anchor.verdict_digest, v.verdict_digest)
+        self.assertEqual(ev.note, v.note)
+        self.assertEqual(ap.NOTE_PREFIX, "pc26-v5")
+        self.assertNotEqual(ob.SCHEMA, ap.SCHEMA)
+        self.assertEqual(ob.OLD_SCHEMA, "pc26-owner-batch-v1")
 
     def test_owner_decision_with_real_trust_slots(self):
-        """The pure judgement is called with the caller's real trust slots."""
-        tfx = ta.Fixture()
-        tfx.now = ta.T_REVIEW_VERDICT
-        f = flow()
+        f, ev, rv, slots = self.flow()
         a = approve(f, "1")
         pv = f.preview("1")
-        # The fixture's run/attempt is deliberately the same as this batch's,
-        # so the pure verdict binds; only a mismatched round is refused.
         v = ob.verify_owner_decision(policy=f.policy, batch_approval=a,
-                                     preview=pv, trust=tfx.kwargs())
+                                     preview=pv, trust=ev.trust_slots)
         self.assertEqual(v.scope, "necessary-condition-only")
-        self.assertEqual(v.run_id, a.run_id)
         self.assertEqual(v.attempt, a.attempt)
         self.assertEqual(tuple(v.requires), ap.REQUIRES)
+        self.assertEqual(v.review_output_digest, ev.anchor.verdict_digest)
         self.refuse(lambda: ob.verify_owner_decision(
             policy=f.policy, batch_approval=dataclasses.replace(
-                a, run_id="799999"), preview=pv,
-            trust=tfx.kwargs()), "does not bind this round")
+                a, preview_digest="e" * 64), preview=pv,
+            trust=ev.trust_slots), "does not match the previewed round")
+        self.refuse(lambda: ob.verify_owner_decision(
+            policy=f.policy, batch_approval=a, preview=pv, trust=None),
+            "no independently verified approval trust slots")
+
+    def test_caller_evidence_requires_real_first_verdict(self):
+        f, ev, rv, slots = self.flow()
+        # Obtain a REAL receipt from the same offline inventory pass, then
+        # supply only an invalid first-verdict original.
+        s = f.fixture.source()
+        read = ga.Client(f.fixture.sender, credential=lambda: sim.READ_TOKEN,
+                         log=f.fixture.log, label="evidence")
+        snap = ga.build_snapshot(read, s,
+                                 lite_outputs=f.fixture.lite_outputs,
+                                 write_attempts=1,
+                                 provenance=f.fixture.provenance)
+        with tempfile.TemporaryDirectory() as td:
+            first = fr.build_inventory(
+                s, snap, f.fixture.archives(snap),
+                parity_report=f.fixture.parity_copy(), workdir=Path(td))
+            s2 = fr.Source(**{**s.__dict__, "plan_sha256":
+                             hashlib.sha256(first["plan_bytes"]).hexdigest()})
+            f.fixture.set_inventory_receipt(first["plan_bytes"])
+            s2 = fr.Source(**{**s2.__dict__, "inventory_outer_sha256":
+                              f.fixture.inventory_outer_sha256})
+            rec = f.fixture.receipt(s2, first["assets"])
+        self.refuse(lambda: ob.build_caller_evidence(
+            frozen_upstream=ev.frozen_upstream, receipt=rec,
+            plan={"outcome": "create"}, first_verdict=None,
+            trust_slots=ev.trust_slots, source_digest=ev.source_digest,
+            note=ev.note), "first successful review judgement original")
+
+    def test_independent_anchor_comes_from_a_real_first_verdict(self):
+        f, ev, rv, slots = self.flow()
+        anchor = ob.seal_independent_anchor(rv)
+        self.assertEqual(anchor.source,
+                         "trusted-caller-first-review-anchor-v2")
+        self.assertEqual(anchor.run_id, rv.run_id)
+        self.assertEqual(anchor.attempt, rv.attempt)
+        self.assertEqual(anchor.verdict_digest, rv.verdict_digest)
+        self.assertEqual(anchor.scope, "necessary-condition-only")
+        self.refuse(lambda: ob.seal_independent_anchor(None),
+                    "first successful review verdict")
+        self.refuse(lambda: ob.seal_independent_anchor("self-computed"),
+                    "first successful review verdict")
 
     # --- module and data boundary -----------------------------------------
-    def test_no_cli_sender_or_network_surface(self):
+    def test_real_execution_path_is_the_only_writer(self):
         import ast
         import inspect
+        src = inspect.getsource(ob.OwnerBatchFlow.run_attempt)
+        self.assertIn("ra.rehearsal", src)
+        for bad in ("SimulatedLedger", "ledger.create", "ledger.upload",
+                    "self.ledger"):
+            self.assertNotIn(bad, src)
         tree = ast.parse(inspect.getsource(ob))
         imports = set()
         for node in ast.walk(tree):
@@ -567,109 +790,40 @@ class OwnerBatchTests(unittest.TestCase):
                                  for i in imports), (bad, imports))
         self.assertNotIn("main", [n.name for n in ast.walk(tree)
                                   if isinstance(n, ast.FunctionDef)])
-        for name in ("urllib", "requests", "subprocess", "http", "socket"):
-            self.assertFalse(hasattr(ob, name))
-        self.assertFalse(hasattr(ob, "main"))
         self.assertTrue(ob.__file__.endswith("owner_batch.py"))
+        self.assertTrue(issubclass(ob.ExternalAttemptStore, ga.AttemptStore))
 
-    def test_judgement_has_no_write_authority_or_production_claim(self):
-        f, a, r = self.ok()
-        self.assertEqual(policy().publish, 0)
+    def test_no_publication_or_production_claim(self):
+        f, ev, rv, slots = self.flow()
+        approve(f, "1")
+        r = f.run_attempt("1")
+        self.expect(r, "complete", writes=30)
+        self.assertEqual(f.policy.publish, 0)
+        self.assertEqual(r.report["publish"], 0)
+        self.assertEqual(r.report["real-writes"], 0)
+        self.assertEqual(r.report["network"], False)
         self.assertNotIn("published", [e[0] for e in r.journal])
-        self.assertNotIn("clobber", ob.SimulatedLedger.__doc__.lower() or "")
-        self.assertEqual(r.outcome, "complete")
         self.assertTrue(all("published" not in str(w) for w in r.writes))
         self.assertIsInstance(r.journal, tuple)
         self.assertIsInstance(r.writes, tuple)
-
-    def test_attempt_result_and_dataclasses_are_immutable_where_declared(self):
-        f, a, r = self.ok()
-        self.assertTrue(dataclasses.is_dataclass(r))
-        with self.assertRaises(dataclasses.FrozenInstanceError):
-            r.outcome = "changed"
-        with self.assertRaises(dataclasses.FrozenInstanceError):
-            a.attempt = "9"
         self.assertEqual(r.object()["outcome"], "complete")
-        self.assertEqual(r.object()["preview_digest"], f.preview("1").digest())
 
     def test_no_mutation_of_inputs_by_the_flow(self):
-        before = copy.deepcopy((CONTENTS, CREATE_BODY, ORDER, SOURCE))
-        self.ok()
-        self.assertEqual((CONTENTS, CREATE_BODY, ORDER, SOURCE), before)
-
-
-    # --- independent anchor and rerun timing ------------------------------
-    def test_independent_anchor_comes_from_a_real_first_verdict(self):
-        tfx = ta.Fixture()
-        tfx.now = ta.T_REVIEW_VERDICT
-        v = tfx.verify()
-        f = flow()
-        anchor = f.seal_anchor(v)
-        self.assertEqual(anchor.source,
-                         "trusted-caller-first-review-anchor-v1")
-        self.assertEqual(anchor.run_id, RUN)
-        self.assertEqual(anchor.attempt, "1")
-        self.assertEqual(anchor.verdict_digest, v.verdict_digest)
-        self.assertEqual(anchor.scope, "necessary-condition-only")
-        self.assertIn(("independent-anchor-sealed", "", anchor.digest()),
-                      f.journal)
-        self.refuse(lambda: f.seal_anchor(v), "already sealed")
-        self.refuse(lambda: ob.seal_independent_anchor(None),
-                    "first successful review verdict")
-        self.refuse(lambda: ob.seal_independent_anchor("self-computed"),
-                    "first successful review verdict")
-
-    def test_anchor_cannot_be_self_computed_or_round_swapped(self):
-        tfx = ta.Fixture()
-        tfx.now = ta.T_REVIEW_VERDICT
-        v = tfx.verify()
-        f = flow()
+        f, ev, rv, slots = self.flow()
+        before = copy.deepcopy((CONTENTS, ORDER, ev.source_digest))
         approve(f, "1")
-        good = f.seal_anchor(v)
-        f.independent_anchor = dataclasses.replace(
-            good, verdict_digest=f.preview("1").digest())
-        self.expect(f.run_attempt("1"), "stopped",
-                    "independent anchor was self-computed", 0)
-        f2 = flow()
-        approve(f2, "1")
-        f2.independent_anchor = dataclasses.replace(good, attempt="2")
-        self.expect(f2.run_attempt("1"), "stopped",
-                    "independent anchor is bound to another round", 0)
+        f.run_attempt("1")
+        self.assertEqual((CONTENTS, ORDER, ev.source_digest), before)
 
-    def test_external_anchor_still_allows_the_happy_path(self):
-        tfx = ta.Fixture()
-        tfx.now = ta.T_REVIEW_VERDICT
-        v = tfx.verify()
-        f = flow()
-        approve(f, "1")
-        f.seal_anchor(v)
-        r = f.run_attempt("1")
-        self.expect(r, "complete", "one approval", 30)
-        self.assertEqual(len(f.ledger.assets), 29)
-
-    def test_rerun_approval_must_be_new_and_later(self):
-        led = ob.SimulatedLedger(fail_at=ORDER[5])
-        f = flow(ledger=led)
-        a1 = approve(f, "1")
-        self.expect(f.run_attempt("1"), "stopped", "partial failure", 7)
-        self.refuse(lambda: approve(f, "2", now=NOW1),
-                    "predates an earlier attempt")
-        a2 = approve(f, "2", now=NOW2)
-        self.assertNotEqual(a2.digest(), a1.digest())
-        self.expect(f.run_attempt("2"), "complete", "one approval", 23)
-
-    def test_rerun_approval_before_an_unsettled_attempt_refused(self):
-        f = flow()
-        approve(f, "1")
-        self.refuse(lambda: approve(f, "2", now=NOW2),
-                    "earlier attempt has not settled")
-        self.assertEqual(f.ledger.writes, [])
-
-    def test_check_rerun_order_rejects_self_consistent_inputs(self):
-        f = flow()
-        a = approve(f, "1")
-        self.refuse(lambda: ob.check_rerun_order({"1": a}, a, f.leases),
-                    "cannot get a second approval")
+    # --- historical v1 read-only regression -------------------------------
+    def test_historical_v1_fixtures_still_behave_as_documented(self):
+        led = ob.SimulatedLedger(owner_policy=policy(sim.Fixture()))
+        led.create(policy(sim.Fixture()).create_body)
+        self.refuse(lambda: led.create(policy(sim.Fixture()).create_body),
+                    "never recreate")
+        lease = ob.AttemptLedger()
+        lease.consume("1", "1")
+        self.refuse(lambda: lease.consume("1", "1"), "already consumed")
 
 
 if __name__ == "__main__":

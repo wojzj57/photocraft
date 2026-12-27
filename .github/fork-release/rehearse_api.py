@@ -63,9 +63,27 @@ class FileAttemptStore(ga.AttemptStore):
 
 
 def rehearsal(*, with_offline_authorization=False, fail=None,
-              attempt_store_path=None, store=None, mismatch_parity_png=False):
-    """Return a compact, reproducible report of one offline rehearsal."""
-    f = sim.Fixture(fail=fail or {}, mismatch_parity_png=mismatch_parity_png)
+              attempt_store_path=None, store=None, mismatch_parity_png=False,
+              fixture=None, approval_gate=None, observer=None):
+    """Return a compact, reproducible report of one offline rehearsal.
+
+    ``fixture`` / ``approval_gate`` / ``observer`` are OFFLINE-ONLY hooks for
+    the separately reviewed owner-batch integration.  ``fixture`` supplies an
+    existing simulator ``Fixture`` so two independent executor instances can
+    share the SAME simulated release/asset ledger; ``approval_gate`` is a
+    callable invoked with the real plan, receipt, frozen upstream, view and
+    dry-run result BEFORE any modifying request (its return value is carried
+    into the report as ``approval-gate``); ``observer`` receives the real
+    ``CallLog`` entries after the run.  None of them can reach the network:
+    the same ``urllib_sender`` guard and the simulator's own write gate stay
+    in force, and no CLI flag sets any of them.
+    """
+    f = fixture if fixture is not None else sim.Fixture(
+        fail=fail or {}, mismatch_parity_png=mismatch_parity_png)
+    if fail is not None and fail and fixture is not None:
+        # Offline integration hook: a caller-supplied fixture may still take
+        # additional failure labels for this one run; no workflow does this.
+        f.fail = dict(f.fail, **fail)
     fail = f.fail
     # The test double lives outside the Fixture; no production path ever
     # constructs it. `attempt_store_path` is exercised only by offline tests.
@@ -77,11 +95,12 @@ def rehearsal(*, with_offline_authorization=False, fail=None,
             "urllib_sender must never be called in an offline rehearsal")):
         return _rehearsal(f, s=f.source(), fail=fail, store=store,
                           with_offline_authorization=with_offline_authorization,
-                          mismatch_parity_png=mismatch_parity_png)
+                          mismatch_parity_png=mismatch_parity_png,
+                          approval_gate=approval_gate, observer=observer)
 
 
 def _rehearsal(f, *, s, fail, store=None, with_offline_authorization=False,
-               mismatch_parity_png=False):
+               mismatch_parity_png=False, approval_gate=None, observer=None):
     read = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log,
                      label="offline-read")
     # The caller seals the FIRST independently verified upstream read-back
@@ -159,6 +178,22 @@ def _rehearsal(f, *, s, fail, store=None, with_offline_authorization=False,
             "streamed-assets": len(handles),
             "streamed-matches-receipt": True,
         }
+        # The independently reviewed owner-batch gate is checked with the REAL
+        # plan, receipt, frozen upstream, view and dry-run result.  Its result
+        # is REQUIRED before the first modifying request, and is carried into
+        # the report; a missing or refused gate never authorises a write.
+        if approval_gate is not None:
+            result["approval-gate"] = approval_gate(
+                plan=plan, receipt=receipt, frozen_upstream=frozen_upstream,
+                view=view, dry=dry, source=s, expected=expected)
+            gate = result["approval-gate"]
+            if not isinstance(gate, dict) or gate.get("allowed") is not True:
+                # Consume the gate's result explicitly: a truthy dict that is
+                # not an explicit allow must NEVER authorise a write.
+                result["offline-write-outcome"] = "approval-gate-refused"
+                result["offline-executed"] = []
+                result["offline-modifying-requests"] = len(f.log.modifying())
+                return result
         if with_offline_authorization:
             auth = f.authorization(s)
             f.offline_write_enabled = True   # only the offline simulator's own gate
@@ -188,6 +223,9 @@ def _rehearsal(f, *, s, fail, store=None, with_offline_authorization=False,
             result["replay-writes"] = replay["writes"]
             result["replay-outcome"] = replay["outcome"]
             result["replay-modifying-requests"] = len(f.log.modifying())
+        if observer is not None:
+            observer(calls=tuple(f.log.calls), fixture=f, source=s,
+                     receipt=receipt, result=result)
         return result
 
 

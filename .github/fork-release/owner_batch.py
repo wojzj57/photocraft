@@ -1,59 +1,68 @@
 #!/usr/bin/env python3
-"""Offline owner-approval / first-batch state machine (#26, offline ONLY).
+"""Offline owner-approval / first-batch approval-to-write integration (#26).
 
-This module is a LOCAL SIMULATION, not production release logic and not a
-workflow.  It has no socket, no CLI entry, no credential, no sender, no
-``urllib``, no file access and no import of a downloaded archive.  It builds
-on the existing reviewed pieces instead of redefining them:
+Version ``pc26-owner-batch-v2``.  OFFLINE ONLY; no real write is authorised.
+The ONE modifying-request path is the existing reviewed chain:
 
-* ``approval.verify_approval`` remains the ONE approval judgement.  Its
-  ``scope`` is still ``necessary-condition-only`` and its ``REQUIRES`` are
-  consumed here by an explicit, atomic, one-time per-attempt lease; this
-  module never weakens that contract or replaces its test double.
-* ``fork_release.expected_asset_names(V)`` is the ONLY source of the reviewed
-  29-name matrix; ``sums_from_fingerprints`` produces the 29th asset from
-  already verified fingerprints; ``marker(s)`` is the unique draft flag.
-* ``github_api.WriteAuthorization`` and ``WriteTransport`` are NOT modified.
-  The writer below is an isolated local simulated ledger; a passing offline
-  rehearsal is never a claim about real GitHub, Actions, permissions,
-  environments, credentials, 201 responses, durability or publication.
+    rehearse_api.rehearsal(fixture=..., approval_gate=..., observer=...,
+                           with_offline_authorization=True, store=...)
+      -> fr.draft_plan / fr.apply_draft_plan(dry_run=False)
+      -> ga.WriteTransport / ga.WriteAuthorization.check_authorization
+      -> ga.Client.build/_send/json_call
+      -> offline_simulator.Fixture.sender -> _api/_create/_upload
 
-The user's decision for #26: GitHub Actions creates the draft and uploads the
+``run_attempt`` delegates to that chain.  The old ``SimulatedLedger`` and the
+in-memory ``AttemptLedger`` are kept ONLY as historical read-only regression
+fixtures; they are never an execution path in v2.  No socket, CLI, credential
+or real sender is constructed by this module; the rehearsal's own
+``urllib_sender`` guard and the simulator's own write gate stay in force.
+
+The #26 decision: GitHub Actions creates the draft and uploads the
 attachments, the fixed original owner approves by hand, and the owner may both
 initiate and approve.  The FIRST attempt approves ONCE for one explicit create
 request plus the whole ordered 29-asset batch.  A retry/recovery is a NEW
-attempt and needs a NEW human approval.  This module implements only the
-offline development and verification of that flow; choosing it authorises no
-real write.
+attempt and needs a NEW human approval.  This module develops and verifies
+that flow offline; choosing it authorises no real write.
 
-Boundary of the decision: "the fixed owner may self-approve" is a specific
-identity rule, NOT a general self-review switch.  ``record_human_approval``
-requires the actor to equal the independently frozen ``OwnerPolicy.owner``;
-another account, a bot, or an event-supplied identity never passes.
+The independent caller holds, BEFORE any write: the frozen first-source record
+(``fr.FrozenUpstream`` + receipt/plan digests), the exact intent and ordered
+29 payload from ``fr.draft_plan``, and the FIRST successful review judgement
+(``approval.ApprovalVerdict``) plus its ``IndependentAnchor``.  The writer
+re-verifies and compares them at the real approval gate; it CANNOT rebuild a
+trusted anchor from inputs that are still awaiting verification.  A missing or
+replaced anchor, a changed source or manifest, or a first step that did not
+succeed all stop the FIRST modifying request.
 
-Pure judgement helper (replayable, no side effects):
-    ``verify_owner_decision(preview, approval, ..., stage=...)`` returns one
-    ``ApprovalVerdict``-shaped necessary condition by delegating to
-    ``approval.verify_approval`` with the caller's real trust slots.  Callers
-    must still supply the independently verified early/pending/facts/GitHub
-    slots; nothing is invented here.
+One-time consumption is guaranteed by an ``ExternalAttemptStore`` shared by
+independent executor instances (exclusive file creation, ``os.open(..., O_CREAT
+| O_EXCL)``), implementing the reviewed ``ga.AttemptStore`` contract.  A fresh
+object with a new empty dict cannot reset it.  Local exclusive creation is
+proven offline; cloud durable exclusion is NOT proven.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 
 import approval as ap
 import fork_release as fr
+import github_api as ga
+import offline_simulator as sim
+import receipt as rc
+import rehearse_api as ra
 
-SCHEMA = "pc26-owner-batch-v1"
+SCHEMA = "pc26-owner-batch-v2"
+OLD_SCHEMA = "pc26-owner-batch-v1"
 ZERO = "0" * 64
 
 
 class Refuse(Exception):
-    """Fail closed: no simulated write is allowed after this."""
+    """Fail closed: no modifying request is allowed after this."""
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +156,7 @@ class OwnerPolicy:
 
 def check_owner_policy(p: OwnerPolicy) -> str:
     """Fail closed on a malformed or unreviewable static policy."""
-    if type(p) is not OwnerPolicy or p.kind != "pc26-owner-batch-policy-v1" \
+    if type(p) is not OwnerPolicy or p.kind != "pc26-owner-batch-policy-v2" \
             or p.schema != SCHEMA:
         raise Refuse("unreviewed owner-batch policy object")
     if type(p.owner) is not OwnerIdentity or p.owner.type != "User":
@@ -183,18 +192,12 @@ def check_owner_policy(p: OwnerPolicy) -> str:
 # The real reviewed 29-name matrix, built from fork_release only
 # ---------------------------------------------------------------------------
 def reviewed_manifest(version: str) -> tuple:
-    """The exact ordered 29 reviewed asset names, global sums last.
-
-    No second matrix is invented; Lite ZIP, its sidecar and SHA256SUMS.txt
-    come from ``fr.expected_asset_names`` / ``fr.SHA256SUMS_NAME``.
-    """
+    """The exact ordered 29 reviewed asset names, global sums last."""
     fr._check_version(version)
     names = tuple(fr.expected_asset_names(version))
     if len(names) != 29 or len(set(names)) != 29 \
             or fr.SHA256SUMS_NAME not in names:
         raise Refuse("reviewed asset matrix is not the exact 29-name set")
-    # The reviewed upload order is the same one `fr.draft_plan` uses:
-    # strict ASCII name order with the globally computed sums LAST.
     order = tuple(sorted(set(names) - {fr.SHA256SUMS_NAME})
                   + [fr.SHA256SUMS_NAME])
     if tuple(sorted(names)) != tuple(sorted(order)) or order[-1] != fr.SHA256SUMS_NAME:
@@ -299,7 +302,7 @@ class ApprovalPreview:
     def display(self) -> str:
         """Plain-text preview: everything bound before the manual approval."""
         lines = [
-            "pc26-owner-batch offline approval preview (LOCAL SIMULATION)",
+            "pc26-owner-batch-v2 offline approval preview (LOCAL SIMULATION)",
             "owner=%s id=%s type=%s" % (self.owner["login"], self.owner["id"],
                                         self.owner["type"]),
             "repository=%s id=%s version=%s tag=%s" % (
@@ -344,20 +347,17 @@ def build_preview(policy: OwnerPolicy, *, attempt: str, order: tuple,
         raise Refuse("batch rows are not in the reviewed order")
     cb = _exact(policy.create_body, ap._CREATE_BODY_KEYS, "create_body")
     canon(cb)
-    # An all-zero head could not be an independently sealed first-source record.
     if source_digest == ZERO:
         raise Refuse("no independently sealed frozen first-source record")
     _digest(source_digest, "source_digest")
     hs = frozen_source_digest(policy, source_digest)
-    # The short note binds the round, the owner and every preview digest.  It
-    # is deterministic offline text, NOT a real environment-review comment.
     note = " ".join((SCHEMA, policy.owner.login, policy.run_id, attempt,
                      policy.inventory_id, hp, h(cb), hm, hb, source_digest, hs))
     for t in note.split(" "):
         if type(t) is not str or not ap.TOKEN_RE.fullmatch(t):
             raise Refuse("preview note has an unsafe token")
     return ApprovalPreview(
-        kind="pc26-owner-batch-preview-v1", schema=SCHEMA, policy_digest=hp,
+        kind="pc26-owner-batch-preview-v2", schema=SCHEMA, policy_digest=hp,
         owner=policy.identity(), repository=policy.repository,
         repository_id=policy.repository_id, version=policy.version,
         tag=policy.tag, source_sha=policy.source_sha, tree_sha=policy.tree_sha,
@@ -370,12 +370,11 @@ def build_preview(policy: OwnerPolicy, *, attempt: str, order: tuple,
 def frozen_source_digest(policy: OwnerPolicy, source_digest: str = "") -> str:
     """Recompute the frozen first-source record digest for a drift check.
 
-    The sealed record is H(policy identity fields, previous head).  A caller
-    that already holds the sealed digest passes it in; equality proves the
-    frozen upstream source and tag read-back did not drift.  The default empty
-    head is the FIRST sealed record for an attempt with no prior history.
+    This is a CONSISTENCY CHECK on an externally sealed head, NOT the source
+    of that head.  The independent caller supplies ``source_digest`` from the
+    frozen upstream / receipt / plan evidence; the writer cannot invent it.
     """
-    return h({"source": "pc26-owner-batch-frozen-source-v1",
+    return h({"source": "pc26-owner-batch-frozen-source-v2",
               "repository": policy.repository,
               "repository_id": policy.repository_id, "version": policy.version,
               "tag": policy.tag, "source_sha": policy.source_sha,
@@ -385,7 +384,7 @@ def frozen_source_digest(policy: OwnerPolicy, source_digest: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# The human approval and the per-attempt atomic lease
+# The human approval and the independent first-verdict anchor
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class BatchApproval:
@@ -439,7 +438,7 @@ def record_human_approval(preview: ApprovalPreview, *, actor: dict,
             or str(actor["id"]) != policy.owner.id:
         raise Refuse("only the independently fixed owner may approve")
     return BatchApproval(
-        kind="pc26-owner-batch-approval-v1", schema=SCHEMA,
+        kind="pc26-owner-batch-approval-v2", schema=SCHEMA,
         owner=policy.identity(), run_id=preview.run_id,
         attempt=preview.attempt, preview_digest=preview.digest(),
         note_digest=h(note), approved_at=now,
@@ -447,39 +446,12 @@ def record_human_approval(preview: ApprovalPreview, *, actor: dict,
                    "type": initiator["type"]})
 
 
-def verify_owner_decision(*, policy: OwnerPolicy, batch_approval: BatchApproval,
-                          preview: ApprovalPreview, trust) -> object:
-    """Consume the existing pure approval judgement as a necessary condition.
-
-    ``trust`` is the caller's independently verified trust-slot mapping for
-    ``approval.verify_approval``.  Nothing is fabricated here; a replayable
-    pure judgement never consumes the lease or performs a write.
-    """
-    hp = check_owner_policy(policy)
-    if hp != preview.policy_digest \
-            or batch_approval.preview_digest != preview.digest() \
-            or batch_approval.note_digest != h(preview.note):
-        raise Refuse("owner approval does not match the previewed round")
-    if dict(batch_approval.owner) != policy.owner.as_mapping():
-        raise Refuse("owner approval is bound to another identity")
-    if trust is None:
-        return None
-    verdict = ap.verify_approval(**dict(trust))
-    if verdict.scope != "necessary-condition-only" \
-            or tuple(verdict.requires) != ap.REQUIRES \
-            or verdict.run_id != batch_approval.run_id \
-            or verdict.attempt != batch_approval.attempt:
-        raise Refuse("pure approval verdict does not bind this round")
-    return verdict
-
-
 @dataclass(frozen=True)
 class IndependentAnchor:
     """Caller-sealed anchor from the FIRST real successful review verdict.
 
     It is an EXTERNAL trust input, never recomputed from this simulation's own
-    fields: ``seal_independent_anchor`` requires a real `ApprovalVerdict`.
-    A self-consistent anchor invented by the writer is refused.
+    fields.  A self-consistent anchor invented by the writer is refused.
     """
     source: str
     run_id: str
@@ -506,13 +478,37 @@ def seal_independent_anchor(verdict) -> IndependentAnchor:
     _dec(verdict.attempt, "anchor.attempt")
     _digest(verdict.verdict_digest, "anchor.verdict_digest")
     return IndependentAnchor(
-        source="trusted-caller-first-review-anchor-v1",
+        source="trusted-caller-first-review-anchor-v2",
         run_id=verdict.run_id, attempt=verdict.attempt, phase=verdict.phase,
         verdict_digest=verdict.verdict_digest, scope=verdict.scope)
 
 
+def verify_owner_decision(*, policy: OwnerPolicy, batch_approval: BatchApproval,
+                          preview: ApprovalPreview, trust) -> object:
+    """Consume the existing pure approval judgement as a necessary condition.
+
+    ``trust`` is the caller's independently verified trust-slot mapping for
+    ``approval.verify_approval``.  Nothing is fabricated here; a replayable
+    pure judgement never consumes the lease or performs a write.
+    """
+    hp = check_owner_policy(policy)
+    if hp != preview.policy_digest \
+            or batch_approval.preview_digest != preview.digest() \
+            or batch_approval.note_digest != h(preview.note):
+        raise Refuse("owner approval does not match the previewed round")
+    if dict(batch_approval.owner) != policy.owner.as_mapping():
+        raise Refuse("owner approval is bound to another identity")
+    if trust is None:
+        raise Refuse("no independently verified approval trust slots")
+    verdict = ap.verify_approval(**dict(trust))
+    if verdict.scope != "necessary-condition-only" \
+            or tuple(verdict.requires) != ap.REQUIRES:
+        raise Refuse("pure approval verdict does not bind this round")
+    return verdict
+
+
 def check_rerun_order(approvals: dict, new: BatchApproval,
-                      leases: AttemptLedger) -> None:
+                      leases) -> None:
     """Real UTC order: one NEW approval AFTER settled earlier attempts."""
     _utc(new.approved_at, "new approval time")
     for attempt, old in approvals.items():
@@ -521,19 +517,118 @@ def check_rerun_order(approvals: dict, new: BatchApproval,
         if _utc(new.approved_at, "new approval time") <= _utc(
                 old.approved_at, "earlier approval time"):
             raise Refuse("new approval predates an earlier attempt's approval")
-        state = leases.states.get(leases.key(new.run_id, attempt))
-        if state not in ("complete", "stopped"):
-            raise Refuse("an earlier attempt has not settled")
 
 
+# ---------------------------------------------------------------------------
+# v2: external, cross-instance, atomic one-time attempt record
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ExternalAttemptStore(ga.AttemptStore):
+    """`ga.AttemptStore` contract backed by EXCLUSIVE file creation.
+
+    One ``<R>/<J>.json`` record per attempt, shared by all executor instances
+    that are given the same directory.  ``os.open(..., O_CREAT | O_EXCL)`` is
+    the local atomic exclusion primitive; no in-memory dict can grant a lease.
+    ``persistent=True`` lets the same store gate ``ga.WriteTransport._create``
+    directly, so the trusted writer and this approval gate share ONE record.
+
+    LOCAL PROOF ONLY: this is a temporary offline directory, not cloud durable
+    storage.  Cross-host/process-cloud exclusion remains unverified.
+    """
+    root: Path = Path("unused")
+    persistent: bool = True
+    lease_dir: str = "owner-leases"
+
+    @property
+    def lease_root(self) -> Path:
+        return self.root / self.lease_dir
+
+    def _path(self, record: dict) -> Path:
+        # ga.WriteTransport._create calls confirm() with the reviewed
+        # _attempt_record, whose attempt field is "B" (production attempt),
+        # while THIS owner gate's attempt is the writer "J".  Both are bound
+        # here so the same external lease gates create and the approval.
+        run = _dec(str(record.get("R", "")), "lease.R")
+        raw = record.get("attempt")
+        if raw in (None, ""):
+            raw = record.get("J")
+        if raw in (None, ""):
+            raw = record.get("B")
+        if raw in (None, ""):
+            raise Refuse("lease.attempt: no attempt or production B")
+        attempt = _dec(str(raw), "lease.attempt")
+        self.lease_root.mkdir(parents=True, exist_ok=True)
+        return self.lease_root / (run + "-" + attempt + ".json")
+
+    def confirm(self, record: dict) -> dict:
+        """The reviewed `AttemptStore.confirm`: persist ONE create attempt.
+
+        ``ga.WriteTransport._create`` calls this with its exact
+        ``_attempt_record(s, marker)`` dict.  If this flow has NOT sealed the
+        owner approval for this attempt, exclusive claim fails and NO create
+        POST is sent.  The approval digest is bound into the same record.
+        """
+        claim = self.read(record)
+        if claim is None or not claim.get("approval-digest") \
+                or claim.get("state") not in ("approved", "settled"):
+            raise ga.ApiRefuse("create attempt has no sealed owner approval lease")
+        return {**record, "create-attempted": True}
+
+    def complete(self, record: dict, result: dict) -> None:
+        """Mark the exclusive lease settled; never delete it."""
+        p = self._path(record)
+        cur = self.read(record)
+        if cur is None:
+            raise Refuse("cannot complete an unclaimed attempt")
+        cur["state"] = "settled"
+        cur["result"] = {"draft-id": str(result.get("draft-id", "")),
+                         "status": result.get("status", "")}
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cur, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
+
+    # -- owner-approval lease (atomic) -------------------------------------
+    def claim(self, run_id: str, attempt: str, approval_digest: str,
+              preview_digest: str, anchor_digest: str) -> dict:
+        """ATOMIC one-time consumption; only ONE instance can win."""
+        _dec(run_id, "run_id")
+        _dec(attempt, "attempt")
+        _digest(approval_digest, "approval_digest")
+        _digest(preview_digest, "preview_digest")
+        _digest(anchor_digest, "anchor_digest")
+        rec = {"R": run_id, "attempt": attempt,
+               "approval-digest": approval_digest,
+               "preview-digest": preview_digest,
+               "anchor-digest": anchor_digest, "state": "approved",
+               "result": None}
+        p = self._path(rec)
+        try:
+            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            raise Refuse("one-time approval lease already consumed externally")
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(rec, fp, sort_keys=True)
+            fp.flush()
+            os.fsync(fp.fileno())
+        return rec
+
+    def read(self, record: dict) -> dict | None:
+        p = self._path(record)
+        if not p.is_file():
+            return None
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def state(self, run_id: str, attempt: str) -> str:
+        return (self.read({"R": run_id, "attempt": attempt}) or {}).get(
+            "state", "new")
+
+
+# ---------------------------------------------------------------------------
+# Historical v1 read-only regression fixtures (NOT an execution path)
+# ---------------------------------------------------------------------------
 @dataclass
 class AttemptLedger:
-    """LOCAL SIMULATED ledger: one atomic one-time lease per attempt.
-
-    This is not durable production storage and claims no cross-process
-    guarantee.  ``consume`` atomically changes ``new`` to ``in-progress``
-    under one call; every later call refuses.
-    """
+    """v1 in-memory lease, retained ONLY for historical behaviour tests."""
     states: dict = field(default_factory=dict)
 
     def key(self, run_id: str, attempt: str) -> str:
@@ -553,18 +648,9 @@ class AttemptLedger:
         self.states[k] = outcome
 
 
-# ---------------------------------------------------------------------------
-# Isolated offline simulated writer (NO real transport, sender or credential)
-# ---------------------------------------------------------------------------
 @dataclass
 class SimulatedLedger:
-    """In-memory local stand-in for the external draft state.
-
-    ``create_unknown=True`` simulates a lost/502 create response: the POST
-    reached the local ledger but its result was not observed.  The flow must
-    stop and must never resend create.  ``fail_at`` makes one named upload
-    fail to produce a partial-batch state for a later, newly approved attempt.
-    """
+    """v1 local ledger, retained ONLY for historical behaviour tests."""
     releases: list = field(default_factory=list)
     assets: list = field(default_factory=list)
     next_id: int = 90000000001
@@ -574,7 +660,6 @@ class SimulatedLedger:
     writes: list = field(default_factory=list)
 
     def create(self, request: dict) -> dict:
-        """One POST /releases equivalent; returns the ACTUAL assigned ID."""
         if self.releases:
             raise Refuse("a draft already exists: never recreate")
         did = str(self.next_id)
@@ -603,7 +688,6 @@ class SimulatedLedger:
                 if str(a.get("release-id")) == str(did)]
 
     def upload(self, did: str, row: dict, contents: dict) -> dict:
-        """One POST /assets equivalent with an immediate local read-back."""
         _dec(did, "release-id")
         name = row["name"]
         own = self.asset_rows(did)
@@ -640,65 +724,125 @@ class SimulatedLedger:
 class AttemptResult:
     outcome: str
     attempt: str
-    writes: tuple
+    writes: tuple                    # real CallLog modifying requests
     journal: tuple
     reason: str
     draft_id: str
     preview_digest: str
+    report: dict
 
     def object(self) -> dict:
         return {"outcome": self.outcome, "attempt": self.attempt,
                 "writes": [dict(x) for x in self.writes],
                 "journal": list(self.journal), "reason": self.reason,
                 "draft_id": self.draft_id,
-                "preview_digest": self.preview_digest}
+                "preview_digest": self.preview_digest,
+                "report": self.report}
 
 
 # ---------------------------------------------------------------------------
-# End-to-end offline rehearsal
+# v2 end-to-end offline integration
 # ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class CallerEvidence:
+    """Independent caller's ALREADY reviewed inputs; never rebuilt by writer."""
+    frozen_upstream: fr.FrozenUpstream
+    receipt_digest: str
+    plan_digest: str
+    anchor: IndependentAnchor
+    first_verdict: object            # real approval.ApprovalVerdict
+    trust_slots: dict                # real ap.verify_approval trust slots
+    source_digest: str               # sealed first-source head
+    note: str                        # pc26-v5 approval short note
+
+    def digest(self) -> str:
+        return h({"source": "pc26-owner-batch-caller-evidence-v2",
+                  "frozen_upstream": self.frozen_upstream.as_mapping(),
+                  "receipt_digest": self.receipt_digest,
+                  "plan_digest": self.plan_digest,
+                  "anchor_digest": self.anchor.digest(),
+                  "first_verdict_digest": self.first_verdict.verdict_digest,
+                  "source_digest": self.source_digest,
+                  "note": self.note})
+
+
+def build_caller_evidence(*, frozen_upstream, receipt, plan, first_verdict,
+                          trust_slots, source_digest, note) -> CallerEvidence:
+    """Seal the independent caller's reviewed evidence ONCE, by value."""
+    if type(frozen_upstream) is not fr.FrozenUpstream:
+        raise Refuse("no independently sealed frozen upstream record")
+    if type(receipt) is not rc.Receipt or type(plan) is not dict:
+        raise Refuse("no reviewed receipt or real draft plan")
+    if type(first_verdict) is not ap.ApprovalVerdict \
+            or first_verdict.phase != "review" \
+            or first_verdict.scope != "necessary-condition-only":
+        raise Refuse("no first successful review judgement original")
+    if type(trust_slots) is not dict or not trust_slots \
+            or type(note) is not str or not note.startswith(ap.NOTE_PREFIX):
+        raise Refuse("no independently verified approval trust slots or note")
+    _digest(source_digest, "source_digest")
+    anchor = seal_independent_anchor(first_verdict)
+    if trust_slots.get("now") is None:
+        raise Refuse("trust slots have no reliable UTC")
+    return CallerEvidence(
+        frozen_upstream=frozen_upstream,
+        receipt_digest=h({"fingerprints": [dict(x) for x in receipt.fingerprints],
+                          "plan": receipt.plan_sha256,
+                          "sums": receipt.sums_sha256,
+                          "parity": receipt.parity_sha256,
+                          "inventory": receipt.inventory_id,
+                          "outer": receipt.inventory_outer_sha256}),
+        plan_digest=h({k: ("" if v is None else v)
+                       for k, v in plan.items()
+                       if k not in ("writes", "conflicts")}),
+        anchor=anchor, first_verdict=first_verdict,
+        trust_slots=dict(trust_slots), source_digest=source_digest, note=note)
+
+
 class OwnerBatchFlow:
-    """One local simulated end-to-end flow, default OFF, zero real writes."""
+    """v2: the approval gate of the ONE real offline execution chain."""
 
-    def __init__(self, policy: OwnerPolicy, ledger: SimulatedLedger,
-                 *, contents: dict, source_digest: str,
+    def __init__(self, policy: OwnerPolicy, store: ExternalAttemptStore,
+                 *, evidence: CallerEvidence, fixture: sim.Fixture,
+                 order: tuple, rows: tuple, trust_note: str,
                  minimum_permissions: tuple = ("contents: write (draft only)",
                                                "actions: read")):
         self.policy = policy
         check_owner_policy(policy)
-        self.ledger = ledger
-        ledger.owner_policy = policy
+        if type(store) is not ExternalAttemptStore or not store.persistent:
+            raise Refuse("an external shared attempt store is required")
+        if type(evidence) is not CallerEvidence \
+                or type(evidence.anchor) is not IndependentAnchor:
+            raise Refuse("no independent caller evidence with a sealed anchor")
+        if type(fixture) is not sim.Fixture:
+            raise Refuse("no real offline simulator fixture")
         if tuple(minimum_permissions) != policy.minimum_permissions:
             raise Refuse("offline permission declaration differs from policy")
-        self.contents = dict(contents)
-        self.source_digest = source_digest
-        self.source_anchor = frozen_source_digest(policy, source_digest)
+        self.store = store
+        self.evidence = evidence          # immutable external inputs
+        self.fixture = fixture
+        self.order = tuple(order)
+        self.rows = tuple(rows)
+        self.trust_note = trust_note
+        self.source_anchor = frozen_source_digest(policy, evidence.source_digest)
+        # The first review judgement's round is the caller's independent
+        # anchor round, NOT the simulator's production run R.  Their IDs are
+        # deliberately distinct; both are bound into the approval preview.
+        self.preview_round_run_id = evidence.first_verdict.run_id
         self.recheck_count = 0
-        self.independent_anchor = None
-        self.leases = AttemptLedger()
+        self.gate_calls = 0
+        self.verify_approval_calls = 0
         self.approvals = {}
-        self.journal = []
         self.previews = {}
-        self.order = reviewed_manifest(policy.version)
-        self.rows = batch_fingerprints(self.order, self.contents)
-        # The 29th asset's synthetic bytes must be available for the local
-        # upload step; it is recomputed from the SAME verified fingerprints.
-        self.contents[fr.SHA256SUMS_NAME] = fr.sums_from_fingerprints(
-            {r["name"]: r["sha256"] for r in self.rows[:-1]})
-        self.hashes = {r["name"]: r["sha256"] for r in self.rows}
+        self.journal = []
+        self.observer_calls = []
+        self.reports = {}
 
+    # -- preview / initiation / one manual approval ------------------------
     def preview(self, attempt: str) -> ApprovalPreview:
         return build_preview(self.policy, attempt=attempt, order=self.order,
-                             rows=self.rows, source_digest=self.source_digest)
-
-    def seal_anchor(self, verdict) -> IndependentAnchor:
-        """The trusted caller seals ONE independent first-verdict anchor."""
-        if self.independent_anchor is not None:
-            raise Refuse("the independent anchor was already sealed")
-        self.independent_anchor = seal_independent_anchor(verdict)
-        self.journal.append(("independent-anchor-sealed", "",
-                             self.independent_anchor.digest()))
-        return self.independent_anchor
+                             rows=self.rows,
+                             source_digest=self.evidence.source_digest)
 
     def initiate(self, attempt: str, *, initiator: dict) -> ApprovalPreview:
         """START an attempt (an observed behaviour, NOT an approval)."""
@@ -713,7 +857,7 @@ class OwnerBatchFlow:
         a = record_human_approval(preview, actor=actor, initiator=initiator,
                                   note=note, now=now, policy=self.policy)
         if self.approvals:
-            check_rerun_order(self.approvals, a, self.leases)
+            check_rerun_order(self.approvals, a, self.store)
         if a.attempt in self.approvals:
             raise Refuse("this attempt already has one human approval")
         if preview.digest() != self.previews.get(a.attempt, preview).digest():
@@ -722,148 +866,206 @@ class OwnerBatchFlow:
         self.journal.append(("approved", a.attempt, a.digest()))
         return a
 
-    # -- everything a write depends on, rechecked before EVERY POST ---------
+    # -- writer re-verification against the caller's sealed evidence -------
     def recheck(self, *, preview: ApprovalPreview, approval: BatchApproval,
-                attempt: str, did: str = "") -> None:
+                attempt: str, plan: dict, receipt, frozen_upstream, view,
+                dry, source, expected) -> None:
+        """Every write depends on this: source, intent, anchor, first verdict."""
         self.recheck_count += 1
         if self.preview(attempt).digest() != preview.digest() \
                 or preview.digest() != approval.preview_digest:
             raise Refuse("approval is not bound to this attempt's preview")
-        # Recompute the frozen anchor from the SAME sealed head every round:
-        # a changed head, F/Y, tag, repo, run or inventory is a source drift.
-        # The anchor is sealed at flow construction; rechecks never rewrite it.
-        if frozen_source_digest(self.policy, self.source_digest) != self.source_anchor:
+        if frozen_source_digest(self.policy, self.evidence.source_digest) \
+                != self.source_anchor:
             raise Refuse("frozen first-source record drifted")
-        if self.policy.create_body["target_commitish"] != self.policy.source_sha:
-            raise Refuse("create target moved away from the frozen F")
+        if type(frozen_upstream) is not fr.FrozenUpstream \
+                or frozen_upstream.as_mapping() != \
+                self.evidence.frozen_upstream.as_mapping():
+            raise Refuse("frozen upstream record differs from the caller's")
+        if type(receipt) is not rc.Receipt or h({
+                "fingerprints": [dict(x) for x in receipt.fingerprints],
+                "plan": receipt.plan_sha256, "sums": receipt.sums_sha256,
+                "parity": receipt.parity_sha256,
+                "inventory": receipt.inventory_id,
+                "outer": receipt.inventory_outer_sha256}) \
+                != self.evidence.receipt_digest:
+            raise Refuse("receipt / 29 fingerprints differ from the caller's")
+        # The caller sealed the FIRST create plan (1 create + 29 uploads).
+        # A later attempt's real plan is a "partial" of exactly the missing
+        # assets of the SAME confirmed draft; it is compared to the caller's
+        # fingerprints and receipt below, not to the first-plan digest.
+        if plan["outcome"] != "create":
+            if plan["outcome"] not in ("partial", "complete") \
+                    or plan["draft-id"] != str(
+                        self.fixture.trusted_record.get("draft-id", "")) \
+                    or any(w["kind"] != "upload" for w in plan["writes"]):
+                raise Refuse("real draft plan is not a fill of the confirmed draft")
+        elif h({k: ("" if v is None else v)
+                for k, v in plan.items()
+                if k not in ("writes", "conflicts")}) != self.evidence.plan_digest:
+            raise Refuse("real draft plan differs from the caller's intent")
         if tuple(x["name"] for x in self.rows) != self.order \
                 or manifest_digest(self.order) != preview.manifest_digest:
             raise Refuse("ordered 29-name manifest changed")
         if batch_digest(self.rows) != preview.batch_digest:
             raise Refuse("approved batch rows changed")
         if approval.owner != self.policy.identity() \
-                or approval.run_id != self.policy.run_id:
-            raise Refuse("approval owner or run differs from the fixed identity")
-        rows = self.ledger.releases
-        if len(rows) > 1:
-            raise Refuse("more than one draft exists")
-        if rows:
-            r = rows[0]
-            if str(r["id"]) != did or r["draft"] is not True \
-                    or r["tag_name"] != self.policy.tag \
-                    or r["target_commitish"] != self.policy.source_sha \
-                    or r["repository"] != self.policy.repository \
-                    or _author_ok(r["author"]) is False \
-                    or self.policy.create_body["body"] not in r["body"]:
-                raise Refuse("draft read-back differs from the approved request")
-        elif did:
-            raise Refuse("target draft ID was supplied before any create")
-        own = self.ledger.asset_rows(did) if did else []
-        for a in own:
-            if a["name"] not in self.order or a["state"] != "uploaded" \
-                    or a["digest"] != "sha256:" + self.hashes[a["name"]] \
-                    or a["size"] != next(r["size"] for r in self.rows
-                                         if r["name"] == a["name"]) \
-                    or a["uploader"] != fr.DRAFT_AUTHOR:
-                raise Refuse("existing asset is not an approved, owned byte set")
-        if len({a["name"] for a in own}) != len(own):
-            raise Refuse("duplicate asset name in the target draft")
+                or approval.run_id != self.policy.run_id \
+                or approval.attempt != attempt:
+            raise Refuse("approval owner or round differs from the fixed identity")
+        # The anchor is EXTERNAL: never recomputed from the inputs awaiting
+        # verification, never replaced by a writer-side value.
+        anchor = self.evidence.anchor
+        if anchor.source != "trusted-caller-first-review-anchor-v2" \
+                or anchor.scope != "necessary-condition-only" \
+                or anchor.phase != "review" \
+                or anchor.run_id != self.preview_round_run_id \
+                or anchor.run_id != self.evidence.first_verdict.run_id \
+                or anchor.attempt != self.evidence.first_verdict.attempt:
+            raise Refuse("independent anchor is missing, replaced or from another round")
+        # A replaced verdict_digest is diagnosed separately so a self-computed
+        # anchor cannot be confused with a round mismatch.
+        if anchor.digest() == preview.digest() or \
+                anchor.verdict_digest in (
+                    preview.digest(), preview.policy_digest,
+                    preview.batch_digest, preview.manifest_digest,
+                    preview.create_request_digest, preview.source_digest,
+                    approval.digest()):
+            raise Refuse("independent anchor was self-computed")
+        if anchor.verdict_digest != self.evidence.first_verdict.verdict_digest:
+            raise Refuse("independent anchor replaces the caller's first judgement")
+        # The reviewed pure judgement is CONSUMED, not merely called.
+        self.verify_approval_calls += 1
+        verdict = verify_owner_decision(
+            policy=self.policy, batch_approval=approval, preview=preview,
+            trust=self.evidence.trust_slots)
+        if verdict.verdict_digest != anchor.verdict_digest \
+                and verdict.review_output_digest != anchor.verdict_digest:
+            raise Refuse("writer verdict differs from the caller's first judgement")
+        if verdict.attempt != self.evidence.first_verdict.attempt:
+            raise Refuse("pure approval verdict does not bind this round")
+        # pc26-v5 note / history consistency with the SAME batch.
+        if verdict.note != self.trust_note or self.trust_note != self.evidence.note:
+            raise Refuse("approval note differs from the reviewed short note")
+        # The real plan's first intent is the SINGLE create request; its 29
+        # uploads are the approved ordered batch.  No draft ID is pre-known.
+        if plan["outcome"] not in ("create", "partial", "complete"):
+            raise Refuse("real draft plan has an unexpected outcome")
+        if plan["outcome"] == "create" and plan["draft-id"] not in (None, ""):
+            raise Refuse("create plan already names a draft ID")
+        if view.read_errors or dry.get("dry_run") is not True \
+                or dry.get("executed") or kw_read_errors(plan):
+            raise Refuse("a read error or dry-run write stopped the chain")
+        if source.source_sha != self.policy.source_sha \
+                or source.tag != self.policy.tag \
+                or source.run_id != self.policy.run_id \
+                or source.version != self.policy.version:
+            raise Refuse("real source differs from the approved identity")
+        if set(expected) != set(self.order):
+            raise Refuse("real expected bytes differ from the approved 29 names")
 
-    def _verify_draft(self, did: str, preview: ApprovalPreview) -> None:
-        """201 -> GET by the ACTUAL ID; prove identity and ownership."""
-        r = self.ledger.read_back(did)
-        if _author_ok(r["author"]) is False \
-                or r["draft"] is not True \
-                or r["tag_name"] != self.policy.tag \
-                or r["name"] != self.policy.create_body["name"] \
-                or r["prerelease"] != self.policy.create_body["prerelease"] \
-                or r["target_commitish"] != self.policy.source_sha \
-                or r["repository"] != self.policy.repository \
-                or self.policy.create_body["body"] not in r["body"] \
-                or r["body"].count(fr.MARKER_PREFIX) != 1:
-            raise Refuse("create read-back failed identity or marker check")
-        self.journal.append(("readback-confirmed", preview.attempt, did))
-
-    def run_attempt(self, attempt: str, *, approval: BatchApproval | None = None,
-                    preview: ApprovalPreview | None = None) -> AttemptResult:
-        """One attempt: zero writes on any doubt, atomic one-time lease."""
-        _dec(attempt, "attempt")
-        before = len(self.ledger.writes)
-        pv = preview or self.previews.get(attempt) or self.preview(attempt)
-        a = approval or self.approvals.get(attempt)
-        result = lambda outcome, reason, did="": AttemptResult(
-            outcome=outcome, attempt=attempt,
-            writes=tuple(self.ledger.writes[before:]),
-            journal=tuple(self.journal), reason=reason, draft_id=did,
-            preview_digest=pv.digest())
+    # -- the ONE approval gate, called by rehearse_api with REAL inputs ----
+    def _approval_gate(self, **kw):
+        self.gate_calls += 1
+        attempt = self.current_attempt
+        pv = self.preview(attempt)
+        a = self.approvals.get(attempt)
         try:
-            if a is None or type(a) is not BatchApproval:
+            if a is None:
                 raise Refuse("no human approval for this attempt: zero writes")
-            if a.attempt != attempt or a.preview_digest != pv.digest() \
-                    or a.run_id != self.policy.run_id \
-                    or a.owner != self.policy.identity():
+            if a.attempt != attempt:
                 raise Refuse("an old approval is reused for this attempt")
-            if pv.digest() != self.preview(attempt).digest():
-                raise Refuse("changed manifest or target after approval")
-            # The independent anchor is an EXTERNAL input: never recomputed
-            # from this simulation's own fields, never replaced by a writer.
-            if self.independent_anchor is not None:
-                anchor = self.independent_anchor
-                if anchor.source != "trusted-caller-first-review-anchor-v1" \
-                        or anchor.scope != "necessary-condition-only" \
-                        or anchor.phase != "review" \
-                        or anchor.run_id != a.run_id \
-                        or anchor.attempt != attempt:
-                    raise Refuse("independent anchor is bound to another round")
-                if anchor.digest() == pv.digest() or \
-                        anchor.verdict_digest in (
-                            pv.digest(), pv.policy_digest, pv.batch_digest,
-                            pv.manifest_digest, pv.create_request_digest,
-                            pv.source_digest, a.digest()):
-                    raise Refuse("independent anchor was self-computed")
-            # Existing, ALREADY CONFIRMED draft only.  Unknown create result
-            # must stop; never resend create and never adopt a strange draft.
-            rel = self.ledger.releases
-            if len(rel) > 1:
-                raise Refuse("multiple drafts: stop")
-            did = str(rel[0]["id"]) if rel else ""
-            if rel:
-                self._verify_draft(did, pv)
-                if any(x["name"] not in self.order for x in
-                       self.ledger.asset_rows(did)):
-                    raise Refuse("unknown asset on the confirmed draft")
-            self.recheck(preview=pv, approval=a, attempt=attempt, did=did)
-            # ATOMIC one-time consumption, immediately before the first POST.
-            self.leases.consume(self.policy.run_id, attempt)
-            self.journal.append(("lease-consumed", attempt, a.digest()))
-            if not did:
-                self.recheck(preview=pv, approval=a, attempt=attempt)
-                self.ledger.create(dict(self.policy.create_body))
-                # The ID comes from the ACTUAL 201 response, never pre-made.
-                did = str(self.ledger.releases[0]["id"])
-                self._verify_draft(did, pv)
-            own = {x["name"] for x in self.ledger.asset_rows(did)}
-            for row in self.rows:
-                if row["name"] in own:
-                    continue
-                self.recheck(preview=pv, approval=a, attempt=attempt, did=did)
-                self.ledger.upload(did, dict(row), self.contents)
-                own.add(row["name"])
-            self.recheck(preview=pv, approval=a, attempt=attempt, did=did)
-            final = self.ledger.asset_rows(did)
-            if {x["name"] for x in final} != set(self.order) or len(final) != 29:
-                raise Refuse("final read-back is not the complete 29-asset draft")
-            self.leases.finish(self.policy.run_id, attempt, "complete")
+            self.recheck(preview=pv, approval=a, attempt=attempt, **kw)
+            # ATOMIC external consumption: one approval, one attempt, once.
+            claim = self.store.claim(self.policy.run_id, attempt,
+                                     a.digest(), pv.digest(),
+                                     self.evidence.anchor.digest())
+            self.journal.append(("lease-consumed", attempt, claim["state"]))
+            self.journal.append(("verified", attempt,
+                                 self.evidence.first_verdict.verdict_digest))
+        except (Refuse, ap.Refuse, fr.Refuse, ga.ApiRefuse) as e:
+            self.journal.append(("gate-stopped", attempt, str(e)))
+            return {"allowed": False, "reason": str(e),
+                    "approval-count": len(self.approvals),
+                    "verify-approval-calls": self.verify_approval_calls}
+        return {"allowed": True, "attempt": attempt,
+                "approval-digest": a.digest(),
+                "anchor-digest": self.evidence.anchor.digest(),
+                "approval-count": len(self.approvals),
+                "verify-approval-calls": self.verify_approval_calls}
+
+    def _observer(self, **kw):
+        calls = tuple(kw["calls"])
+        self.observer_calls.append(calls)
+        self.journal.append(("call-log", self.current_attempt, len(calls)))
+
+    # -- the SINGLE real execution path -----------------------------------
+    def run_attempt(self, attempt: str, *, approval: BatchApproval | None = None,
+                    preview: ApprovalPreview | None = None,
+                    with_offline_authorization: bool = True, fail=None) -> AttemptResult:
+        """Delegate to rehearse_api -> draft_plan -> apply_draft_plan ->
+        ga.WriteTransport -> offline_simulator.Fixture.sender.
+
+        No local simulated writer is used.  The outer ``approval_gate`` result
+        is consumed by ``rehearse_api`` before the first modifying request.
+        """
+        _dec(attempt, "attempt")
+        self.current_attempt = attempt
+        pv = preview or self.previews.get(attempt) or self.preview(attempt)
+        if approval is not None:
+            if attempt in self.approvals:
+                raise Refuse("an approval was already recorded for this attempt")
+            self.approvals[attempt] = approval
+        before = len(self.fixture.log.calls)
+        gate = {"allowed": None}
+        result = lambda outcome, reason, did="", report=None: AttemptResult(
+            outcome=outcome, attempt=attempt,
+            writes=tuple(dict(x) for x in self.fixture.log.calls[before:]
+                         if x["method"] != "GET"),
+            journal=tuple(self.journal), reason=reason, draft_id=did,
+            preview_digest=pv.digest(),
+            report=report or {})
+        try:
+            def gate_hook(**kw):
+                gate["allowed"] = self._approval_gate(**kw)
+                return gate["allowed"]
+
+            report = ra.rehearsal(
+                fixture=self.fixture, store=self.store,
+                fail=dict(self.fixture.fail, **(fail or {})),
+                with_offline_authorization=with_offline_authorization,
+                approval_gate=gate_hook, observer=self._observer)
+            self.reports[attempt] = report
+            g = gate["allowed"]
+            if not g or not g.get("allowed"):
+                return result("stopped",
+                              "approval gate refused: " + str(
+                                  (g or {}).get("reason", "no gate result")),
+                              str(report.get("confirmed-draft-id") or ""),
+                              report)
+            did = str(report.get("confirmed-draft-id") or "")
+            # The ACTUAL 201 ID was read back by ga.WriteTransport._create;
+            # the same ID then owns the 29 ordered uploads.
+            if report.get("offline-write-outcome") != "complete" \
+                    or report.get("final-assets") != 29 \
+                    or report.get("final-draft-id") != did:
+                return result("stopped", "real chain did not complete the same draft",
+                              did, report)
             self.journal.append(("complete", attempt, did))
-            return result("complete", "one approval -> 1 create + 29 uploads", did)
-        except Refuse as e:
-            reason = str(e)
-            did = str(self.ledger.releases[0]["id"]) if self.ledger.releases else ""
-            self.journal.append(("stopped", attempt, reason))
-            if self.leases.states.get(
-                    self.leases.key(self.policy.run_id, attempt)) == "in-progress":
-                self.leases.finish(self.policy.run_id, attempt, "stopped")
-            return result("stopped", reason, did)
+            return result("complete", "verified approval -> 1 create + 29 uploads",
+                          did, report)
+        except (Refuse, ap.Refuse, fr.Refuse, ga.ApiRefuse,
+                sim.OfflineRefuse, OSError) as e:
+            self.journal.append(("stopped", attempt, str(e)))
+            return result("stopped", str(e),
+                          str(getattr(self.fixture, "trusted_record", {})
+                              .get("draft-id") or ""), {})
+
+
+def kw_read_errors(plan: dict) -> bool:
+    """A real plan's conflict from a read error is never treated as absence."""
+    return plan["outcome"] == "conflict" and any(
+        "read error" in str(c) for c in plan["conflicts"])
 
 
 def _author_ok(author) -> bool:

@@ -19,14 +19,14 @@ isolated offline test double exist.
 | `receipt.py` | Externally reviewed first-production `Receipt`: V/R/B, inventory ID/outer SHA, plan SHA, sums SHA, parity SHA and 29 canonical asset fingerprints. |
 | `github_api.py` | Strictly bounded real REST adapter: read endpoints, read view, streaming handles, an explicitly authorized write entry, and the credential/log policy. Its `urllib_sender` is for a future pinned writer only; **no CLI here constructs it**. |
 | `offline_simulator.py` | Independent offline transport whose response SHAPES were read-only checked against `gh api` on run 48695652290 and WIRING-26. It has its own write gate, never opens a socket, and never imports `urllib_sender`. |
-| `rehearse_api.py` | Runnable rehearsal that uses the same production logic and patches `urllib_sender` out for the entire run. Its `FileAttemptStore` is an isolated offline test double, NOT cross-attempt production storage. |
+| `rehearse_api.py` | Runnable rehearsal that uses the same production logic and patches `urllib_sender` out for the entire run. Its `FileAttemptStore` is an isolated offline test double, NOT cross-attempt production storage. Three OFFLINE-ONLY hooks (`fixture`, `approval_gate`, `observer`) let the separately reviewed owner-batch gate drive the SAME real chain; no CLI flag sets them. |
 | `parity_evidence.py` | Std-lib-only inventory-side parity parser: six reviewed top-level digest fields, strict case equality and a bounded single-gzip `app/parts.txt` reader for the real Web module. |
-| `test_fork_release.py` | 41 behaviour tests of the pure logic. |
-| `test_github_api.py` | 40 adapter, receipt, streaming, three-checkpoint, publisher-final, parts.txt, persistence, write-boundary and rehearsal tests. |
+| `test_fork_release.py` | 45 behaviour tests of the pure logic. |
+| `test_github_api.py` | 107 adapter, receipt, streaming, three-checkpoint, publisher-final, parts.txt, persistence, write-boundary and rehearsal tests. |
 | `approval.py` | Pure, offline per-round approval judgement: one `necessary-condition-only` verdict from six trust slots, no socket, CLI, sender, credential or file access. |
 | `test_approval.py` | Offline std-lib-only tests of the approval judgement with synthetic data and a socket test double during execution. |
-| `owner_batch.py` | Isolated LOCAL SIMULATION of the #26 owner-approval / first-batch flow: one fixed owner identity, one human approval per attempt, one explicit create request plus the ordered 29-asset batch, atomic one-time lease and fail-closed rechecks. No socket, CLI, sender, credential or real write. |
-| `test_owner_batch.py` | 42 offline behaviour tests of that simulation with synthetic data; consumes (never weakens) `approval.py` and the real `expected_asset_names` matrix. |
+| `owner_batch.py` | `pc26-owner-batch-v2` approval gate for the #26 owner-approval / first-batch flow. It delegates to the ONE real offline execution chain and adds an independent fixed owner identity, one human approval per attempt, an independent first-verdict anchor, an external cross-instance atomic lease and fail-closed rechecks. Historical v1 in-memory fixtures are retained only as read-only regression objects. |
+| `test_owner_batch.py` | 42 offline integration tests of the real chain with synthetic data; consumes (never weakens) `approval.py` and the real `expected_asset_names` matrix. |
 
 ## Approval module: offline necessary condition only
 
@@ -61,7 +61,7 @@ is installed here.
 python -I -S -B -m unittest discover -s .github/fork-release -p "test_approval.py" -v
 ```
 
-## Owner approval and first-batch flow: offline simulation only
+## Owner approval and first-batch flow: offline integration (v2)
 
 The #26 decision is that GitHub Actions creates the draft and uploads the
 attachments, the fixed original owner approves by hand, and the owner may both
@@ -395,7 +395,11 @@ python3 .github/fork-release/rehearse_api.py --fail <label>
 sha256sum .github/fork-release/*.py
 ```
 
-81 behaviour tests (41 pure logic + 40 adapter/rehearsal) cover the reviewed
+The current offline suite is 308 discovered tests (45 pure logic + 107
+adapter/rehearsal + 114 approval + 42 owner-batch integration), one pre-existing
+skip (real product ZIP absent). The counts below describe the original
+81-test subset; the two original rehearsals and all old regressions are kept
+unchanged. Those tests cover the reviewed
 matrix, real-archive grouping, source and Lite-output binding, sidecar/inner
 verification/provenance/ABI/packager/finalWasm, fixed consumer commit, parity
 negatives, `B=1`/`J=2` retries, exact job names, three-checkpoint contracts
