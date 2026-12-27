@@ -21,12 +21,12 @@ isolated offline test double exist.
 | `offline_simulator.py` | Independent offline transport whose response SHAPES were read-only checked against `gh api` on run 48695652290 and WIRING-26. It has its own write gate, never opens a socket, and never imports `urllib_sender`. |
 | `rehearse_api.py` | Runnable rehearsal that uses the same production logic and patches `urllib_sender` out for the entire run. Its `FileAttemptStore` is an isolated offline test double, NOT cross-attempt production storage. Three OFFLINE-ONLY hooks (`fixture`, `approval_gate`, `observer`) let the separately reviewed owner-batch gate drive the SAME real chain; no CLI flag sets them. |
 | `parity_evidence.py` | Std-lib-only inventory-side parity parser: six reviewed top-level digest fields, strict case equality and a bounded single-gzip `app/parts.txt` reader for the real Web module. |
-| `test_fork_release.py` | 45 behaviour tests of the pure logic. |
-| `test_github_api.py` | 107 adapter, receipt, streaming, three-checkpoint, publisher-final, parts.txt, persistence, write-boundary and rehearsal tests. |
+| `test_fork_release.py` | Behaviour tests of the pure logic. |
+| `test_github_api.py` | Adapter, receipt, streaming, three-checkpoint, publisher-final, parts.txt, persistence, write-boundary and rehearsal tests. |
 | `approval.py` | Pure, offline per-round approval judgement: one `necessary-condition-only` verdict from six trust slots, no socket, CLI, sender, credential or file access. |
 | `test_approval.py` | Offline std-lib-only tests of the approval judgement with synthetic data and a socket test double during execution. |
 | `owner_batch.py` | `pc26-owner-batch-v2` approval gate for the #26 owner-approval / first-batch flow. It delegates to the ONE real offline execution chain and adds an independent fixed owner identity, one human approval per attempt, an independent first-verdict anchor, an external cross-instance atomic lease and fail-closed rechecks. Historical v1 in-memory fixtures are retained only as read-only regression objects. |
-| `test_owner_batch.py` | 54 offline integration tests of the real chain with synthetic data; consumes (never weakens) `approval.py` and the real `expected_asset_names` matrix. |
+| `test_owner_batch.py` | Offline integration tests of the real chain with synthetic data; consumes (never weakens) `approval.py` and the real `expected_asset_names` matrix. |
 
 ## Approval module: offline necessary condition only
 
@@ -466,12 +466,10 @@ python3 .github/fork-release/rehearse_api.py --fail <label>
 sha256sum .github/fork-release/*.py
 ```
 
-The last full run discovered 320 tests (45 pure logic + 107 adapter/rehearsal
-+ 114 approval + 54 owner-batch integration) with one pre-existing skip (real
-product ZIP absent); the owner-batch module has since gained regressions, so
-re-run the discovery rather than relying on that number. The counts below describe the original
-81-test subset; the two original rehearsals and all old regressions are kept
-unchanged. Those tests cover the reviewed
+Run the discovery above to see the current test set rather than relying on a
+fixed count: one pre-existing skip remains when the old real product ZIP is
+absent from this machine, and the two original rehearsals and all old
+regressions are kept unchanged. The descriptions below cover the reviewed
 matrix, real-archive grouping, source and Lite-output binding, sidecar/inner
 verification/provenance/ABI/packager/finalWasm, fixed consumer commit, parity
 negatives, `B=1`/`J=2` retries, exact job names, three-checkpoint contracts
