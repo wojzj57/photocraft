@@ -26,7 +26,7 @@ isolated offline test double exist.
 | `approval.py` | Pure, offline per-round approval judgement: one `necessary-condition-only` verdict from six trust slots, no socket, CLI, sender, credential or file access. |
 | `test_approval.py` | Offline std-lib-only tests of the approval judgement with synthetic data and a socket test double during execution. |
 | `owner_batch.py` | `pc26-owner-batch-v2` approval gate for the #26 owner-approval / first-batch flow. It delegates to the ONE real offline execution chain and adds an independent fixed owner identity, one human approval per attempt, an independent first-verdict anchor, an external cross-instance atomic lease and fail-closed rechecks. Historical v1 in-memory fixtures are retained only as read-only regression objects. |
-| `test_owner_batch.py` | 42 offline integration tests of the real chain with synthetic data; consumes (never weakens) `approval.py` and the real `expected_asset_names` matrix. |
+| `test_owner_batch.py` | 52 offline integration tests of the real chain with synthetic data; consumes (never weakens) `approval.py` and the real `expected_asset_names` matrix. |
 
 ## Approval module: offline necessary condition only
 
@@ -61,17 +61,44 @@ is installed here.
 python -I -S -B -m unittest discover -s .github/fork-release -p "test_approval.py" -v
 ```
 
-## Owner approval and first-batch flow: offline integration (v2)
+## Owner approval and first-batch flow: offline integration (v2/v3)
 
 The #26 decision is that GitHub Actions creates the draft and uploads the
 attachments, the fixed original owner approves by hand, and the owner may both
-initiate and approve. `owner_batch.py` develops and verifies that flow **only
-offline**; the decision itself authorises no real write. It consumes the
-existing `approval.verify_approval` as one `necessary-condition-only` verdict
-(its `scope`, `SCHEMA` and four `REQUIRES` are untouched) and adds the missing
-explicit state machine: an independently fixed `OwnerIdentity` in
-`OwnerPolicy`, a per-attempt `BatchApproval`, an atomic one-time `AttemptLedger`
-lease, and an isolated in-memory `SimulatedLedger` stand-in for the draft.
+initiate and approve. The decision itself authorises no real write; this
+directory develops and verifies the flow **only offline**.
+
+`owner_batch.py` is the approval gate of the ONE real offline execution path.
+`run_attempt` delegates to `rehearse_api.rehearsal(fixture=..., approval_gate=...,
+observer=..., store=..., with_offline_authorization=True)`, which calls
+`fr.draft_plan` / `fr.apply_draft_plan(dry_run=False)` ->
+`ga.WriteTransport` / `ga.WriteAuthorization.check_authorization` ->
+`ga.Client.build/_send/json_call` -> `offline_simulator.Fixture.sender`.  Every
+modifying request asserted by `test_owner_batch.py` is a real `CallLog` row
+from that chain; the historical v1 `SimulatedLedger` and in-memory
+`AttemptLedger` are retained ONLY as read-only regression fixtures and are
+never an execution path. `rehearse_api.py` gained three offline-only hooks;
+its CLI entry and the `urllib_sender` guard are unchanged. The gate's result
+is CONSUMED: `rehearsal` returns early with `approval-gate-refused` unless it
+is an explicit `{"allowed": True, ...}` dict.
+
+The independent caller holds, before any write, an immutable
+`CallerEvidence`: the `fr.FrozenUpstream` first-source record, the
+`rc.Receipt`/29 fingerprints and plan SHA, the real `fr.draft_plan` intent,
+the FIRST successful `approval.ApprovalVerdict` plus its
+`IndependentAnchor`, the pc26-v5 short note, and the caller-sealed complete
+ordered 29-row payload (name/size/sha256, global sums last) computed by
+`seal_ordered_batch` from the real `fr.build_inventory` bytes.
+`verify_owner_decision` calls the reviewed `ap.verify_approval` with the
+caller's real trust slots; `recheck` compares the REAL `expected` bytes and
+every real upload intent against those sealed rows, plus the receipt, plan,
+frozen upstream, anchor, writer verdict and note, before the first POST. The
+approval preview, its note, the `BatchApproval` digest and the exclusive lease
+all bind the same batch digest; no post-approval resealing and no synthetic
+constant byte map. The writer CANNOT rebuild a trusted anchor or batch from
+inputs still awaiting verification. The owner policy is version-isolated as
+`pc26-owner-batch-v2` (`pc26-v5`'s `scope`, `SCHEMA` and four `REQUIRES` are
+untouched); the old `pc26-owner-batch-v1` objects remain historical fixtures.
 
 `ApprovalPreview.display()` is what the human sees and binds before approving:
 repository, version, source (F/Y), run/attempt, inventory, the exact create
@@ -82,39 +109,64 @@ are included; `SHA256SUMS.txt` is last. No draft number is known or invented
 before the create. `record_human_approval` separates the observed *initiator*
 from the *actual approver*: only the frozen official owner identity is accepted
 — there is no general self-review switch that would let another account in,
-even though the owner may initiate and approve the same attempt.
+even though the owner may initiate and approve the same attempt. The preview
+`create_body` is a policy display copy; the real create payload is built by
+`ga._body` from `fr.marker(s)` and read back in `WriteTransport._create`.
 
 `seal_independent_anchor` accepts ONLY a real `approval.ApprovalVerdict` from
-the first successful review judgement; the writer cannot recompute or replace
-that external anchor. `check_rerun_order` requires a new attempt's approval to
-be strictly later than every settled earlier attempt's approval.
+the first successful review judgement. `check_rerun_order` requires a new
+attempt's approval to be strictly later than every earlier approval AND every
+earlier attempt's EXTERNAL lease to be settled (except an unresolved create
+intent, which is blocked at the gate instead). `fr.apply_draft_plan` itself
+re-reads the state and re-runs `draft_plan` before EVERY POST; a read error
+stops all writes.
 
-`run_attempt` never writes without that attempt's own approval. It rechecks the
-frozen first-source anchor, the create request, the full ordered manifest and
-the approved batch before every simulated POST, and consumes the one-time lease
-immediately before the first one. The first attempt sends ONE create request;
-after the local 201 it reads back by the **actual** returned ID, verifies
-author/tag/repository/F/marker, then uses the SAME approval for the whole
-ordered batch — no pre-made ID and no second approval. Replaying the same
-attempt adds zero writes. After a partial failure a new attempt needs a NEW
-approval and fills only the missing items of the SAME confirmed draft; it never
-recreates, overwrites or publishes. An unknown/lost create result stops and is
-never resent; a later approved attempt only fills the confirmed draft. Old
-approvals, a changed manifest/target, the wrong person, source drift and no
-approval all stop with zero writes.
+One-time consumption uses an `ExternalAttemptStore` implementing the reviewed
+`ga.AttemptStore` contract with exclusive file creation (`O_CREAT | O_EXCL`)
+in a dedicated temporary directory. It is SHARED by independent executor
+instances and also gates `ga.WriteTransport._create` through the same record;
+a new object with an empty in-memory dict cannot reset it. The immutable
+production batch `B` (`ga._attempt_record`, fixed at 1) is distinct from the
+current authorization attempt `J`: `bind_authorization_attempt` binds J, and
+`confirm` checks the claim's R/attempt against J, never against B. `confirm`
+also records the shared create intent before the POST; after a lost create
+response NO new approval (even in a reopened executor with an empty release
+list) may resend create — only a proven, confirmed draft may continue with
+uploads. A read error that stopped the chain before the gate, with zero
+modifying requests, settles the attempt so a later newly-approved J may run.
+Offline tests prove two instances, reopening the same ledger, simultaneous
+competition (one winner), legitimate settled J2, and both lost-201 variants.
+Local exclusive creation is proven; **cloud durable/cross-host exclusion is
+not**.
 
-**This is a local simulated ledger, not a production guarantee.** Replayable
-pure functions and an in-memory test double do not prove real GitHub comment
-round-trips, protected environments, hidden settings, the writer DAG/output
-anchor, real `WriteAuthorization`/`WriteTransport` behaviour, a real 201 and
-read-back, artifact durability, cloud field availability, token scope,
-cross-attempt persistence or publication. `publish` stays 0; no workflow,
-permission, environment, tag, draft, upload, signature, PR or release was
-created or changed. Nothing here is wired into a workflow or enabled.
+`run_attempt` never writes without that attempt's own approval. The first
+attempt sends ONE create request; `ga.WriteTransport._create` reads back by
+the **actual** 201 ID and verifies author/tag/repository/F/marker, then the
+SAME approval uploads the whole ordered 29-asset batch — no pre-made ID and no
+second approval. `publish` stays 0. Replaying the same attempt adds zero
+modifications. After a partial failure a NEW attempt needs a NEW approval and
+fills only the missing items of the SAME confirmed draft; it never recreates,
+overwrites or publishes. Old approvals, a missing/replaced/self-computed
+anchor, a changed manifest/target/source or wrong batch, a wrong short note,
+the wrong person and no approval all stop with zero modifying requests.
+
+**Not verified / not claimed:** real GitHub/Actions manual approvals and
+protected-environment comment round-trips, hidden settings, the writer DAG
+and real success-output anchor, `WriteAuthorization`/`WriteTransport` against
+a real sender, a real 201/read-back, artifact durability, cloud field
+availability, token scope, cross-host durable exclusion, cross-request
+transactionality, and publication. No workflow, CI, YAML, permission,
+environment, ruleset, tag, draft, upload, signature, PR, merge, push or
+release was created or changed; nothing is wired into a workflow or enabled
+for production. Local synthetic bytes, a simulated REST fixture, replayable
+pure functions and a temporary-directory ledger are offline evidence only.
 
 ```sh
 python -I -S -B -m unittest discover -s .github/fork-release -p "test_owner_batch.py" -v
 python -I -S -B -m unittest discover -s .github/fork-release -p 'test_*.py' -v
+python -I -S -B .github/fork-release/rehearse_api.py
+python -I -S -B .github/fork-release/rehearse_api.py --offline-write-rehearsal
+python -I -S -B -m py_compile .github/fork-release/*.py
 ```
 
 ## Read and write endpoint shapes
@@ -395,8 +447,8 @@ python3 .github/fork-release/rehearse_api.py --fail <label>
 sha256sum .github/fork-release/*.py
 ```
 
-The current offline suite is 308 discovered tests (45 pure logic + 107
-adapter/rehearsal + 114 approval + 42 owner-batch integration), one pre-existing
+The current offline suite is 318 discovered tests (45 pure logic + 107
+adapter/rehearsal + 114 approval + 52 owner-batch integration), one pre-existing
 skip (real product ZIP absent). The counts below describe the original
 81-test subset; the two original rehearsals and all old regressions are kept
 unchanged. Those tests cover the reviewed

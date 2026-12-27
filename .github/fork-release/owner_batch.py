@@ -294,7 +294,8 @@ class ApprovalPreview:
                 "create_request_digest": self.create_request_digest,
                 "manifest_digest": self.manifest_digest,
                 "batch_digest": self.batch_digest,
-                "source_digest": self.source_digest}
+                "source_digest": self.source_digest,
+                "batch": [dict(x) for x in self.batch]}
 
     def digest(self) -> str:
         return h(self.object())
@@ -508,8 +509,15 @@ def verify_owner_decision(*, policy: OwnerPolicy, batch_approval: BatchApproval,
 
 
 def check_rerun_order(approvals: dict, new: BatchApproval,
-                      leases) -> None:
-    """Real UTC order: one NEW approval AFTER settled earlier attempts."""
+                      leases: ExternalAttemptStore) -> None:
+    """Real UTC order: one NEW approval AFTER settled earlier attempts.
+
+    Restores the reviewed v1 precondition against the v2 EXTERNAL shared
+    attempt record: every earlier attempt must have reached a settled lease
+    state before a new attempt may be approved.  ``leases`` is a real
+    ``ExternalAttemptStore`` (or a compatible object with ``state``), never a
+    fresh in-memory dict, so a new executor instance cannot reset it.
+    """
     _utc(new.approved_at, "new approval time")
     for attempt, old in approvals.items():
         if attempt == new.attempt:
@@ -517,6 +525,13 @@ def check_rerun_order(approvals: dict, new: BatchApproval,
         if _utc(new.approved_at, "new approval time") <= _utc(
                 old.approved_at, "earlier approval time"):
             raise Refuse("new approval predates an earlier attempt's approval")
+        state = leases.state(old.run_id, attempt)
+        # A lost create response leaves the lease deliberately UNRESOLVED so
+        # a later approval cannot blindly recreate; that is not "unsettled"
+        # in the timing sense.  The shared create intent blocks the POST.
+        if state not in ("settled",) and not (
+                state == "approved" and leases.unresolved_create(old.run_id)):
+            raise Refuse("an earlier attempt has not settled")
 
 
 # ---------------------------------------------------------------------------
@@ -538,24 +553,32 @@ class ExternalAttemptStore(ga.AttemptStore):
     root: Path = Path("unused")
     persistent: bool = True
     lease_dir: str = "owner-leases"
+    # Set ONLY by OwnerBatchFlow from the caller's current approval; the
+    # immutable production batch B is never used as J.
+    current_authorization_attempt: str = ""
 
     @property
     def lease_root(self) -> Path:
         return self.root / self.lease_dir
 
     def _path(self, record: dict) -> Path:
-        # ga.WriteTransport._create calls confirm() with the reviewed
-        # _attempt_record, whose attempt field is "B" (production attempt),
-        # while THIS owner gate's attempt is the writer "J".  Both are bound
-        # here so the same external lease gates create and the approval.
+        """One lease per (production run R, AUTHORIZATION attempt J).
+
+        ``ga.WriteTransport._create`` calls confirm() with the reviewed
+        ``_attempt_record`` whose "B" is the IMMUTABLE production batch (=1),
+        NOT this round's authorization attempt J.  The owner gate's J is
+        carried separately by ``current_authorization_attempt``; a fresh
+        executor sets it from the caller's approval, never from B.  A J=2
+        approval can therefore never claim the B=1 lease, and vice versa.
+        """
         run = _dec(str(record.get("R", "")), "lease.R")
         raw = record.get("attempt")
         if raw in (None, ""):
             raw = record.get("J")
         if raw in (None, ""):
-            raw = record.get("B")
+            raw = self.current_authorization_attempt
         if raw in (None, ""):
-            raise Refuse("lease.attempt: no attempt or production B")
+            raise Refuse("lease.attempt: no authorization attempt was bound")
         attempt = _dec(str(raw), "lease.attempt")
         self.lease_root.mkdir(parents=True, exist_ok=True)
         return self.lease_root / (run + "-" + attempt + ".json")
@@ -572,6 +595,28 @@ class ExternalAttemptStore(ga.AttemptStore):
         if claim is None or not claim.get("approval-digest") \
                 or claim.get("state") not in ("approved", "settled"):
             raise ga.ApiRefuse("create attempt has no sealed owner approval lease")
+        # The writer's _attempt_record must belong to the SAME (R, J) as the
+        # sealed approval lease; B is the immutable production batch and is
+        # deliberately NOT compared to J.
+        if str(claim.get("R", "")) != str(record.get("R", "")) \
+                or str(claim.get("attempt", "")) != \
+                str(self.current_authorization_attempt):
+            raise ga.ApiRefuse("create attempt lease is for another attempt")
+        # A08: the create intent is SHARED across every J of this production
+        # batch.  Once a create POST was sent with an unknown result, no
+        # later approved attempt may send another create; only a proven,
+        # confirmed draft ID may continue with uploads.
+        if claim.get("create-attempted") is True:
+            raise ga.ApiRefuse("unresolved create intent: never resend create")
+        for other in self.lease_root.glob("*.json"):
+            rec = json.loads(other.read_text(encoding="utf-8"))
+            if rec.get("R") == str(record.get("R", "")) \
+                    and rec.get("create-attempted") is True:
+                raise ga.ApiRefuse("unresolved create intent: never resend create")
+        cur = dict(claim, **{"create-attempted": True})
+        tmp = self._path(claim).with_suffix(".tmp")
+        tmp.write_text(json.dumps(cur, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self._path(claim))
         return {**record, "create-attempted": True}
 
     def complete(self, record: dict, result: dict) -> None:
@@ -589,7 +634,8 @@ class ExternalAttemptStore(ga.AttemptStore):
 
     # -- owner-approval lease (atomic) -------------------------------------
     def claim(self, run_id: str, attempt: str, approval_digest: str,
-              preview_digest: str, anchor_digest: str) -> dict:
+              preview_digest: str, anchor_digest: str,
+              batch_digest: str = "") -> dict:
         """ATOMIC one-time consumption; only ONE instance can win."""
         _dec(run_id, "run_id")
         _dec(attempt, "attempt")
@@ -599,7 +645,8 @@ class ExternalAttemptStore(ga.AttemptStore):
         rec = {"R": run_id, "attempt": attempt,
                "approval-digest": approval_digest,
                "preview-digest": preview_digest,
-               "anchor-digest": anchor_digest, "state": "approved",
+               "anchor-digest": anchor_digest,
+               "batch-digest": batch_digest or "", "state": "approved",
                "result": None}
         p = self._path(rec)
         try:
@@ -621,6 +668,45 @@ class ExternalAttemptStore(ga.AttemptStore):
     def state(self, run_id: str, attempt: str) -> str:
         return (self.read({"R": run_id, "attempt": attempt}) or {}).get(
             "state", "new")
+
+    def unresolved_create(self, run_id: str) -> bool:
+        """A create POST was sent with an unknown result in ANY attempt J."""
+        for p in self.lease_root.glob("*.json"):
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            if rec.get("R") == str(run_id) \
+                    and rec.get("create-attempted") is True:
+                return True
+        return False
+
+    def bind_authorization_attempt(self, attempt: str) -> None:
+        """Bind THIS round's J for confirm(), never the immutable batch B."""
+        object.__setattr__(self, "current_authorization_attempt",
+                           _dec(attempt, "authorization attempt"))
+
+    def settle_read_error(self, run_id: str, attempt: str,
+                          report: dict) -> None:
+        """A chain that stopped on a READ error before the gate is settled.
+
+        The rehearsal report proves zero modifying requests; a NEW approval
+        may then start the next J.  This NEVER applies to an unknown create
+        result (a POST was sent), which keeps its unresolved create intent.
+        """
+        if report.get("modifying-requests") or report.get(
+                "offline-modifying-requests") or not report.get("read-errors"):
+            raise Refuse("cannot settle an attempt without a real read error")
+        body = {"R": run_id, "attempt": attempt,
+                "approval-digest": "", "preview-digest": "",
+                "anchor-digest": "", "batch-digest": "",
+                "state": "settled", "result": {"status": "read-error-zero-write"},
+                "create-attempted": False}
+        p = self._path(body)
+        if p.is_file():
+            return
+        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(body, fp, sort_keys=True)
+            fp.flush()
+            os.fsync(fp.fileno())
 
 
 # ---------------------------------------------------------------------------
@@ -745,10 +831,18 @@ class AttemptResult:
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class CallerEvidence:
-    """Independent caller's ALREADY reviewed inputs; never rebuilt by writer."""
+    """Independent caller's ALREADY reviewed inputs; never rebuilt by writer.
+
+    ``batch_digest`` seals the COMPLETE ordered 29-row payload (name, size and
+    sha256 of each asset, global sums last) computed by the caller from the
+    real ``fr.build_inventory`` result, BEFORE any approval.  It is the
+    binding between what the owner saw and what the real chain may POST.
+    """
     frozen_upstream: fr.FrozenUpstream
     receipt_digest: str
     plan_digest: str
+    batch_digest: str
+    batch_rows: tuple
     anchor: IndependentAnchor
     first_verdict: object            # real approval.ApprovalVerdict
     trust_slots: dict                # real ap.verify_approval trust slots
@@ -756,18 +850,41 @@ class CallerEvidence:
     note: str                        # pc26-v5 approval short note
 
     def digest(self) -> str:
-        return h({"source": "pc26-owner-batch-caller-evidence-v2",
+        return h({"source": "pc26-owner-batch-caller-evidence-v3",
                   "frozen_upstream": self.frozen_upstream.as_mapping(),
                   "receipt_digest": self.receipt_digest,
                   "plan_digest": self.plan_digest,
+                  "batch_digest": self.batch_digest,
                   "anchor_digest": self.anchor.digest(),
                   "first_verdict_digest": self.first_verdict.verdict_digest,
                   "source_digest": self.source_digest,
                   "note": self.note})
 
 
-def build_caller_evidence(*, frozen_upstream, receipt, plan, first_verdict,
-                          trust_slots, source_digest, note) -> CallerEvidence:
+def seal_ordered_batch(expected: dict, order: tuple) -> tuple:
+    """The caller's FULL ordered 29-row payload from REAL reviewed bytes.
+
+    ``expected`` is the ``fr.build_inventory`` asset byte map; ``order`` is
+    the reviewed upload order.  No synthetic constant byte map is used, and
+    no input awaiting verification is re-sealed by the writer.
+    """
+    if type(expected) is not dict or set(expected) != set(order) \
+            or len(order) != 29 or order[-1] != fr.SHA256SUMS_NAME:
+        raise Refuse("cannot seal a batch that is not the exact ordered 29")
+    rows = []
+    for i, name in enumerate(order):
+        blob = expected[name]
+        if type(blob) not in (bytes, bytearray) or not blob:
+            raise Refuse("cannot seal a non-bytes or empty asset")
+        sha = hashlib.sha256(blob).hexdigest()
+        rows.append({"order": i, "name": name, "size": len(blob),
+                     "sha256": sha})
+    return tuple(rows)
+
+
+def build_caller_evidence(*, frozen_upstream, receipt, plan, batch,
+                          first_verdict, trust_slots, source_digest,
+                          note) -> CallerEvidence:
     """Seal the independent caller's reviewed evidence ONCE, by value."""
     if type(frozen_upstream) is not fr.FrozenUpstream:
         raise Refuse("no independently sealed frozen upstream record")
@@ -781,6 +898,14 @@ def build_caller_evidence(*, frozen_upstream, receipt, plan, first_verdict,
             or type(note) is not str or not note.startswith(ap.NOTE_PREFIX):
         raise Refuse("no independently verified approval trust slots or note")
     _digest(source_digest, "source_digest")
+    hb = batch_digest(batch)
+    # The sealed rows MUST equal the reviewed receipt's 29 fingerprints.
+    fps = tuple(dict(x) for x in sorted(receipt.fingerprints,
+                                        key=lambda x: x["name"]))
+    if fps != tuple({"name": r["name"], "bytes": r["size"],
+                     "sha256": r["sha256"]} for r in sorted(
+                         batch, key=lambda x: x["name"])):
+        raise Refuse("sealed batch does not match the reviewed receipt")
     anchor = seal_independent_anchor(first_verdict)
     if trust_slots.get("now") is None:
         raise Refuse("trust slots have no reliable UTC")
@@ -795,6 +920,7 @@ def build_caller_evidence(*, frozen_upstream, receipt, plan, first_verdict,
         plan_digest=h({k: ("" if v is None else v)
                        for k, v in plan.items()
                        if k not in ("writes", "conflicts")}),
+        batch_digest=hb, batch_rows=tuple(dict(x) for x in batch),
         anchor=anchor, first_verdict=first_verdict,
         trust_slots=dict(trust_slots), source_digest=source_digest, note=note)
 
@@ -822,7 +948,9 @@ class OwnerBatchFlow:
         self.evidence = evidence          # immutable external inputs
         self.fixture = fixture
         self.order = tuple(order)
-        self.rows = tuple(rows)
+        # The approval preview shows the CALLER-SEALED real 29-row payload,
+        # never a synthetic constant byte map rebuilt from local fields.
+        self.rows = tuple(dict(x) for x in evidence.batch_rows)
         self.trust_note = trust_note
         self.source_anchor = frozen_source_digest(policy, evidence.source_digest)
         # The first review judgement's round is the caller's independent
@@ -963,6 +1091,26 @@ class OwnerBatchFlow:
             raise Refuse("real source differs from the approved identity")
         if set(expected) != set(self.order):
             raise Refuse("real expected bytes differ from the approved 29 names")
+        # The REAL payload about to be POSTed must equal what the owner saw
+        # and approved: caller-sealed rows, the preview, the approval note,
+        # and the real receipt/plan all bind the SAME ordered 29 bytes.
+        if batch_digest(self.rows) != self.evidence.batch_digest \
+                or self.evidence.batch_digest != preview.batch_digest:
+            raise Refuse("sealed batch differs from the approved payload")
+        if self.evidence.batch_digest not in preview.note:
+            raise Refuse("approval note does not bind the sealed batch")
+        real_rows = seal_ordered_batch(expected, self.order)
+        if batch_digest(real_rows) != self.evidence.batch_digest:
+            raise Refuse("real payload bytes differ from the approved batch")
+        # Each real write intent's fingerprint must be one of the approved
+        # rows, in the approved order, with the same size and sha256.
+        want = {r["name"]: r for r in self.rows}
+        for w in plan["writes"]:
+            if w["kind"] == "upload":
+                r = want.get(w["name"])
+                if r is None or w["sha256"] != r["sha256"] \
+                        or w["bytes"] != r["size"]:
+                    raise Refuse("write intent is not in the approved batch")
 
     # -- the ONE approval gate, called by rehearse_api with REAL inputs ----
     def _approval_gate(self, **kw):
@@ -975,11 +1123,18 @@ class OwnerBatchFlow:
                 raise Refuse("no human approval for this attempt: zero writes")
             if a.attempt != attempt:
                 raise Refuse("an old approval is reused for this attempt")
+            # A08: no blind recreate after a lost create response, even with
+            # a new approval and a temporarily empty release list.  Only a
+            # confirmed draft may continue (uploads only).
+            if self.store.unresolved_create(self.policy.run_id) \
+                    and kw["plan"]["outcome"] == "create":
+                raise Refuse("unresolved create intent: never resend create")
             self.recheck(preview=pv, approval=a, attempt=attempt, **kw)
             # ATOMIC external consumption: one approval, one attempt, once.
             claim = self.store.claim(self.policy.run_id, attempt,
                                      a.digest(), pv.digest(),
-                                     self.evidence.anchor.digest())
+                                     self.evidence.anchor.digest(),
+                                     self.evidence.batch_digest)
             self.journal.append(("lease-consumed", attempt, claim["state"]))
             self.journal.append(("verified", attempt,
                                  self.evidence.first_verdict.verdict_digest))
@@ -1011,6 +1166,10 @@ class OwnerBatchFlow:
         """
         _dec(attempt, "attempt")
         self.current_attempt = attempt
+        # Bind THIS authorization attempt J for the shared lease's confirm()
+        # path; ga._attempt_record's B is the immutable production batch and
+        # must never be used as J.
+        self.store.bind_authorization_attempt(attempt)
         pv = preview or self.previews.get(attempt) or self.preview(attempt)
         if approval is not None:
             if attempt in self.approvals:
@@ -1037,6 +1196,15 @@ class OwnerBatchFlow:
                 approval_gate=gate_hook, observer=self._observer)
             self.reports[attempt] = report
             g = gate["allowed"]
+            # A read error or conflict that stopped the chain BEFORE the gate
+            # (and hence before ANY POST) is a SETTLED attempt with a proven
+            # zero-create outcome: a later J may be newly approved.
+            if g is None and not f_modifying_delta(self.fixture.log.calls,
+                                                   before):
+                self.store.settle_read_error(self.policy.run_id, attempt,
+                                             report)
+                self.journal.append(("settled-no-write", attempt,
+                                     "read error / conflict before the gate"))
             if not g or not g.get("allowed"):
                 return result("stopped",
                               "approval gate refused: " + str(
@@ -1060,6 +1228,11 @@ class OwnerBatchFlow:
             return result("stopped", str(e),
                           str(getattr(self.fixture, "trusted_record", {})
                               .get("draft-id") or ""), {})
+
+
+def f_modifying_delta(calls: list, before: int) -> list:
+    """Real CallLog modifying requests added since ``before``."""
+    return [c for c in calls[before:] if c["method"] != "GET"]
 
 
 def kw_read_errors(plan: dict) -> bool:

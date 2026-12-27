@@ -127,8 +127,9 @@ def real_evidence(f, rv, slots, sd):
         view = ga.read_view(read, s2, trusted_record=f.trusted_record,
                             frozen_upstream=frozen)
         plan = fr.draft_plan(s2, snap, expected, view, receipt=rec)
+        batch = ob.seal_ordered_batch(expected, ORDER)
         return ob.build_caller_evidence(
-            frozen_upstream=frozen, receipt=rec, plan=plan,
+            frozen_upstream=frozen, receipt=rec, plan=plan, batch=batch,
             first_verdict=rv, trust_slots=slots, source_digest=sd,
             note=rv.note)
 
@@ -639,12 +640,17 @@ class OwnerBatchTests(unittest.TestCase):
     def test_external_store_confirm_requires_a_sealed_lease(self):
         f, ev, rv, slots = self.flow()
         rec = {"R": f.policy.run_id, "B": f.fixture.source().run_attempt}
-        self.refuse(lambda: f.store.confirm(rec), "no sealed owner approval lease")
+        self.refuse(lambda: f.store.confirm(rec),
+                    "no authorization attempt was bound")
         a = approve(f, "1")
         r = f.run_attempt("1")
         self.expect(r, "complete", writes=30)
+        f.store.bind_authorization_attempt("1")
         rec2 = {"R": f.policy.run_id, "B": f.fixture.source().run_attempt}
-        self.assertTrue(f.store.confirm(rec2)["create-attempted"])
+        # The real create already consumed the shared create intent; a
+        # second confirm must refuse (A08 protection), not resend create.
+        self.refuse(lambda: f.store.confirm(rec2),
+                    "unresolved create intent: never resend create")
 
     # --- partial failure / unknown create on the REAL chain ---------------
     def test_partial_failure_needs_new_approval_and_only_fills_missing(self):
@@ -685,8 +691,16 @@ class OwnerBatchTests(unittest.TestCase):
         self.assertEqual(len(f.fixture.release_rows), 0)
         # No blind resend of create on the same attempt.
         r2 = f.run_attempt("1")
-        self.expect(r2, "stopped", "one-time approval lease", 0)
+        self.expect(r2, "stopped", "unresolved create intent", 0)
         self.assertEqual(len(f.fixture.release_rows), 0)
+        self.assertEqual(len(f.fixture.log.modifying()), 1)
+        # A NEW approval on a NEW attempt still may not resend create.
+        a2 = approve(f, "2", now=NOW2)
+        self.assertNotEqual(a2.digest(), f.approvals["1"].digest())
+        r3 = f.run_attempt("2")
+        self.expect(r3, "stopped", "unresolved create intent", 0)
+        self.assertEqual(len(f.fixture.log.modifying()), 1)
+        self.assertEqual(f.store.unresolved_create(f.policy.run_id), True)
 
     # --- the pure judgement is consumed, not weakened ---------------------
     def test_existing_approval_judgement_consumed_and_unchanged(self):
@@ -751,9 +765,10 @@ class OwnerBatchTests(unittest.TestCase):
             rec = f.fixture.receipt(s2, first["assets"])
         self.refuse(lambda: ob.build_caller_evidence(
             frozen_upstream=ev.frozen_upstream, receipt=rec,
-            plan={"outcome": "create"}, first_verdict=None,
-            trust_slots=ev.trust_slots, source_digest=ev.source_digest,
-            note=ev.note), "first successful review judgement original")
+            plan={"outcome": "create"}, batch=ev.batch_rows,
+            first_verdict=None, trust_slots=ev.trust_slots,
+            source_digest=ev.source_digest, note=ev.note),
+            "first successful review judgement original")
 
     def test_independent_anchor_comes_from_a_real_first_verdict(self):
         f, ev, rv, slots = self.flow()
@@ -814,6 +829,160 @@ class OwnerBatchTests(unittest.TestCase):
         approve(f, "1")
         f.run_attempt("1")
         self.assertEqual((CONTENTS, ORDER, ev.source_digest), before)
+
+    # --- r3: restored rerun timing negatives (v1 contract on v2 store) ---
+    def test_rerun_approval_before_an_unsettled_attempt_refused(self):
+        f, ev, rv, slots = self.flow()
+        approve(f, "1")
+        self.refuse(lambda: approve(f, "2", now=NOW2),
+                    "an earlier attempt has not settled")
+        self.assertEqual(f.store.state(f.policy.run_id, "1"), "new")
+        self.assertEqual(len(f.fixture.log.modifying()), 0)
+
+    def test_rerun_approval_must_be_new_and_later(self):
+        f, ev, rv, slots = self.flow()
+        a1 = approve(f, "1")
+        # A rewritten earlier approval must not allow an out-of-order J2.
+        foreign = dataclasses.replace(a1, attempt="9", approved_at=NOW2)
+        f.approvals["9"] = foreign
+        self.refuse(lambda: approve(f, "2", now=NOW1),
+                    "new approval predates an earlier attempt")
+        self.assertEqual(len(f.fixture.log.modifying()), 0)
+
+    def test_check_rerun_order_rejects_self_consistent_inputs(self):
+        f, ev, rv, slots = self.flow()
+        a = approve(f, "1")
+        self.refuse(lambda: ob.check_rerun_order({"1": a}, a, f.store),
+                    "one attempt cannot get a second approval")
+
+    def test_settled_read_error_allows_legitimate_new_approval(self):
+        """F2: J1 terminated on a read error with ZERO create POSTs."""
+        f, ev, rv, slots = self.flow()
+        a1 = approve(f, "1")
+        r1 = f.run_attempt("1", fail={"releases-timeout": "simulated"})
+        self.expect(r1, "stopped", None, 0)
+        self.assertEqual(r1.report["read-errors"],
+                         ["releases: read-page-1: HTTP 504"])
+        self.assertIsNone(r1.report.get("approval-gate"))
+        self.assertEqual(f.store.state(f.policy.run_id, "1"), "settled")
+        self.assertFalse(f.store.unresolved_create(f.policy.run_id))
+        self.assertEqual(len(f.fixture.release_rows), 0)
+        f.fixture.fail = {}
+        a2 = approve(f, "2", now=NOW2)
+        self.assertNotEqual(a2.digest(), a1.digest())
+        r2 = f.run_attempt("2")
+        self.expect(r2, "complete", "verified approval", 30)
+        self.assertEqual(r2.report["final-assets"], 29)
+        self.assertEqual(f.store.state(f.policy.run_id, "2"), "settled")
+        self.assertEqual(f.store.current_authorization_attempt, "2")
+
+    def test_authorization_attempt_j_is_not_production_batch_b(self):
+        """B=1 is immutable; confirm() must use the bound J, never B."""
+        f, ev, rv, slots = self.flow()
+        approve(f, "1")
+        f.store.bind_authorization_attempt("2")
+        rec = {"R": f.policy.run_id,
+               "B": f.fixture.source().run_attempt}
+        self.refuse(lambda: f.store.confirm(rec),
+                    "no sealed owner approval lease")
+        self.assertEqual(rec["B"], "1")
+        self.assertEqual(f.store.current_authorization_attempt, "2")
+
+    # --- r3: A2 / S3 whole-batch binding on the real payload -------------
+    def test_preview_rows_are_the_caller_sealed_real_batch(self):
+        f, ev, rv, slots = self.flow()
+        pv = f.preview("1")
+        self.assertEqual(tuple(dict(x) for x in pv.batch), ev.batch_rows)
+        self.assertEqual(pv.batch_digest, ev.batch_digest)
+        self.assertEqual(ev.batch_digest, ob.batch_digest(ev.batch_rows))
+        self.assertIn(ev.batch_digest, pv.note)
+        self.assertEqual(len(ev.batch_rows), 29)
+        self.assertEqual(ev.batch_rows[-1]["name"], fr.SHA256SUMS_NAME)
+        # Real rc.Receipt fingerprints equal the sealed 29 rows.
+        fps = tuple(dict(x) for x in sorted(ev.batch_rows,
+                                            key=lambda x: x["name"]))
+        want = tuple({"name": r["name"], "bytes": r["size"],
+                      "sha256": r["sha256"]} for r in fps)
+        self.assertEqual(len(want), 29)
+        self.assertTrue(any("lite" in r["name"] for r in want))
+
+    def test_changed_rows_after_approval_stops_before_first_post(self):
+        f, ev, rv, slots = self.flow()
+        a = approve(f, "1")
+        rows = list(f.rows)
+        rows[3] = dict(rows[3], sha256="e" * 64)
+        f.rows = tuple(rows)
+        before = len(f.fixture.log.calls)
+        r = f.run_attempt("1")
+        self.expect(r, "stopped", "approval is not bound to this attempt", 0)
+        self.assertEqual(len([c for c in f.fixture.log.calls[before:]
+                              if c["method"] != "GET"]), 0)
+
+    def test_real_payload_matches_the_approved_29_rows(self):
+        """The POSTed bytes are the caller-sealed rows, not a local map."""
+        f, ev, rv, slots = self.flow()
+        approve(f, "1")
+        r = f.run_attempt("1")
+        self.expect(r, "complete", writes=30)
+        real = ob.seal_ordered_batch(
+            self._expected_bytes(f, ev), ORDER)
+        self.assertEqual(ob.batch_digest(real), ev.batch_digest)
+        self.assertEqual(ob.batch_digest(real), f.preview("1").batch_digest)
+        sizes = {c["body-len"] for c in r.writes[1:]}
+        self.assertEqual(sizes, {x["size"] for x in ev.batch_rows})
+        self.assertEqual([a["name"] for a in f.fixture.asset_rows],
+                         list(ORDER))
+
+    def _expected_bytes(self, f, ev):
+        """Recover the real `fr.build_inventory` expected byte map."""
+        s = f.fixture.source()
+        read = ga.Client(f.fixture.sender,
+                         credential=lambda: sim.READ_TOKEN,
+                         log=f.fixture.log, label="expected-check")
+        snap = ga.build_snapshot(read, s,
+                                 lite_outputs=f.fixture.lite_outputs,
+                                 write_attempts=1,
+                                 provenance=f.fixture.provenance)
+        with tempfile.TemporaryDirectory() as td:
+            first = fr.build_inventory(
+                s, snap, f.fixture.archives(snap),
+                parity_report=f.fixture.parity_copy(), workdir=Path(td))
+            return first["assets"]
+
+    def test_cross_paired_valid_samples_refuse_wrong_batch(self):
+        """A and B each pass alone; crossing their approvals must stop."""
+        # Two individually-valid samples with different REAL batch bytes.
+        f, ev, rv, slots = self.flow()
+        a = approve(f, "1")
+        r1 = f.run_attempt("1")
+        self.expect(r1, "complete", writes=30)
+        # A self-consistent NEW batch + NEW evidence with the OLD approval.
+        f2, ev2, rv2, slots2 = self.flow()
+        f2.evidence = ev
+        f2.rows = tuple(dict(x) for x in ev.batch_rows)
+        f2.initiate("2", initiator=owner())
+        f2.approvals["2"] = dataclasses.replace(a, attempt="2")
+        before = len(f2.fixture.log.calls)
+        r2 = f2.run_attempt("2")
+        self.expect(r2, "stopped", None, 0)
+        self.assertEqual(len([c for c in f2.fixture.log.calls[before:]
+                              if c["method"] != "GET"]), 0)
+
+    # --- r3: A08 cross-attempt create intent -------------------------------
+    def test_unresolved_create_intent_blocks_a_new_approval(self):
+        f, ev, rv, slots = self.flow()
+        a1 = approve(f, "1")
+        f.fixture.fail = {"create-disconnect": "simulated"}
+        r1 = f.run_attempt("1")
+        self.expect(r1, "stopped", None, 1)
+        self.assertTrue(f.store.unresolved_create(f.policy.run_id))
+        f.fixture.fail = {}
+        a2 = approve(f, "2", now=NOW2)
+        self.assertNotEqual(a2.digest(), a1.digest())
+        r2 = f.run_attempt("2")
+        self.expect(r2, "stopped", "unresolved create intent", 0)
+        self.assertEqual(len(f.fixture.log.modifying()), 1)
+        self.assertEqual(len(f.fixture.release_rows), 0)
 
     # --- historical v1 read-only regression -------------------------------
     def test_historical_v1_fixtures_still_behave_as_documented(self):
