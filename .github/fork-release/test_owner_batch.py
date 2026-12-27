@@ -36,6 +36,8 @@ import test_approval as ta
 
 W = Path(__file__).resolve().parent
 
+# OUTER pre-import block: no module import can open a socket.
+
 # OUTER pre-import network block: no module import can open a socket.
 class Blocked:
     def __init__(self, *a, **k):
@@ -156,6 +158,51 @@ def approve(f, attempt, *, actor=None, initiator=None, now=NOW1, note=None):
                      note=note or pv.note, now=now)
 
 
+def batch_variant(tag):
+    """A REAL, self-consistent inventory chain with one member's bytes changed.
+
+    Same 29 reviewed names, but ``VARIANT-<tag>`` bytes for one asset and a
+    rebuilt group archive / sums / inventory carrier.  Used to make two
+    genuinely different valid batches (A/B), never two identical datasets
+    with different identities.
+    """
+    f = sim.Fixture()
+    name = "photocraft-0.24.7-linux-aarch64.AppImage.zsync"
+    group = "release-linux-aarch64"
+    blob = sim.zip_bytes({m: (("VARIANT-" + tag).encode() if m == name
+                               else (group + "/" + m).encode())
+                          for m in f.groups[group]})
+    aid = next(a["id"] for a in f.artifacts_meta if a["name"] == group)
+    f.archive_bytes[aid] = blob
+    for a in f.artifacts_meta:
+        if a["id"] == aid:
+            a["digest"] = "sha256:" + hashlib.sha256(blob).hexdigest()
+            a["size_in_bytes"] = len(blob)
+    f.assets[name] = ("VARIANT-" + tag).encode()
+    f.sums = fr.sums_bytes(f.assets)
+    f.inv_members = {"SHA256SUMS.txt": f.sums, "plan.json": b'{"assets":[]}'}
+    inv = next(a for a in f.artifacts_meta if a["id"] == f.INV_ID)
+    ib = sim.zip_bytes(f.inv_members)
+    f.archive_bytes[f.INV_ID] = ib
+    inv["digest"] = "sha256:" + hashlib.sha256(ib).hexdigest()
+    inv["size_in_bytes"] = len(ib)
+    f.inventory_outer_sha256 = inv["digest"].removeprefix("sha256:")
+    return f
+
+
+def real_evidence_for(f, rv, slots):
+    """Caller-sealed evidence from f's REAL inventory / receipt / plan / 29 rows."""
+    return real_evidence(f, rv, slots, source_digest(f))
+
+
+def h_receipt(rec):
+    """The same reviewed receipt digest the caller seals in CallerEvidence."""
+    return ob.h({"fingerprints": [dict(x) for x in rec.fingerprints],
+                 "plan": rec.plan_sha256, "sums": rec.sums_sha256,
+                 "parity": rec.parity_sha256, "inventory": rec.inventory_id,
+                 "outer": rec.inventory_outer_sha256})
+
+
 class OwnerBatchTests(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory(prefix="owner-batch-r2-")
@@ -245,8 +292,9 @@ class OwnerBatchTests(unittest.TestCase):
                 ({"owner": ob.OwnerIdentity("fake-owner", "700010", "Bot")},
                  "fixed official User"),
                 ({"tag": "v0.24.8"}, "frozen version"),
-                ({"source_sha": "bad"}, None),
-                ({"manifest_digest": "not-a-digest"}, None),
+                ({"source_sha": "bad"}, "expected 40 lowercase hex digits"),
+                ({"manifest_digest": "not-a-digest"},
+                 "expected 64 lowercase hex digits"),
                 ({"publish": 1}, "publication is out of scope"),
                 ({"minimum_permissions": ()}, "minimum permission"),
                 ({"create_body": dict(policy(f).create_body, draft=False)},
@@ -295,7 +343,7 @@ class OwnerBatchTests(unittest.TestCase):
         self.refuse(lambda: ob.build_preview(
             f.policy, attempt="1", order=ORDER, rows=rows,
             source_digest=ob.ZERO), "sealed frozen first-source")
-        self.refuse(lambda: f.preview("0"), None)
+        self.refuse(lambda: f.preview("0"), "bounded offline range")
         self.refuse(lambda: f.preview("21"), "bounded offline range")
 
     def test_preview_note_is_deterministic_and_round_bound(self):
@@ -330,7 +378,8 @@ class OwnerBatchTests(unittest.TestCase):
                                       note=pv.note, now=NOW1),
                     "official identity differs")
         self.refuse(lambda: f.approve(pv, actor=BOT, initiator=owner(),
-                                      note=pv.note, now=NOW1), None)
+                                      note=pv.note, now=NOW1),
+                    "official identity differs from the policy")
         self.assertEqual(f.approvals, {})
         self.expect(f.run_attempt("1"), "stopped", "no human approval", 0)
 
@@ -534,8 +583,9 @@ class OwnerBatchTests(unittest.TestCase):
         f.policy = dataclasses.replace(
             f.policy, repository="example/other-fork")
         r = f.run_attempt("1")
-        self.expect(r, "stopped", None, 0)
+        self.expect(r, "stopped", "approval is not bound to this attempt", 0)
         self.assertEqual(r.report["modifying-requests"], 0)
+        self.assertIsNotNone(r.report.get("approval-gate"))
 
     def test_approval_gate_result_is_consumed_not_merely_called(self):
         """A truthy gate dict without explicit allow never authorises writes."""
@@ -553,7 +603,9 @@ class OwnerBatchTests(unittest.TestCase):
         # A read error makes read_view explicit; the gate sees the real plan
         # as a conflict and refuses BEFORE the first modifying request.
         r = f.run_attempt("1", fail={"releases-timeout": "simulated"})
-        self.expect(r, "stopped", None, 0)
+        self.expect(r, "stopped", "no gate result", 0)
+        self.assertEqual(r.report["read-errors"],
+                         ["releases: read-page-1: HTTP 504"])
         self.assertEqual(r.report["modifying-requests"], 0)
         self.assertNotIn("offline-write-outcome", r.report)
 
@@ -659,7 +711,9 @@ class OwnerBatchTests(unittest.TestCase):
         f.fixture.fail = {"upload-422": "simulated"}
         a1 = approve(f, "1")
         r1 = f.run_attempt("1")
-        self.expect(r1, "stopped", None, 2)  # create + first upload (422)
+        self.expect(r1, "stopped", "real chain did not complete the same draft", 2)
+        self.assertIn("write result unknown",
+                      str(r1.report.get("offline-write-conflicts")))
         self.assertEqual(len(f.fixture.release_rows), 1)
         self.assertEqual(len(f.fixture.asset_rows), 0)
         did = f.fixture.release_rows[0]["id"]
@@ -687,7 +741,9 @@ class OwnerBatchTests(unittest.TestCase):
         f.fixture.fail = {"create-disconnect": "simulated"}
         approve(f, "1")
         r1 = f.run_attempt("1")
-        self.expect(r1, "stopped", None, 1)
+        self.expect(r1, "stopped", "real chain did not complete the same draft", 1)
+        self.assertIn("write result unknown",
+                      str(r1.report.get("offline-write-conflicts")))
         self.assertEqual(len(f.fixture.release_rows), 0)
         # No blind resend of create on the same attempt.
         r2 = f.run_attempt("1")
@@ -855,12 +911,27 @@ class OwnerBatchTests(unittest.TestCase):
         self.refuse(lambda: ob.check_rerun_order({"1": a}, a, f.store),
                     "one attempt cannot get a second approval")
 
+    def test_rerun_refuses_when_external_lease_is_missing(self):
+        """B4: an approval record without a shared settled lease is refused."""
+        f, ev, rv, slots = self.flow()
+        a1 = approve(f, "1")
+        self.assertEqual(f.store.state(a1.run_id, "1"), "new")
+        # No lease FILE exists yet: the EXTERNAL store, not an in-memory
+        # dict, supplies the state that check_rerun_order consumes.
+        self.assertEqual(list(f.store.lease_root.glob("*.json"))
+                         if f.store.lease_root.exists() else [], [])
+        self.refuse(lambda: ob.check_rerun_order(
+            {"1": a1}, dataclasses.replace(a1, attempt="2",
+                                           approved_at=NOW2), f.store),
+            "an earlier attempt has not settled")
+        self.assertEqual(len(f.fixture.log.modifying()), 0)
+
     def test_settled_read_error_allows_legitimate_new_approval(self):
         """F2: J1 terminated on a read error with ZERO create POSTs."""
         f, ev, rv, slots = self.flow()
         a1 = approve(f, "1")
         r1 = f.run_attempt("1", fail={"releases-timeout": "simulated"})
-        self.expect(r1, "stopped", None, 0)
+        self.expect(r1, "stopped", "no gate result", 0)
         self.assertEqual(r1.report["read-errors"],
                          ["releases: read-page-1: HTTP 504"])
         self.assertIsNone(r1.report.get("approval-gate"))
@@ -875,6 +946,26 @@ class OwnerBatchTests(unittest.TestCase):
         self.assertEqual(r2.report["final-assets"], 29)
         self.assertEqual(f.store.state(f.policy.run_id, "2"), "settled")
         self.assertEqual(f.store.current_authorization_attempt, "2")
+
+    def test_new_approval_on_complete_draft_may_write_nothing(self):
+        """B6: reason text says 1+29 but a complete draft yields 0 writes."""
+        f, ev, rv, slots = self.flow()
+        approve(f, "1")
+        r1 = f.run_attempt("1")
+        self.expect(r1, "complete", "verified approval", 30)
+        a2 = approve(f, "2", now=NOW2)
+        self.assertNotEqual(a2.digest(), f.approvals["1"].digest())
+        before = len(f.fixture.log.calls)
+        r2 = f.run_attempt("2")
+        # Observable behaviour, not just "no exception": complete outcome,
+        # zero NEW modifying requests, same confirmed draft, 29 final assets.
+        self.assertEqual(r2.outcome, "complete")
+        self.assertEqual(r2.writes, ())
+        self.assertEqual(len([c for c in f.fixture.log.calls[before:]
+                              if c["method"] != "GET"]), 0)
+        self.assertEqual(r2.report["final-assets"], 29)
+        self.assertEqual(r2.report["confirmed-draft-id"], r1.draft_id)
+        self.assertEqual(len(f.approvals), 2)
 
     def test_authorization_attempt_j_is_not_production_batch_b(self):
         """B=1 is immutable; confirm() must use the bound J, never B."""
@@ -905,6 +996,14 @@ class OwnerBatchTests(unittest.TestCase):
                       "sha256": r["sha256"]} for r in fps)
         self.assertEqual(len(want), 29)
         self.assertTrue(any("lite" in r["name"] for r in want))
+        # B2: the sealed rows MUST equal the real reviewed receipt's 29
+        # fingerprints, field by field, not merely count them.
+        receipt = self._real_receipt(f)
+        self.assertEqual(len(receipt.fingerprints), 29)
+        got = tuple(dict(x) for x in sorted(receipt.fingerprints,
+                                            key=lambda x: x["name"]))
+        self.assertEqual(got, want)
+        self.assertEqual(ev.receipt_digest, h_receipt(receipt))
 
     def test_changed_rows_after_approval_stops_before_first_post(self):
         f, ev, rv, slots = self.flow()
@@ -950,23 +1049,106 @@ class OwnerBatchTests(unittest.TestCase):
             return first["assets"]
 
     def test_cross_paired_valid_samples_refuse_wrong_batch(self):
-        """A and B each pass alone; crossing their approvals must stop."""
-        # Two individually-valid samples with different REAL batch bytes.
-        f, ev, rv, slots = self.flow()
-        a = approve(f, "1")
-        r1 = f.run_attempt("1")
-        self.expect(r1, "complete", writes=30)
-        # A self-consistent NEW batch + NEW evidence with the OLD approval.
-        f2, ev2, rv2, slots2 = self.flow()
-        f2.evidence = ev
-        f2.rows = tuple(dict(x) for x in ev.batch_rows)
-        f2.initiate("2", initiator=owner())
-        f2.approvals["2"] = dataclasses.replace(a, attempt="2")
-        before = len(f2.fixture.log.calls)
-        r2 = f2.run_attempt("2")
-        self.expect(r2, "stopped", None, 0)
-        self.assertEqual(len([c for c in f2.fixture.log.calls[before:]
-                              if c["method"] != "GET"]), 0)
+        """Two DIFFERENT valid batches with valid receipts/plans; cross stops."""
+        rv, slots, _ = caller_trust()
+        fA, fB = batch_variant("A"), batch_variant("B")
+        evA = real_evidence_for(fA, rv, slots)
+        evB = real_evidence_for(fB, rv, slots)
+        # The two samples really have different CONTENT (29 rows and the
+        # receipt), not just different identities over identical data.
+        self.assertNotEqual(evA.batch_digest, evB.batch_digest)
+        self.assertNotEqual(evA.receipt_digest, evB.receipt_digest)
+        self.assertNotEqual(evA.batch_rows, evB.batch_rows)
+        self.assertEqual(len(evA.batch_rows), 29)
+        self.assertEqual(len(evB.batch_rows), 29)
+        shaA = {r["name"]: r["sha256"] for r in evA.batch_rows}
+        shaB = {r["name"]: r["sha256"] for r in evB.batch_rows}
+        self.assertTrue(any(shaA[n] != shaB[n] for n in shaA))
+        # B2 for BOTH samples: sealed rows == real rc.Receipt fingerprints.
+        for f, ev in ((fA, evA), (fB, evB)):
+            want = tuple({"name": r["name"], "bytes": r["size"],
+                          "sha256": r["sha256"]}
+                         for r in sorted(ev.batch_rows,
+                                        key=lambda x: x["name"]))
+            got = tuple(dict(x) for x in sorted(
+                self._real_receipt(f).fingerprints, key=lambda x: x["name"]))
+            self.assertEqual(got, want)
+            self.assertEqual(ev.receipt_digest,
+                             h_receipt(self._real_receipt(f)))
+        # Each sample passes ALONE on the real chain with its own approval.
+        approvals = {}
+        with tempfile.TemporaryDirectory(prefix="r4-solo-") as td:
+            for tag, f, ev in (("A", fA, evA), ("B", fB, evB)):
+                flow, _, _, _ = build(f=f, root=Path(td) / ("solo-" + tag),
+                                      rv=rv, slots=slots)
+                flow.evidence = ev
+                flow.rows = tuple(dict(x) for x in ev.batch_rows)
+                approvals[tag] = approve(flow, "1")
+                r = flow.run_attempt("1")
+                self.expect(r, "complete", "verified approval", 30)
+                self.assertEqual(r.report["final-assets"], 29)
+                self.assertEqual([a["name"] for a in f.asset_rows],
+                                 list(ORDER))
+                self.assertTrue(all(a["digest"] ==
+                                    "sha256:" + {x["name"]: x["sha256"]
+                                                 for x in ev.batch_rows}[a["name"]]
+                                    for a in f.asset_rows))
+        # CROSS: keep the approval ORIGINAL untouched; give its flow the
+        # OTHER sample's valid evidence/batch. The refusal must be the
+        # preview/batch binding at the gate, not an unrelated early failure.
+        with tempfile.TemporaryDirectory(prefix="r4-cross-") as td:
+            for atag, btag in (("A", "B"), ("B", "A")):
+                fa, fb = {"A": fA, "B": fB}[atag], {"A": fA, "B": fB}[btag]
+                ea, eb = {"A": evA, "B": evB}[atag], {"A": evA, "B": evB}[btag]
+                af, _, _, _ = build(f=fa,
+                                    root=Path(td) / ("af-" + atag + btag),
+                                    rv=rv, slots=slots)
+                af.evidence = ea
+                af.rows = tuple(dict(x) for x in ea.batch_rows)
+                approval = approve(af, "1")
+                flow, _, _, _ = build(f=fb,
+                                      root=Path(td) / ("cross-" + atag + btag),
+                                      rv=rv, slots=slots)
+                flow.evidence = eb
+                flow.rows = tuple(dict(x) for x in eb.batch_rows)
+                flow.initiate("1", initiator=owner())
+                flow.approvals["1"] = approval
+                flow.previews["1"] = af.preview("1")
+                before = len(fb.log.calls)
+                r = flow.run_attempt("1")
+                self.expect(r, "stopped",
+                            "approval is not bound to this attempt", 0)
+                self.assertEqual(len([c for c in fb.log.calls[before:]
+                                      if c["method"] != "GET"]), 0)
+                self.assertEqual(flow.gate_calls, 1)
+                self.assertEqual(approval.digest(),
+                                 af.approvals["1"].digest())
+                self.assertNotIn("no human approval", r.reason)
+                self.assertNotIn("one-time approval lease", r.reason)
+                self.assertNotIn("read error", r.reason)
+
+    def _real_receipt(self, f):
+        """Recover the reviewed rc.Receipt from f's real inventory pass."""
+        s = f.fixture.source() if hasattr(f, "fixture") else f.source()
+        fixture = f.fixture if hasattr(f, "fixture") else f
+        read = ga.Client(fixture.sender,
+                         credential=lambda: sim.READ_TOKEN,
+                         log=fixture.log, label="receipt-check")
+        snap = ga.build_snapshot(read, s,
+                                 lite_outputs=fixture.lite_outputs,
+                                 write_attempts=1,
+                                 provenance=fixture.provenance)
+        with tempfile.TemporaryDirectory() as td:
+            first = fr.build_inventory(
+                s, snap, fixture.archives(snap),
+                parity_report=fixture.parity_copy(), workdir=Path(td))
+            s2 = fr.Source(**{**s.__dict__, "plan_sha256":
+                             hashlib.sha256(first["plan_bytes"]).hexdigest()})
+            fixture.set_inventory_receipt(first["plan_bytes"])
+            s2 = fr.Source(**{**s2.__dict__,
+                              "inventory_outer_sha256":
+                              fixture.inventory_outer_sha256})
+            return fixture.receipt(s2, first["assets"])
 
     # --- r3: A08 cross-attempt create intent -------------------------------
     def test_unresolved_create_intent_blocks_a_new_approval(self):
@@ -974,7 +1156,9 @@ class OwnerBatchTests(unittest.TestCase):
         a1 = approve(f, "1")
         f.fixture.fail = {"create-disconnect": "simulated"}
         r1 = f.run_attempt("1")
-        self.expect(r1, "stopped", None, 1)
+        self.expect(r1, "stopped", "real chain did not complete the same draft", 1)
+        self.assertIn("write result unknown",
+                      str(r1.report.get("offline-write-conflicts")))
         self.assertTrue(f.store.unresolved_create(f.policy.run_id))
         f.fixture.fail = {}
         a2 = approve(f, "2", now=NOW2)

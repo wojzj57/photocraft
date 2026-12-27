@@ -26,7 +26,7 @@ isolated offline test double exist.
 | `approval.py` | Pure, offline per-round approval judgement: one `necessary-condition-only` verdict from six trust slots, no socket, CLI, sender, credential or file access. |
 | `test_approval.py` | Offline std-lib-only tests of the approval judgement with synthetic data and a socket test double during execution. |
 | `owner_batch.py` | `pc26-owner-batch-v2` approval gate for the #26 owner-approval / first-batch flow. It delegates to the ONE real offline execution chain and adds an independent fixed owner identity, one human approval per attempt, an independent first-verdict anchor, an external cross-instance atomic lease and fail-closed rechecks. Historical v1 in-memory fixtures are retained only as read-only regression objects. |
-| `test_owner_batch.py` | 52 offline integration tests of the real chain with synthetic data; consumes (never weakens) `approval.py` and the real `expected_asset_names` matrix. |
+| `test_owner_batch.py` | 54 offline integration tests of the real chain with synthetic data; consumes (never weakens) `approval.py` and the real `expected_asset_names` matrix. |
 
 ## Approval module: offline necessary condition only
 
@@ -134,17 +134,27 @@ response NO new approval (even in a reopened executor with an empty release
 list) may resend create — only a proven, confirmed draft may continue with
 uploads. A read error that stopped the chain before the gate, with zero
 modifying requests, settles the attempt so a later newly-approved J may run.
-Offline tests prove two instances, reopening the same ledger, simultaneous
-competition (one winner), legitimate settled J2, and both lost-201 variants.
-Local exclusive creation is proven; **cloud durable/cross-host exclusion is
-not**.
+Offline tests in `test_owner_batch.py` prove two instances, reopening the
+same ledger, simultaneous competition (one winner), and legitimate settled J2.
+For unknown create results they cover exactly: (1) a lost 201 where a new
+approval must NOT resend create (`test_unknown_create_result_never_recreates`,
+`test_unresolved_create_intent_blocks_a_new_approval`), and (2) an already
+confirmed draft that may only receive missing uploads. The latter is a LOCAL
+SYNTHETIC reconstruction (`review/17078cf3` probe4), not a real 201 recovery
+path. The in-memory `SimulatedLedger`/`AttemptLedger` are historical v1 test
+fixtures only; the real ledger here is the local `ExternalAttemptStore`
+temporary directory, and the payloads come from the simulated REST fixture
+`offline_simulator.Fixture`. Local exclusive creation is proven; **cloud
+durable/cross-host exclusion is not**.
 
 `run_attempt` never writes without that attempt's own approval. The first
 attempt sends ONE create request; `ga.WriteTransport._create` reads back by
 the **actual** 201 ID and verifies author/tag/repository/F/marker, then the
 SAME approval uploads the whole ordered 29-asset batch — no pre-made ID and no
 second approval. `publish` stays 0. Replaying the same attempt adds zero
-modifications. After a partial failure a NEW attempt needs a NEW approval and
+modifications; a second NEW approval also legitimately completes with zero
+new writes when the same confirmed draft is already complete (the result
+reason text still names the approved 1+29 intent). After a partial failure a NEW attempt needs a NEW approval and
 fills only the missing items of the SAME confirmed draft; it never recreates,
 overwrites or publishes. Old approvals, a missing/replaced/self-computed
 anchor, a changed manifest/target/source or wrong batch, a wrong short note,
@@ -447,8 +457,8 @@ python3 .github/fork-release/rehearse_api.py --fail <label>
 sha256sum .github/fork-release/*.py
 ```
 
-The current offline suite is 318 discovered tests (45 pure logic + 107
-adapter/rehearsal + 114 approval + 52 owner-batch integration), one pre-existing
+The current offline suite is 320 discovered tests (45 pure logic + 107
+adapter/rehearsal + 114 approval + 54 owner-batch integration), one pre-existing
 skip (real product ZIP absent). The counts below describe the original
 81-test subset; the two original rehearsals and all old regressions are kept
 unchanged. Those tests cover the reviewed
