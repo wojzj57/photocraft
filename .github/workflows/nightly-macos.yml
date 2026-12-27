@@ -25,9 +25,10 @@ jobs:
   build:
     name: Nightly .app (aarch64, unsigned)
     if: >-
+      github.repository != 'wojzj57/photocraft' && (
       github.event_name == 'workflow_dispatch' ||
       (contains(github.event.pull_request.labels.*.name, 'full-ci') &&
-       (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
+       (github.event.action != 'labeled' || github.event.label.name == 'full-ci')))
     runs-on: macos-15
     timeout-minutes: 90
     env:
