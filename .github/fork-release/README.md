@@ -110,8 +110,14 @@ before the create. `record_human_approval` separates the observed *initiator*
 from the *actual approver*: only the frozen official owner identity is accepted
 — there is no general self-review switch that would let another account in,
 even though the owner may initiate and approve the same attempt. The preview
-`create_body` is a policy display copy; the real create payload is built by
-`ga._body` from `fr.marker(s)` and read back in `WriteTransport._create`.
+`create_request` is not a policy display copy: it is the caller-sealed FULL
+create POST payload (title, body, tag, target commit, `draft`, `prerelease`)
+built before approval with the product's own `ga._body` and unique
+`fr.marker(s)` flag from the real `fr.draft_plan`. `recheck` canonically
+compares it with the real create intent and the independent approval original,
+and refuses before the first POST on any conflict. `OwnerPolicy.create_body`
+remains only a static policy field; `WriteTransport._create` still builds and
+reads back the payload itself.
 
 `seal_independent_anchor` accepts ONLY a real `approval.ApprovalVerdict` from
 the first successful review judgement. `check_rerun_order` requires a new
@@ -134,16 +140,19 @@ response NO new approval (even in a reopened executor with an empty release
 list) may resend create — only a proven, confirmed draft may continue with
 uploads. A read error that stopped the chain before the gate, with zero
 modifying requests, settles the attempt so a later newly-approved J may run.
-Offline tests in `test_owner_batch.py` prove two instances, reopening the
-same ledger, simultaneous competition (one winner), and legitimate settled J2.
-For unknown create results they cover exactly: (1) a lost 201 where a new
-approval must NOT resend create (`test_unknown_create_result_never_recreates`,
-`test_unresolved_create_intent_blocks_a_new_approval`), and (2) an already
-confirmed draft that may only receive missing uploads. The latter is a LOCAL
-SYNTHETIC reconstruction (`review/17078cf3` probe4), not a real 201 recovery
-path. The in-memory `SimulatedLedger`/`AttemptLedger` are historical v1 test
-fixtures only; the real ledger here is the local `ExternalAttemptStore`
-temporary directory, and the payloads come from the simulated REST fixture
+The in-repo `test_owner_batch.py` is the reproducible suite: it covers two
+instances, reopening the same ledger, simultaneous competition (one winner),
+legitimate settled J2, and a lost 201 where a new approval must NOT resend
+create (`test_unknown_create_result_never_recreates`,
+`test_unresolved_create_intent_blocks_a_new_approval`). An already confirmed
+draft may only receive missing uploads, but the "server created the draft then
+lost the 201" case is a SAFE STOP in the real chain (the draft identity cannot
+be proven to the gate), NOT an automatic recovery; the only "fill the
+confirmed draft" reconstruction of that shape is an out-of-repo synthetic
+probe, which readers are not required to have. The in-memory
+`SimulatedLedger`/`AttemptLedger` are historical v1 test fixtures only; the
+real ledger here is the local `ExternalAttemptStore` temporary directory, and
+the payloads come from the simulated REST fixture
 `offline_simulator.Fixture`. Local exclusive creation is proven; **cloud
 durable/cross-host exclusion is not**.
 
@@ -457,9 +466,10 @@ python3 .github/fork-release/rehearse_api.py --fail <label>
 sha256sum .github/fork-release/*.py
 ```
 
-The current offline suite is 320 discovered tests (45 pure logic + 107
-adapter/rehearsal + 114 approval + 54 owner-batch integration), one pre-existing
-skip (real product ZIP absent). The counts below describe the original
+The last full run discovered 320 tests (45 pure logic + 107 adapter/rehearsal
++ 114 approval + 54 owner-batch integration) with one pre-existing skip (real
+product ZIP absent); the owner-batch module has since gained regressions, so
+re-run the discovery rather than relying on that number. The counts below describe the original
 81-test subset; the two original rehearsals and all old regressions are kept
 unchanged. Those tests cover the reviewed
 matrix, real-archive grouping, source and Lite-output binding, sidecar/inner

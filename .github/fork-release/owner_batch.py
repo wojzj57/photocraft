@@ -331,8 +331,44 @@ class ApprovalPreview:
         return "\n".join(lines)
 
 
+def build_create_payload(frozen_upstream, source, plan: dict) -> dict:
+    """The COMPLETE create POST payload, from the reviewed pure constructions.
+
+    Uses the SAME ``ga._body`` and ``fr.frozen_upstream_mapping`` that
+    ``ga.WriteTransport._create`` uses, with the unique ``body-flag`` taken
+    from the REAL ``fr.draft_plan`` create intent.  ``name`` follows the
+    product's ``upstream.name or source.tag`` fallback (a legal empty name
+    falls back to the tag).  No draft ID is pre-made, and no test double or
+    local display string stands in for any field.
+    """
+    if type(frozen_upstream) is not fr.FrozenUpstream:
+        raise Refuse("no independently sealed frozen upstream record")
+    if type(plan) is not dict or plan.get("outcome") != "create" \
+            or not plan.get("writes") or plan["writes"][0]["kind"] != "create-draft":
+        raise Refuse("cannot seal a create payload without a real create plan")
+    intent = plan["writes"][0]
+    flag = intent.get("body-flag")
+    if type(flag) is not str or flag.count(fr.MARKER_PREFIX) != 1:
+        raise Refuse("create intent has no unique draft marker")
+    upstream = fr.frozen_upstream_mapping(frozen_upstream)
+    body = ga._body(source, upstream, flag)
+    return {"tag_name": source.tag,
+            "target_commitish": source.source_sha,
+            "draft": True, "prerelease": source.prerelease,
+            "name": upstream.get("name") or source.tag,
+            "body": body}
+
+
+def create_payload_digest(payload: dict) -> str:
+    """Canonical digest of the FULL create payload (all six real fields)."""
+    _exact(payload, ap._CREATE_BODY_KEYS, "create_payload")
+    canon(payload)
+    return h(payload)
+
+
 def build_preview(policy: OwnerPolicy, *, attempt: str, order: tuple,
-                  rows: tuple, source_digest: str) -> ApprovalPreview:
+                  rows: tuple, source_digest: str,
+                  create_payload: dict | None = None) -> ApprovalPreview:
     """Bind repository/version/source/run/attempt, create request, full 29."""
     hp = check_owner_policy(policy)
     _dec(attempt, "attempt")
@@ -346,7 +382,9 @@ def build_preview(policy: OwnerPolicy, *, attempt: str, order: tuple,
     hb = batch_digest(rows)
     if tuple(x["name"] for x in rows) != order:
         raise Refuse("batch rows are not in the reviewed order")
-    cb = _exact(policy.create_body, ap._CREATE_BODY_KEYS, "create_body")
+    if create_payload is None:
+        raise Refuse("no independently sealed full create payload")
+    cb = _exact(create_payload, ap._CREATE_BODY_KEYS, "create_payload")
     canon(cb)
     if source_digest == ZERO:
         raise Refuse("no independently sealed frozen first-source record")
@@ -843,6 +881,8 @@ class CallerEvidence:
     plan_digest: str
     batch_digest: str
     batch_rows: tuple
+    create_payload: dict
+    create_payload_digest: str
     anchor: IndependentAnchor
     first_verdict: object            # real approval.ApprovalVerdict
     trust_slots: dict                # real ap.verify_approval trust slots
@@ -855,6 +895,7 @@ class CallerEvidence:
                   "receipt_digest": self.receipt_digest,
                   "plan_digest": self.plan_digest,
                   "batch_digest": self.batch_digest,
+                  "create_payload_digest": self.create_payload_digest,
                   "anchor_digest": self.anchor.digest(),
                   "first_verdict_digest": self.first_verdict.verdict_digest,
                   "source_digest": self.source_digest,
@@ -884,7 +925,7 @@ def seal_ordered_batch(expected: dict, order: tuple) -> tuple:
 
 def build_caller_evidence(*, frozen_upstream, receipt, plan, batch,
                           first_verdict, trust_slots, source_digest,
-                          note) -> CallerEvidence:
+                          note, source) -> CallerEvidence:
     """Seal the independent caller's reviewed evidence ONCE, by value."""
     if type(frozen_upstream) is not fr.FrozenUpstream:
         raise Refuse("no independently sealed frozen upstream record")
@@ -909,6 +950,12 @@ def build_caller_evidence(*, frozen_upstream, receipt, plan, batch,
     anchor = seal_independent_anchor(first_verdict)
     if trust_slots.get("now") is None:
         raise Refuse("trust slots have no reliable UTC")
+    # Seal the FULL create payload BEFORE approval, built from the reviewed
+    # frozen upstream and this batch's real plan via the product's own
+    # ga._body / marker construction.  No post-approval resealing.
+    payload = build_create_payload_from_evidence(
+        frozen_upstream, source, plan)
+    hp = create_payload_digest(payload)
     return CallerEvidence(
         frozen_upstream=frozen_upstream,
         receipt_digest=h({"fingerprints": [dict(x) for x in receipt.fingerprints],
@@ -921,8 +968,30 @@ def build_caller_evidence(*, frozen_upstream, receipt, plan, batch,
                        for k, v in plan.items()
                        if k not in ("writes", "conflicts")}),
         batch_digest=hb, batch_rows=tuple(dict(x) for x in batch),
+        create_payload=payload, create_payload_digest=hp,
         anchor=anchor, first_verdict=first_verdict,
         trust_slots=dict(trust_slots), source_digest=source_digest, note=note)
+
+
+def build_create_payload_from_evidence(frozen_upstream, source,
+                                      plan: dict) -> dict:
+    """Caller-side seal: the reviewed pure create payload builder.
+
+    The six fields come from ``source``, ``frozen_upstream`` and the REAL
+    ``plan``'s unique marker (``fr.marker(source)`` equivalent supplied by
+    ``fr.draft_plan`` as ``body-flag``), so the caller can seal it before any
+    approval exists.  When an already-confirmed draft makes the real plan a
+    ``partial``/``complete`` fill, the product's ``fr.marker(source)`` is the
+    same immutable create intent; use it rather than refusing a legal
+    no-create state.  The gate re-verifies against the REAL supplied evidence.
+    """
+    if plan.get("outcome") == "create":
+        return build_create_payload(frozen_upstream, source, plan)
+    # Same reviewed construction, with the product's own frozen-plan marker
+    # for a state where no create is needed.  No invented ID or new policy.
+    synthetic = {"outcome": "create", "writes": [
+        {"kind": "create-draft", "body-flag": fr.marker(source)}]}
+    return build_create_payload(frozen_upstream, source, synthetic)
 
 
 class OwnerBatchFlow:
@@ -968,9 +1037,12 @@ class OwnerBatchFlow:
 
     # -- preview / initiation / one manual approval ------------------------
     def preview(self, attempt: str) -> ApprovalPreview:
+        # The owner sees the CALLER-SEALED real create payload, not a policy
+        # display copy; H(create) binds exactly what the chain may POST.
         return build_preview(self.policy, attempt=attempt, order=self.order,
                              rows=self.rows,
-                             source_digest=self.evidence.source_digest)
+                             source_digest=self.evidence.source_digest,
+                             create_payload=self.evidence.create_payload)
 
     def initiate(self, attempt: str, *, initiator: dict) -> ApprovalPreview:
         """START an attempt (an observed behaviour, NOT an approval)."""
@@ -1111,6 +1183,43 @@ class OwnerBatchFlow:
                 if r is None or w["sha256"] != r["sha256"] \
                         or w["bytes"] != r["size"]:
                     raise Refuse("write intent is not in the approved batch")
+        # The FULL create payload the chain is about to POST must be
+        # canonically equal to what the owner approved, to the caller's
+        # sealed payload and to the real plan's create intent.  Recompute it
+        # from the REAL supplied frozen upstream / source / plan so a change
+        # after approval (even with the preview unchanged) is refused BEFORE
+        # the first POST.  Legal empty-name fallback stays the product's rule.
+        sealed = self.evidence.create_payload
+        if create_payload_digest(sealed) != self.evidence.create_payload_digest \
+                or create_payload_digest(preview.create_request) != \
+                preview.create_request_digest:
+            raise Refuse("approved create payload digest changed")
+        if canon(sealed) != canon(preview.create_request) \
+                or canon(sealed) != canon(self.evidence.create_payload):
+            raise Refuse("approved create request differs from the sealed payload")
+        if plan["outcome"] == "create":
+            intent = plan["writes"][0]
+            rebuilt = build_create_payload(frozen_upstream, source, plan)
+            if canon(rebuilt) != canon(sealed):
+                raise Refuse("real create request differs from the approved payload")
+            for key, want_value in (
+                    ("tag_name", intent.get("tag")),
+                    ("target_commitish", intent.get("target_commitish")),
+                    ("draft", intent.get("draft")),
+                    ("prerelease", intent.get("prerelease"))):
+                if sealed[key] != want_value or rebuilt[key] != want_value:
+                    raise Refuse("create intent differs from the approved payload")
+            if intent.get("draft") is not True \
+                    or sealed["draft"] is not True or rebuilt["draft"] is not True:
+                raise Refuse("create intent is not an unpublished draft")
+            if intent.get("body-flag") not in sealed["body"] \
+                    or sealed["body"].count(fr.MARKER_PREFIX) != 1 \
+                    or source.source_sha not in sealed["body"]:
+                raise Refuse("approved body lost the unique marker or source")
+        # The independent approval original binds the preview that carries
+        # this create payload; no resealing and no relaxed pc26-v5 check.
+        if approval.preview_digest != preview.digest():
+            raise Refuse("approval original does not bind this create payload")
 
     # -- the ONE approval gate, called by rehearse_api with REAL inputs ----
     def _approval_gate(self, **kw):

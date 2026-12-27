@@ -20,6 +20,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import hashlib
+import json
 import socket
 import tempfile
 import unittest
@@ -133,7 +134,7 @@ def real_evidence(f, rv, slots, sd):
         return ob.build_caller_evidence(
             frozen_upstream=frozen, receipt=rec, plan=plan, batch=batch,
             first_verdict=rv, trust_slots=slots, source_digest=sd,
-            note=rv.note)
+            note=rv.note, source=s2)
 
 
 def build(f=None, root=None, *, rv=None, slots=None):
@@ -335,14 +336,22 @@ class OwnerBatchTests(unittest.TestCase):
         rows = ob.batch_fingerprints(ORDER, CONTENTS)
         self.refuse(lambda: ob.build_preview(
             f.policy, attempt="1", order=ORDER[:-1], rows=rows,
-            source_digest=ev.source_digest), "reviewed 29-name matrix")
+            source_digest=ev.source_digest,
+            create_payload=ev.create_payload), "reviewed 29-name matrix")
         self.refuse(lambda: ob.build_preview(
             dataclasses.replace(f.policy, manifest_digest="e" * 64),
             attempt="1", order=ORDER, rows=rows,
-            source_digest=ev.source_digest), "frozen policy")
+            source_digest=ev.source_digest,
+            create_payload=ev.create_payload), "frozen policy")
         self.refuse(lambda: ob.build_preview(
             f.policy, attempt="1", order=ORDER, rows=rows,
-            source_digest=ob.ZERO), "sealed frozen first-source")
+            source_digest=ob.ZERO,
+            create_payload=ev.create_payload),
+            "sealed frozen first-source")
+        self.refuse(lambda: ob.build_preview(
+            f.policy, attempt="1", order=ORDER, rows=rows,
+            source_digest=ev.source_digest, create_payload=None),
+            "no independently sealed full create payload")
         self.refuse(lambda: f.preview("0"), "bounded offline range")
         self.refuse(lambda: f.preview("21"), "bounded offline range")
 
@@ -823,7 +832,8 @@ class OwnerBatchTests(unittest.TestCase):
             frozen_upstream=ev.frozen_upstream, receipt=rec,
             plan={"outcome": "create"}, batch=ev.batch_rows,
             first_verdict=None, trust_slots=ev.trust_slots,
-            source_digest=ev.source_digest, note=ev.note),
+            source_digest=ev.source_digest, note=ev.note,
+            source=f.fixture.source()),
             "first successful review judgement original")
 
     def test_independent_anchor_comes_from_a_real_first_verdict(self):
@@ -1049,7 +1059,13 @@ class OwnerBatchTests(unittest.TestCase):
             return first["assets"]
 
     def test_cross_paired_valid_samples_refuse_wrong_batch(self):
-        """Two DIFFERENT valid batches with valid receipts/plans; cross stops."""
+        """Two DIFFERENT valid batches with valid receipts; cross stops.
+
+        ``build_caller_evidence`` computes ``plan_digest`` from the plan
+        projection that EXCLUDES ``writes``, so the two samples' ``plan_digest``
+        is equal by design.  Their real ``fr.draft_plan`` upload detail (the
+        per-asset sha256/size writes) differs, which is what we assert.
+        """
         rv, slots, _ = caller_trust()
         fA, fB = batch_variant("A"), batch_variant("B")
         evA = real_evidence_for(fA, rv, slots)
@@ -1059,6 +1075,16 @@ class OwnerBatchTests(unittest.TestCase):
         self.assertNotEqual(evA.batch_digest, evB.batch_digest)
         self.assertNotEqual(evA.receipt_digest, evB.receipt_digest)
         self.assertNotEqual(evA.batch_rows, evB.batch_rows)
+        # plan_digest is a projection WITHOUT writes: equal by design.
+        self.assertEqual(evA.plan_digest, evB.plan_digest)
+        # The real fr.draft_plan upload detail IS different between A and B.
+        detailA = [(w.get("name"), w.get("bytes"), w.get("sha256"))
+                   for w in self._plan_writes(fA, rv, slots)]
+        detailB = [(w.get("name"), w.get("bytes"), w.get("sha256"))
+                   for w in self._plan_writes(fB, rv, slots)]
+        self.assertNotEqual(detailA, detailB)
+        self.assertEqual(len(detailA), 30)
+        self.assertEqual(len(detailB), 30)
         self.assertEqual(len(evA.batch_rows), 29)
         self.assertEqual(len(evB.batch_rows), 29)
         shaA = {r["name"]: r["sha256"] for r in evA.batch_rows}
@@ -1127,6 +1153,29 @@ class OwnerBatchTests(unittest.TestCase):
                 self.assertNotIn("one-time approval lease", r.reason)
                 self.assertNotIn("read error", r.reason)
 
+    def _plan_writes(self, f, rv, slots):
+        """Real `fr.draft_plan` writes (per-asset name/bytes/sha256)."""
+        s = f.source()
+        read = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN,
+                         log=f.log, label="plan-writes")
+        frozen = fr.freeze_upstream(ga._upstream(read, s), s)
+        snap = ga.build_snapshot(read, s, lite_outputs=f.lite_outputs,
+                                 write_attempts=1, provenance=f.provenance)
+        with tempfile.TemporaryDirectory() as td:
+            first = fr.build_inventory(
+                s, snap, f.archives(snap), parity_report=f.parity_copy(),
+                workdir=Path(td))
+            s2 = fr.Source(**{**s.__dict__, "plan_sha256":
+                             hashlib.sha256(first["plan_bytes"]).hexdigest()})
+            f.set_inventory_receipt(first["plan_bytes"])
+            s2 = fr.Source(**{**s2.__dict__, "inventory_outer_sha256":
+                              f.inventory_outer_sha256})
+            rec = f.receipt(s2, first["assets"])
+            view = ga.read_view(read, s2, trusted_record=f.trusted_record,
+                                frozen_upstream=frozen)
+            return list(fr.draft_plan(s2, snap, first["assets"], view,
+                                      receipt=rec)["writes"])
+
     def _real_receipt(self, f):
         """Recover the reviewed rc.Receipt from f's real inventory pass."""
         s = f.fixture.source() if hasattr(f, "fixture") else f.source()
@@ -1167,6 +1216,193 @@ class OwnerBatchTests(unittest.TestCase):
         self.expect(r2, "stopped", "unresolved create intent", 0)
         self.assertEqual(len(f.fixture.log.modifying()), 1)
         self.assertEqual(len(f.fixture.release_rows), 0)
+
+    # --- r5: approved full create request == real create POST --------------
+    def _capture_create(self, f):
+        """Capture the REAL create POST body at the outermost offline sender."""
+        seen = []
+        real = f.fixture.sender
+
+        def observer(req):
+            if req.purpose == "create-draft" and req.body:
+                seen.append(json.loads(req.body.decode("utf-8")))
+            return real(req)
+
+        f.fixture.sender = observer
+        return seen
+
+    def test_approved_create_payload_equals_the_real_post(self):
+        f, ev, rv, slots = self.flow()
+        pv = f.preview("1")
+        approved = copy.deepcopy(pv.create_request)
+        a = approve(f, "1")
+        seen = self._capture_create(f)
+        before = len(f.fixture.log.calls)
+        r = f.run_attempt("1")
+        self.expect(r, "complete", "verified approval", 30)
+        self.assertEqual(len(seen), 1)
+        real = seen[0]
+        # FULL canonical structure, no partial-field comparison.
+        self.assertEqual(ob.canon(real), ob.canon(approved))
+        self.assertEqual(set(real), set(ap._CREATE_BODY_KEYS))
+        self.assertEqual(ob.create_payload_digest(real),
+                         pv.create_request_digest)
+        self.assertEqual(ob.create_payload_digest(real),
+                         ev.create_payload_digest)
+        self.assertEqual(ob.canon(real), ob.canon(ev.create_payload))
+        self.assertEqual(real["name"], ev.frozen_upstream.name)
+        self.assertIn(fr.MARKER_PREFIX, real["body"])
+        self.assertIn(f.policy.source_sha, real["body"])
+        self.assertIs(real["draft"], True)
+        self.assertEqual(real["tag_name"], f.policy.tag)
+        self.assertEqual(real["target_commitish"], f.policy.source_sha)
+        self.assertEqual(real["prerelease"], f.fixture.source().prerelease)
+        self.assertEqual(len(f.fixture.log.modifying()), 30)
+        self.assertEqual(a.preview_digest, pv.digest())
+
+    def test_two_distinct_real_titles_and_bodies_each_send_their_own(self):
+        """Two DIFFERENT real synthetic titles/bodies pass alone and send each."""
+        rv, slots, _ = caller_trust()
+        for tag, title, ubody in (
+                ("A", "fixture upstream title A", "fixture upstream body A"),
+                ("B", "another upstream title B", "another upstream body B")):
+            f = sim.Fixture()
+            f.upstream["name"] = title
+            f.upstream["body"] = ubody
+            flow, ev, _, _ = build(f=f,
+                                   root=self.root / ("title-" + tag),
+                                   rv=rv, slots=slots)
+            pv = flow.preview("1")
+            approved = copy.deepcopy(pv.create_request)
+            a = approve(flow, "1")
+            seen = self._capture_create(flow)
+            before = len(f.log.calls)
+            r = flow.run_attempt("1")
+            self.expect(r, "complete", "verified approval", 30)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(ob.canon(seen[0]), ob.canon(approved))
+            self.assertEqual(seen[0]["name"], title)
+            self.assertIn(title + "\n", seen[0]["body"])
+            self.assertIn(fr.MARKER_PREFIX, seen[0]["body"])
+            self.assertEqual(ob.create_payload_digest(seen[0]),
+                             ev.create_payload_digest)
+            self.assertEqual(a.preview_digest, pv.digest())
+            self.assertEqual(len([c for c in f.log.calls[before:]
+                                  if c["method"] != "GET"]), 30)
+
+    def _frozen_gate(self, f, *, plan_mutate=None, source_mutate=None,
+                     upstream_mutate=None):
+        """Call the REAL approval gate with one changed real-chain input.
+
+        The approved preview, approval original and independent anchor are
+        frozen; only the plan / source / frozen upstream the gate receives
+        change.  This reaches the canonical create-payload equivalence check
+        rather than an unrelated earlier read error.
+        """
+        rv, slots, _ = caller_trust()
+        ev = real_evidence(f, rv, slots, source_digest(f))
+        store = ob.ExternalAttemptStore(root=self.root / "frozen-gate")
+        flow = ob.OwnerBatchFlow(policy(f), store, evidence=ev, fixture=f,
+                                 order=ORDER, rows=ev.batch_rows,
+                                 trust_note=rv.note,
+                                 minimum_permissions=MIN_PERMS)
+        pv = flow.preview("1")
+        approval = approve(flow, "1")
+        # Real gate inputs from the same reviewed inventory pass.
+        s = f.source()
+        read = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN,
+                         log=f.log, label="gate-inputs")
+        frozen = fr.freeze_upstream(ga._upstream(read, s), s)
+        snap = ga.build_snapshot(read, s, lite_outputs=f.lite_outputs,
+                                 write_attempts=1, provenance=f.provenance)
+        with tempfile.TemporaryDirectory() as td:
+            first = fr.build_inventory(
+                s, snap, f.archives(snap), parity_report=f.parity_copy(),
+                workdir=Path(td))
+            s2 = fr.Source(**{**s.__dict__, "plan_sha256":
+                             hashlib.sha256(first["plan_bytes"]).hexdigest()})
+            f.set_inventory_receipt(first["plan_bytes"])
+            s2 = fr.Source(**{**s2.__dict__, "inventory_outer_sha256":
+                              f.inventory_outer_sha256})
+            rec = f.receipt(s2, first["assets"])
+            view = ga.read_view(read, s2, trusted_record=f.trusted_record,
+                                frozen_upstream=frozen)
+            plan = fr.draft_plan(s2, snap, first["assets"], view, receipt=rec)
+        if plan_mutate:
+            plan = plan_mutate(plan)
+        if source_mutate:
+            s2 = source_mutate(s2)
+        if upstream_mutate:
+            frozen = upstream_mutate(frozen)
+        flow.current_attempt = "1"
+        gate = flow._approval_gate(
+            plan=plan, receipt=rec, frozen_upstream=frozen, view=view,
+            dry={"dry_run": True, "executed": []}, source=s2,
+            expected=first["assets"])
+        return flow, pv, approval, ev, gate
+
+    def test_single_variable_create_changes_refuse_before_first_post(self):
+        """Original approval + anchor kept; one real create field changed."""
+        cases = (
+            ("title", dict(upstream_mutate=lambda u: dataclasses.replace(
+                u, name="drifted title")),
+             "frozen upstream record differs from the caller's"),
+            ("body flag", dict(plan_mutate=lambda p: {
+                **p, "writes": [dict(p["writes"][0],
+                                     **{"body-flag": fr.MARKER_PREFIX +
+                                        '{"schema":1} -->'})] +
+                               p["writes"][1:]}),
+             "real create request differs from the approved payload"),
+            ("target", dict(source_mutate=lambda s: dataclasses.replace(
+                s, source_sha="b" * 40)),
+             "real source differs from the approved identity"),
+            ("non-draft", dict(plan_mutate=lambda p: {
+                **p, "writes": [dict(p["writes"][0], draft=False)] +
+                               p["writes"][1:]}),
+             "create intent differs from the approved payload"),
+            ("prerelease", dict(plan_mutate=lambda p: {
+                **p, "writes": [dict(p["writes"][0], prerelease=True)] +
+                               p["writes"][1:]}),
+             "create intent differs from the approved payload"),
+        )
+        for label, kwargs, reason in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory(prefix="r5-single-") as td:
+                    root = self.root
+                    self.root = Path(td)
+                    try:
+                        flow, pv, approval, ev, gate = self._frozen_gate(
+                            sim.Fixture(), **kwargs)
+                    finally:
+                        self.root = root
+                self.assertIs(gate["allowed"], False)
+                self.assertEqual(gate["reason"], reason)
+                self.assertEqual(approval.preview_digest, pv.digest())
+                self.assertEqual(flow.evidence.anchor.digest(),
+                                 ev.anchor.digest())
+                self.assertEqual(flow.gate_calls, 1)
+                self.assertEqual(len(flow.fixture.log.modifying()), 0)
+                self.assertNotIn("no human approval", gate["reason"])
+                self.assertNotIn("one-time approval lease", gate["reason"])
+
+    def test_preview_unchanged_but_real_request_changed_refuses(self):
+        """Approved preview frozen; only the REAL frozen upstream changes."""
+        with tempfile.TemporaryDirectory(prefix="r5-drift-") as td:
+            root = self.root
+            self.root = Path(td)
+            try:
+                flow, pv, approval, ev, gate = self._frozen_gate(
+                    sim.Fixture(),
+                    upstream_mutate=lambda u: dataclasses.replace(
+                        u, name="changed after approval"))
+            finally:
+                self.root = root
+        self.assertIs(gate["allowed"], False)
+        self.assertIn("frozen upstream record differs", gate["reason"])
+        self.assertEqual(approval.preview_digest, pv.digest())
+        self.assertEqual(flow.evidence.anchor.digest(), ev.anchor.digest())
+        self.assertEqual(flow.gate_calls, 1)
+        self.assertEqual(len(flow.fixture.log.modifying()), 0)
 
     # --- historical v1 read-only regression -------------------------------
     def test_historical_v1_fixtures_still_behave_as_documented(self):
