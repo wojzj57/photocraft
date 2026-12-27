@@ -689,7 +689,8 @@ fn canvas_controls(
     // against the preview at the existing private call site.
     let host_doc = app.session.documents()[host.idx].doc.id;
     let owns_preview = crate::transform_tool::preview_doc_id(app) == Some(host_doc);
-    let session = if primary && owns_preview { crate::transform_tool::show_in_canvas(app, ui, rect, now) } else { crate::transform_tool::SessionShown::default() };
+    let session =
+        if primary && owns_preview { crate::transform_tool::show_in_canvas(app, ui, rect, now) } else { crate::transform_tool::SessionShown::default() };
     let session_box_shown = session.shown;
     reported.transform_snapped = session.snapped;
     reported.transform_picture = session.picture;

@@ -218,12 +218,12 @@ pub(super) fn vector_mask_rasterize(s: &mut Session, p: &Value) -> Result<Value>
     s.edit("Rasterize Vector Mask", |doc, _| {
         let area = doc.bounds();
         let depth = doc.depth;
-    /// Exact read radius for the only 1 px group feather GroupFeather accepts:
-    /// sigma² = 7/6 gives BoxPass r = 0, so three passes read 3(r+1) = 3.
-    /// U has no public vector::feather::reach; any other sigma falls back.
-    fn one_pixel_feather_reach(sigma: f32) -> usize {
-        if (sigma * sigma - 7.0 / 6.0).abs() < 1e-4 { 3 } else { 0 }
-    }
+        /// Exact read radius for the only 1 px group feather GroupFeather accepts:
+        /// sigma² = 7/6 gives BoxPass r = 0, so three passes read 3(r+1) = 3.
+        /// U has no public vector::feather::reach; any other sigma falls back.
+        fn one_pixel_feather_reach(sigma: f32) -> usize {
+            if (sigma * sigma - 7.0 / 6.0).abs() < 1e-4 { 3 } else { 0 }
+        }
 
         // Decide on the intact group, before either mask is taken. A clipping
         // base excludes hard byte coverage, but has the same feather.

@@ -49,8 +49,12 @@ fn feather_reach(sigma: f32) -> usize {
     let v = f64::from(sigma.min(1000.0)).powi(2) / 3.0;
     let mut r = (((12.0 * v + 1.0).sqrt() - 1.0) / 2.0).floor().max(0.0) as u64;
     let var = |r: f64| r * (r + 1.0) / 3.0;
-    while r > 0 && var(r as f64) > v { r -= 1; }
-    while var((r + 1) as f64) <= v { r += 1; }
+    while r > 0 && var(r as f64) > v {
+        r -= 1;
+    }
+    while var((r + 1) as f64) <= v {
+        r += 1;
+    }
     (r as usize).saturating_add(1).saturating_mul(3)
 }
 

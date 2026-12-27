@@ -2526,7 +2526,6 @@ fn a_perspective_smart_object_box_pivots_on_its_mapped_centre() {
 #[path = "warp_type_defaults_tests.rs"]
 mod warp_type_defaults_tests;
 
-
 // ---- C20 (b6a196a854): source-group / feather / stored-warp regressions ----
 
 /// A red layer filling a `w` by `h` RGB document, with `over` stacked over it: (document, red).

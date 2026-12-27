@@ -487,4 +487,3 @@ fn moved_shadow_uses_current_opacity_on_clear_pixels() {
     assert_eq!(fx_builds(top_id(&d)), before);
     assert_eq!(warm, cold(&d, d.bounds()));
 }
-

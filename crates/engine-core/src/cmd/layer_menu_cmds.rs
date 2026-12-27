@@ -1115,11 +1115,7 @@ pub fn layer_document(doc: &Document, id: LayerId) -> Result<Document> {
     tmp.selection = None;
     let canvas = doc.bounds();
     let nominal = clipping_stack(doc, id).is_none() && doc.mode == ColorMode::Rgb && doc.depth == photocraft_color::SampleType::U8;
-    let area = if doc.mode == ColorMode::Multichannel {
-        canvas
-    } else {
-        export_bounds(&tmp.layers[0], canvas, nominal).unwrap_or(canvas).intersect(&canvas)
-    };
+    let area = if doc.mode == ColorMode::Multichannel { canvas } else { export_bounds(&tmp.layers[0], canvas, nominal).unwrap_or(canvas).intersect(&canvas) };
     let buf = photocraft_compose::render(&tmp, area);
     let w = area.width() as usize;
     let mut b = Rect::EMPTY;

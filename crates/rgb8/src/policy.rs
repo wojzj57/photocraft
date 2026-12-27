@@ -183,15 +183,14 @@ pub fn plan(layer: &Layer) -> Option<Plan> {
 fn rgb8_surface(layer: &Layer) -> Option<&Surface> {
     match &layer.content {
         LayerContent::Raster(s) => Some(s),
-        LayerContent::Smart(so)
-            if so.stack_mode.is_none() && so.warp.is_none() && so.perspective.is_none() && so.vector_preview.is_none() =>
-        {
+        LayerContent::Smart(so) if so.stack_mode.is_none() && so.warp.is_none() && so.perspective.is_none() && so.vector_preview.is_none() => {
             // U's SmartObject has no svgz_as_vector flag. Its SmartSource is the only
             // existing signal for an embedded compressed-vector placement, so a .svgz
             // source cannot be proven to be a final RGBA8 display result: fall back to
             // the generic float path for CPU, GPU, prefix cache and preview alike.
             if matches!(&so.source, photocraft_doc::SmartSource::Embedded { file_name, .. }
-                if file_name.to_ascii_lowercase().ends_with(".svgz")) {
+                if file_name.to_ascii_lowercase().ends_with(".svgz"))
+            {
                 return None;
             }
             // The engine publishes the final, mask-mixed appearance in cache. No source

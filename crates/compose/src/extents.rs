@@ -348,16 +348,9 @@ pub(crate) fn mask_vals(layer: &Layer, rect: Rect, cx: &Ctx) -> Option<Vec<f32>>
     let feathered = masks::has_feather(layer)
         .then(|| {
             use photocraft_vector::{CompiledVectorMask, feather};
-            photocraft_rgb8::masks::GroupFeather::new(
-                layer,
-                cx.canvas,
-                cx.fx_rgb8,
-                feather::feather_sigma,
-                one_pixel_feather_reach,
-                feather::path_area,
-            )
-            .map(|mask| mask.surface(CompiledVectorMask::new, CompiledVectorMask::render_sequential, feather::gaussian))
-            .or_else(|| masks::combined_mask(layer, cx.canvas))
+            photocraft_rgb8::masks::GroupFeather::new(layer, cx.canvas, cx.fx_rgb8, feather::feather_sigma, one_pixel_feather_reach, feather::path_area)
+                .map(|mask| mask.surface(CompiledVectorMask::new, CompiledVectorMask::render_sequential, feather::gaussian))
+                .or_else(|| masks::combined_mask(layer, cx.canvas))
         })
         .flatten();
     photocraft_rgb8::masks::sample(layer, rect, feathered, |vm| cx.vector_masks.values(vm, rect))

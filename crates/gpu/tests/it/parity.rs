@@ -3325,7 +3325,6 @@ fn rgb8_shadow_and_stroke_across_clear_and_translucent_pixels() {
     }
 }
 
-
 /// At Size 18, Spread 25% the RGB8 byte mask stops at row 15. The U16
 /// fractional tent still reaches row 13 on the same square.
 #[test]
@@ -5640,11 +5639,6 @@ fn anti_aliased_drop_shadow_gated_neighbours_match_the_cpu() {
             .unwrap_or_else(|e| panic!("{e}"));
     }
 }
-
-
-
-
-
 
 /// The RGB8 Smooth Emboss whole-window blend at a high global light: a small own-geometry
 /// document with a transparent gap across a page boundary, a one-byte faint edge and a shape

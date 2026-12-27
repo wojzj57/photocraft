@@ -22,7 +22,6 @@ fn pixel_feather_reach(layer: &photocraft_doc::Layer) -> i32 {
     }
 }
 
-
 use std::sync::Arc;
 
 fn masked_group(path: Path) -> photocraft_doc::Document {
