@@ -838,6 +838,24 @@ fn lab_brightness_contrast_moves_l_only() {
 }
 
 #[test]
+fn neutral_modern_lab_brightness_contrast_keeps_hdr_inputs() {
+    // The fork release guard: a modern brightness/contrast adjustment that is a
+    // no-op must not quantize or clip stored Lab values outside [0, 1]. U would
+    // send them through the LUT's round trip, F keeps them.
+    let neutral = Adjustment::BrightnessContrast { brightness: 0.0, contrast: 0.0, legacy: false };
+    for c in [[-0.25, 0.5, 1.25], [1.5, -0.5, 0.5], [0.5, 1.75, -1.0]] {
+        let mut b = Buffer::filled(crate::Rect::new(0, 0, 1, 1), [c[0], c[1], c[2], 1.0]);
+        apply_in(&neutral, &mut b, Transfer::Srgb, Some(SampleType::U8), ColorMode::Lab);
+        assert_eq!([b.px[0][0], b.px[0][1], b.px[0][2]], c, "HDR input {c:?} must survive");
+    }
+    // Negative control: a non-neutral modern adjustment still moves the Lab
+    // lightness, so the guard is not a blanket skip of this adjustment family.
+    let brighter = Adjustment::BrightnessContrast { brightness: 40.0, contrast: 0.0, legacy: false };
+    let got = in_lab(&brighter, lab(50.0, 0.0, 0.0));
+    assert!(got[0] > 50.0 + 5.0, "a real adjustment still changes L: {got:?}");
+}
+
+#[test]
 fn lab_gradient_map_follows_l() {
     let stops = vec![(0.0, [1.0, 0.0, 0.0]), (1.0, [0.0, 0.0, 1.0])];
     for reverse in [false, true] {

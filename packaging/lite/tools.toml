@@ -1,0 +1,23 @@
+# Fixed tool list for the portable kit. The command only checks and calls installed tools.
+# `cargo run --locked` may download the kit's own crates on first use; `--offline` additionally
+# requires the product source's cargo cache/vendor to be prepared (README "Offline warm-up").
+rust = "1.100.0"
+cargo = "1.100.0"
+wasmBindgenCli = "0.2.130"
+binaryen = "123"
+nodeMin = "22.16.0"
+gitMin = "2.40.0"
+target = "wasm32-unknown-unknown"
+
+[install]
+rust = "rustup toolchain install 1.100.0"
+target = "rustup target add wasm32-unknown-unknown --toolchain 1.100.0"
+wasmBindgenCli = "cargo install wasm-bindgen-cli --version 0.2.130 --locked"
+binaryen = "Install Binaryen 123 and put wasm-opt on PATH"
+node = "Install Node.js >= 22 with WebAssembly, zlib.brotliCompressSync and ES modules"
+git = "Install Git >= 2.40 (for --no-lazy-fetch and cat-file --batch)"
+
+[offline]
+kit = "cargo fetch --locked --manifest-path <kit>/Cargo.toml"
+product = "cargo fetch --locked --manifest-path <source>/Cargo.toml (all pinned Git dependencies)"
+note = "Both locks have separate dependency sets; a cold runner needs both caches, or cargo vendor plus an audited source replacement."

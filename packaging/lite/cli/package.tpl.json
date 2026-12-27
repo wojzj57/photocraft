@@ -1,0 +1,11 @@
+{
+  "name": "photocraft-lite",
+  "version": "{{VERSION}}",
+  "private": true,
+  "type": "module",
+  "description": "Offline PhotoCraft Lite CLI and WASM Engine v1 package",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  }
+}

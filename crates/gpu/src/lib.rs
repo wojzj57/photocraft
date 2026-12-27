@@ -48,6 +48,7 @@ mod fx;
 pub mod health;
 pub mod plan;
 mod prefix;
+mod rgb8;
 mod suffix;
 pub mod timing;
 

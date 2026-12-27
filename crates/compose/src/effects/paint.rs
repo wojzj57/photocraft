@@ -1,4 +1,4 @@
-use super::blur::{blur, dilate, size_one_blur};
+use super::blur::{blur, dilate, size_one_blur, tent_axes};
 use super::distance::{dist_inside, dist_outside};
 use super::{
     BlendMode, Buffer, Contour, Effect, FxPaint, GlobalLight, Glow, GlowSource, GlowTechnique, Gradient, GradientStyle, Map, Placement, PreparedPatterns, Rect,
@@ -587,6 +587,41 @@ pub fn spread_split(size: f32, spread: f32) -> (f32, f32) {
     ((size * spread).round(), size * (1.0 - spread))
 }
 
+/// A Linear outer shadow with both real spread and a non-trivial whole window.
+/// The width is rounded independently of the dilation radius.
+pub(super) fn byte_shadow_width(s: &Shadow) -> Option<f32> {
+    let (r, bw) = spread_split(s.size, s.spread);
+    let n = bw.round();
+    (matches!(s.common.blend, BlendMode::Normal | BlendMode::Multiply)
+        && matches!(s.contour, Contour::Linear)
+        && !s.anti_alias
+        && s.noise == 0.0
+        && r >= 1.0
+        && n > 1.0
+        && s.size <= super::MAX_REACH
+        && (0.0..=super::MAX_REACH).contains(&s.distance))
+    .then_some(n)
+}
+
+/// Byte coverage for one tile, including the shadow's neighbourhood. This
+/// path excludes Anti-aliased, so the offset is integral.
+pub(super) fn byte_shadow_map(maps: &super::FxMaps, tile: Rect, s: &Shadow, light: &GlobalLight, n: f32) -> Map {
+    let (dx, dy) = offset(if s.use_global_light { light.angle } else { s.angle }, s.distance);
+    let x0 = i64::from(tile.x0) - i64::from(maps.rect.x0) - dx as i64;
+    let y0 = i64::from(tile.y0) - i64::from(maps.rect.y0) - dy as i64;
+    let mut bytes = {
+        let mut shifted = Map::new(tile.width() as usize, tile.height() as usize, 0.0);
+        for (y, row) in shifted.v.chunks_mut(shifted.w).enumerate() {
+            for (x, a) in row.iter_mut().enumerate() {
+                *a = maps.shape.get(x0 + x as i64, y0 + y as i64);
+            }
+        }
+        dilate(&shifted, spread_split(s.size, s.spread).0).map(|v| (255.0 * v).round())
+    };
+    tent_axes(&mut bytes, n, true, |x| (x / 255.0) as f32, |y| (255.0 * y).round() as f32 / 255.0);
+    bytes
+}
+
 pub(super) fn shadow_map(shape: &Map, s: &Shadow, light: &GlobalLight, inner: bool, origin: (i32, i32)) -> Map {
     let angle = if s.use_global_light { light.angle } else { s.angle };
     let (dx, dy) = offset(angle, s.distance);
@@ -615,6 +650,34 @@ pub(super) fn shadow_map(shape: &Map, s: &Shadow, light: &GlobalLight, inner: bo
         }
     }
     m
+}
+
+pub(super) fn outer_glow_map(shape: &Map, g: &Glow, origin: (i32, i32), rgb8: bool) -> Map {
+    let (r, bw) = spread_split(g.size, g.spread);
+    let w = g.size - r;
+    if rgb8
+        && g.technique == GlowTechnique::Softer
+        && matches!(g.contour, Contour::Linear)
+        && matches!(g.paint, FxPaint::Color(_))
+        && !g.anti_alias
+        && g.noise == 0.0
+        && (0.01..=1.0).contains(&g.range)
+        && g.size <= super::MAX_REACH
+        && g.size.fract() == 0.0
+        && g.spread > 0.0
+        && r >= 1.0
+        && w > 1.0
+        && w != bw
+        && g.size * g.spread != r
+    {
+        // The 24% and 25% straight edges use byte Range, then byte coverage,
+        // before knockout and opacity. Dilation and the horizontal pass stay float.
+        let range = (g.range * 255.0).round() / 255.0;
+        let mut m = dilate(shape, r);
+        tent_axes(&mut m, w, true, |v| v as f32, |v| ((v as f32 / range).clamp(0.0, 1.0) * 255.0).round() / 255.0);
+        return m;
+    }
+    glow_map(shape, g, false, origin)
 }
 
 pub(super) fn glow_map(shape: &Map, g: &Glow, inner: bool, origin: (i32, i32)) -> Map {

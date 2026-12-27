@@ -278,6 +278,13 @@ mod tests;
 mod transform_controls_tests;
 
 #[cfg(test)]
+#[path = "canvas/transform_preview_document_owner_tests.rs"]
+mod transform_preview_document_owner_tests;
+#[cfg(test)]
+#[path = "canvas/transform_preview_split_draw_tests.rs"]
+mod transform_preview_split_draw_tests;
+
+#[cfg(test)]
 mod layer_edges_tests;
 
 #[cfg(test)]

@@ -1871,10 +1871,7 @@ impl Session {
         self.coalesce_request = None;
         self.color_restrict = None;
         self.filter_mask_layer = None;
-        #[cfg(any(test, debug_assertions))]
-        {
-            self.hint_before = None;
-        }
+        self.hint_before = None;
         let pending = self.jobs.pending.take();
         if pending.is_none()
             && let Some((doc, revision)) = &before
@@ -2176,6 +2173,10 @@ impl Session {
         self.coalesce_request = None;
         self.color_restrict = None;
         self.filter_mask_layer = None;
+        // The asynchronous worker's edit set hint_before. Clear it here, after
+        // state restoration and before the result branch, so success, a returned
+        // error and a caught unwind all leave no stale document/exterior behind.
+        self.hint_before = None;
         // Finish successful command bookkeeping on the document the job edited.
         // Restoring the viewed document first would attribute Fade and slice updates
         // to that document instead, when the user switched tabs mid-job.

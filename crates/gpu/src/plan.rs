@@ -57,6 +57,11 @@ pub struct Plan<'a> {
 
 /// Build the pass list for `doc`.
 pub fn plan(doc: &Document) -> Result<Plan<'_>, Unsupported> {
+    with_steps(doc).map(|(plan, _)| plan)
+}
+
+/// Only the encoder needs the association with the original stack.
+pub(crate) fn with_steps(doc: &Document) -> Result<(Plan<'_>, crate::rgb8::Steps), Unsupported> {
     if doc.mode == photocraft_color::ColorMode::Multichannel {
         return Err(Unsupported("Multichannel inks (printed on the CPU)".into()));
     }
@@ -80,13 +85,14 @@ pub fn plan(doc: &Document) -> Result<Plan<'_>, Unsupported> {
         })
         .unwrap_or(0);
     let root = p.stack_inner(doc.layers.get(start..).unwrap_or(&doc.layers), root, Some(start))?;
+    let steps = std::mem::take(&mut p.steps);
     let plan = p.finish(root);
     // Every slot becomes a chunk-sized texture before the first pass runs: a compact document
     // of deeply nested isolated groups must not ask for hundreds of them.
     if plan.slots > planner::MAX_PLAN_SLOTS {
         return Err(Unsupported(format!("{} accumulator slots, more than the {} the GPU keeps (composited on the CPU)", plan.slots, planner::MAX_PLAN_SLOTS)));
     }
-    Ok(plan)
+    Ok((plan, steps.finish(doc)))
 }
 
 #[cfg(test)]

@@ -6823,6 +6823,7 @@ dependencies = [
  "photocraft-geom",
  "photocraft-paint",
  "photocraft-raster",
+ "photocraft-rgb8",
  "photocraft-vector",
  "proptest",
  "rayon",
@@ -6907,6 +6908,7 @@ dependencies = [
  "photocraft-plugins",
  "photocraft-raster",
  "photocraft-raw",
+ "photocraft-rgb8",
  "photocraft-testkit",
  "photocraft-text",
  "photocraft-vector",
@@ -7021,6 +7023,7 @@ dependencies = [
  "photocraft-doc",
  "photocraft-geom",
  "photocraft-raster",
+ "photocraft-rgb8",
  "photocraft-vector",
  "pollster 1.0.1",
  "rayon",
@@ -7168,6 +7171,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "photocraft-rgb8"
+version = "0.24.6"
+dependencies = [
+ "photocraft-color",
+ "photocraft-doc",
+ "photocraft-geom",
+ "photocraft-raster",
+]
+
+[[package]]
 name = "photocraft-testkit"
 version = "0.24.6"
 dependencies = [
@@ -7227,6 +7240,7 @@ dependencies = [
  "photocraft-plugins",
  "photocraft-raster",
  "photocraft-raw",
+ "photocraft-rgb8",
  "photocraft-testkit",
  "photocraft-text",
  "photocraft-vector",

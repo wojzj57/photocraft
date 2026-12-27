@@ -335,10 +335,10 @@ pub struct Session {
     /// scratch disk that pauses or resumes changes the limit ([`Session::sync_scratch_state`]).
     scratch_epoch: u64,
     /// The document before the latest [`Session::edit`] of the running command, which
-    /// [`Session::hint_damage`] checks a hint against. Set by `edit`, taken by `hint_damage`,
-    /// dropped when the command ends. Debug and test builds only.
-    #[cfg(any(test, debug_assertions))]
-    hint_before: Option<Arc<Document>>,
+    /// The document before the latest edit and any clipping-base damage that a
+    /// paint hint must preserve. Debug and test builds also check the edited tiles.
+    /// Taken by `hint_damage`, dropped when the command ends.
+    hint_before: Option<(Arc<Document>, photocraft_geom::Rect)>,
     /// Damage hints that missed a tile their edit changed ([`Session::hint_damage`]): each one a
     /// command reporting too narrow a redraw area (#4053). Counted in debug and test builds only;
     /// tests read it.

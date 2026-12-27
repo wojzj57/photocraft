@@ -1015,12 +1015,107 @@ pub fn is_empty_layer(e: &EngineError) -> bool {
     matches!(e, EngineError::Other(msg) if msg == EMPTY_LAYER)
 }
 
+/// The geometry an export of `l` can paint, or `None` when it cannot be bounded.
+/// Only a real 8-bit RGB document exported alone grants the nominal outside-stroke
+/// box; every other effect stack (a drop shadow's true tail in particular) keeps
+/// U's measured composite bounds. Plain groups pass the qualification down only
+/// while no clipping, mask or non-default blend makes children depend on more
+/// than their own geometry.
+fn export_bounds(l: &Layer, canvas: Rect, nominal_rgb8: bool) -> Option<Rect> {
+    let b = photocraft_compose::composite_bounds(l, canvas)?;
+    let frame_stroke = l.frame.is_some() || matches!(&l.content, LayerContent::Group(g) if g.frame_stroke.is_some());
+    if b.is_empty() || frame_stroke {
+        return Some(b);
+    }
+    let unmasked_raster = nominal_rgb8
+        && matches!(l.content, LayerContent::Raster(_))
+        && !l.mask.as_ref().is_some_and(|m| m.enabled)
+        && !l.vector_mask.as_ref().is_some_and(|v| v.enabled)
+        && l.frame.is_none()
+        && l.blend == BlendMode::Normal
+        && l.opacity == 1.0
+        && l.fill_opacity == 1.0
+        && l.advanced.is_default()
+        && l.excluded_channels == 0
+        && l.blend_if.is_default()
+        && photocraft_compose::transparent_outside(l);
+    let mut stroke_width = None;
+    if photocraft_compose::effects::has_effects(l) {
+        let mut effects = l.effects.items.iter().filter(|e| e.enabled());
+        if let Some(Effect::Stroke(st)) = effects.next()
+            && effects.next().is_none()
+        {
+            stroke_width = (unmasked_raster
+                && st.position == photocraft_doc::StrokePosition::Outside
+                && st.size > 0.0
+                && st.size.fract() == 0.0
+                && !photocraft_compose::effects::stroke_outside_exact(st.size)
+                && !st.overprint
+                && matches!(st.paint, photocraft_doc::FxPaint::Color(_))
+                && st.common.blend == BlendMode::Normal
+                && st.common.opacity == 1.0)
+                .then_some(st.size.ceil() as i32);
+        }
+    }
+    if let Some(w) = stroke_width {
+        let Some(surface) = l.surface() else { return Some(b) };
+        return Some(b.intersect(&photocraft_compose::bounds::content_bounds(surface).inflate(w).intersect(&canvas)));
+    }
+    if photocraft_compose::effects::has_effects(l) {
+        return Some(b);
+    }
+    // Only a plain group's visible children bound what it paints. An artboard paints its own
+    // background (or clips its children) over its whole board, a frame's stroke is drawn over
+    // masked content, and a shapeless group's effects cover the layer: their composite bounds
+    // are the real geometry, not a union of the children's boxes.
+    if let LayerContent::Group(g) = &l.content
+        && g.artboard.is_none()
+        && g.frame_stroke.is_none()
+        && l.frame.is_none()
+        && !l.mask.as_ref().is_some_and(|m| m.enabled)
+        && !photocraft_compose::advanced::shapeless(l)
+    {
+        let child_rgb8 = nominal_rgb8
+            && !g.children.iter().any(|c| c.clipped)
+            && !l.mask.as_ref().is_some_and(|m| m.enabled)
+            && !l.vector_mask.as_ref().is_some_and(|v| v.enabled)
+            && l.blend == BlendMode::PassThrough
+            && l.opacity == 1.0
+            && l.advanced.is_default()
+            && l.excluded_channels == 0
+            && l.blend_if.is_default();
+        let mut drawn = Rect::EMPTY;
+        // The most recent unclipped child in document order is the base of a clipped run. An
+        // adjustment base does not bound the layers above it, so a clipped layer over one still
+        // counts; a clipped layer with no base forms a group of its own and counts too. Track the
+        // base in one forward pass (a long clipping chain must not rescan the prefix per child).
+        let mut base_is_plain = false;
+        for c in &g.children {
+            if !c.clipped {
+                base_is_plain = !matches!(c.content, LayerContent::Adjustment(_));
+            }
+            // A layer clipped to a plain base is drawn inside it; hidden layers draw nothing.
+            if !c.visible || (c.clipped && base_is_plain) {
+                continue;
+            }
+            let Some(cb) = export_bounds(c, canvas, child_rgb8) else { return Some(b) };
+            if !cb.is_empty() {
+                drawn = if drawn.is_empty() { cb } else { drawn.union(&cb) };
+            }
+        }
+        return Some(b.intersect(&drawn));
+    }
+    Some(b)
+}
+
 pub fn layer_document(doc: &Document, id: LayerId) -> Result<Document> {
     let l = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
     let mut tmp = doc.clone();
     tmp.layers = clipping_stack(doc, id).unwrap_or_else(|| vec![export_base(l)]).into();
     tmp.selection = None;
-    let area = doc.bounds();
+    let canvas = doc.bounds();
+    let nominal = clipping_stack(doc, id).is_none() && doc.mode == ColorMode::Rgb && doc.depth == photocraft_color::SampleType::U8;
+    let area = if doc.mode == ColorMode::Multichannel { canvas } else { export_bounds(&tmp.layers[0], canvas, nominal).unwrap_or(canvas).intersect(&canvas) };
     let buf = photocraft_compose::render(&tmp, area);
     let w = area.width() as usize;
     let mut b = Rect::EMPTY;

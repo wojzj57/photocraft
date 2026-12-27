@@ -8,16 +8,16 @@ use craft::behavior::kurbo::{CubicBez, ParamCurve, Point, Rect};
 use craft::draw::ui::pen::{AnchorsShown, BezierOverlay, BezierTool, EditPath, EditSubpath, Knot, PathSelection};
 use craft::draw::ui::transform::{ApplyBy, Interpolation, TransformEdit, TransformOverlay, TransformPhase, TransformRequest};
 use craft::imaging::ui::selection::PointMap;
-use craft::imaging::ui::transform_preview::{PreviewDisplay, PreviewMap, TransformPreview};
+use craft::imaging::ui::transform_preview::{PreviewDisplay, PreviewMap, StyledSource, TransformPreview};
 use craft::imaging::ui::warp::{CylinderValues, CylinderWarp, WarpBend, WarpEdit, WarpGrid, WarpMesh};
-use craft::ui::canvas::RasterDisplay;
+use craft::ui::canvas::{RasterDisplay, canvas_space};
 use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::primitives::PaintSlot;
-use craft::ui::runtime::env::{Word, WordRows, WordsOverride, with_env};
+use craft::ui::runtime::env::{Env, Word, WordRows, WordsOverride, with_env};
 use photocraft_doc::{DocId, Document, LayerContent, LayerId};
 use photocraft_geom::warp::{Warp, WarpStyle};
 
-use super::{OpenPreview, begin, cancel, commit, warp};
+use super::{ClipSource, OpenPreview, begin, cancel, commit, warp};
 use crate::PhotocraftApp;
 use crate::state::{FreeTransform, SessionWarp};
 use crate::transform_fx::LayerStyleSource;
@@ -60,12 +60,28 @@ struct Shown {
 /// Returns whether the session's box was shown in this pass, even if an edit then ended the session (the Move tool's
 /// transform controls share its id and must not open a second box in the same pass), and the box's snap lines, which
 /// the session's canvas tool hands to the host in this frame's pass ([`super::canvas_tool`]).
+/// The document the open preview belongs to, for a canvas host's document check.
+pub(crate) fn preview_doc_id(app: &PhotocraftApp) -> Option<DocId> {
+    app.transform_preview.as_ref().map(|pv| pv.doc.id)
+}
+
 pub fn show_in_canvas(app: &mut PhotocraftApp, ui: &mut egui::Ui, rect: egui::Rect, now: f64) -> SessionShown {
+    // Keep Q's four-argument public entry: only the active document's canvas can
+    // drive the preview, as the host checks its own doc before calling.
+    let active_doc = app.session.active().map(|st| st.doc.id);
+    if active_doc.is_some_and(|doc| app.transform_preview.as_ref().is_some_and(|pv| pv.doc.id == doc && pv.ready())) {
+        let zoom = canvas_space(&Env::of(ui).view()).map_or(1., |s| s.view.zoom * f64::from(ui.ctx().pixels_per_point()));
+        super::clip::prepare_translation(app, zoom as f32);
+        super::clip::prepare_mesh(app, zoom);
+    }
     if let Some(pv) = app.transform_preview.as_mut() {
         pv.warp_grid.sync(app.ui.transform.as_ref().and_then(|t| t.session.warp()));
     }
     let shown = {
         let (Some(t), Some(pv)) = (&app.ui.transform, &app.transform_preview) else { return SessionShown::default() };
+        if active_doc != Some(pv.doc.id) {
+            return SessionShown::default();
+        }
         show_session(app, t, pv, ui, rect)
     };
     let Shown { edits, snapped, apply, discard, mesh, picked, cylinder, bend, busy, picture } = shown;
@@ -198,11 +214,13 @@ fn show_preview(app: &PhotocraftApp, t: &FreeTransform, pv: &OpenPreview, ui: &m
     // Painted in place after this mark, then taken out for the picture slot.
     let mark = PaintSlot::reserve(ui.painter());
     let display = preview_display(app, ui.ctx());
-    let boxed = t.session.phase() == TransformPhase::Box;
-    // The layers that get the styled preview stay PhotoCraft's: a visible layer with a style.
-    let source = LayerStyleSource::new(app).filter(|_| boxed && pv.styled.is_some());
-    let (map, textures) = match t.session.warp() {
-        Some(w) => (PreviewMap::mesh(&w.mesh, t.session.rect()), &pv.textures),
+    let styled_quad = pv.clip.as_ref().is_some_and(|c| c.styled_quad());
+    let boxed = t.session.phase() == TransformPhase::Box || styled_quad;
+    // The layers that get the styled preview stay PhotoCraft's: a visible layer with a style or
+    // a clipping group.
+    let source = composited(app).filter(|_| boxed && pv.styled.is_some());
+    let (map, textures) = match t.session.warp().filter(|_| !styled_quad) {
+        Some(w) => (PreviewMap::mesh(&w.mesh, t.session.rect()), pv.clip.as_ref().and_then(|c| c.mesh_texture()).unwrap_or(&pv.textures)),
         None => {
             let live = pv.content_aware.as_ref().filter(|_| source.is_none()).and_then(|live| live.shown(t)).map(|(textures, _)| textures);
             (PreviewMap::quad(texture_quad(t, pv)), live.unwrap_or(&pv.textures))
@@ -219,7 +237,7 @@ fn show_preview(app: &PhotocraftApp, t: &FreeTransform, pv: &OpenPreview, ui: &m
         preview = preview.display(display);
     }
     if let (Some(styled), Some(source)) = (&pv.styled, &source) {
-        preview = preview.styled(styled, source);
+        preview = preview.styled(styled, source.as_ref());
     }
     preview.show_at(ui, rect);
     if let Some(above) = &pv.above
@@ -230,19 +248,27 @@ fn show_preview(app: &PhotocraftApp, t: &FreeTransform, pv: &OpenPreview, ui: &m
     mark.take_after(ui.ctx())
 }
 
+/// The compositor of the open styled preview: a clipping group first, else a layer with a style.
+fn composited(app: &PhotocraftApp) -> Option<Box<dyn StyledSource + '_>> {
+    match ClipSource::new(app) {
+        Some(clip) => Some(Box::new(clip)),
+        None => LayerStyleSource::new(app).map(|s| Box::new(s) as Box<dyn StyledSource + '_>),
+    }
+}
+
 /// What the box draws for the styled layer at `zoom`, as the framework's styled preview builds it: the composite and its
 /// plan, or `None` when the box draws the bare pixels (no style, a warp, a part of the layer, the Frame tool). Tests
 /// read the pixels here; the preview keeps them as a texture.
 #[cfg(test)]
 pub(crate) fn styled_composite(app: &PhotocraftApp, zoom: f32) -> Option<(egui::ColorImage, craft::imaging::ui::transform_preview::StylePlan)> {
     use craft::behavior::geometry::Homography;
-    use craft::imaging::ui::transform_preview::{PreviewTextures, StyledFrame, StyledSource as _, resample};
+    use craft::imaging::ui::transform_preview::{PreviewTextures, StyledFrame, resample};
     let (t, pv) = (app.ui.transform.as_ref()?, app.transform_preview.as_ref()?);
     if crate::frame_tool::frame_transform(t) || t.session.phase() != TransformPhase::Box || t.session.warp().is_some() {
         return None;
     }
     pv.styled.as_ref()?;
-    let source = LayerStyleSource::new(app)?;
+    let source = composited(app)?;
     let frame = StyledFrame::new(&pv.textures, texture_quad(t, pv), [pv.doc.size.width, pv.doc.size.height], zoom);
     let plan = craft::imaging::ui::transform_preview::StylePlan::new(
         frame.quad,
@@ -317,10 +343,13 @@ pub(super) fn texture_quad(t: &FreeTransform, pv: &OpenPreview) -> [Point; 4] {
         let b = p.frame;
         return [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| m.apply(Point::new(x, y)));
     }
-    let Some(sv) = pv.several.as_ref().filter(|sv| sv.rect != sv.frame) else { return quad };
+    let bounds = pv.texture_frame.or_else(|| {
+        let r = pv.several.as_ref().filter(|sv| sv.rect != sv.frame).map(|sv| sv.rect).or(pv.texture_rect)?;
+        Some(Rect::new(f64::from(r.x0), f64::from(r.y0), f64::from(r.x1), f64::from(r.y1)))
+    });
+    let Some(r) = bounds else { return quad };
     let Some(h) = t.session.homography() else { return quad };
-    let r = sv.rect;
-    [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| h.apply(Point::new(f64::from(x), f64::from(y))))
+    [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| h.apply(Point::new(x, y)))
 }
 
 /// The monitor conversion of the preview, or `None` when the display is the identity. Selection

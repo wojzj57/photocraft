@@ -1,0 +1,17 @@
+{
+  "commit": "28abc4eda40322866b55efbfd4f17d4e26c61f5e",
+  "repository": "wojzj57/ag-psd",
+  "package-sha256": "390b812a886516e771608c2703aac4f82b566f40dde2c1bc6167db47a86bc9c0",
+  "lock-sha256": "c4da209d6efb580ef7fc4d08061a007a7d90ef8b44dc574ed9d7bc9ee797c921",
+  "package-version": "34.2.6",
+  "lockfile-version": 2,
+  "canvas-version": "3.1.0",
+  "dist-files": [
+    "dist/renderer/photocraft/wasm.js",
+    "dist/renderer/photocraft/wasmRuntime.js",
+    "dist/renderer/photocraft/wasmPatch.js",
+    "dist/index.js",
+    "initialize-canvas.js",
+    "test/photocraft-web/verify.mjs"
+  ]
+}

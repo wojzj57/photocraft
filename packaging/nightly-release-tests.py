@@ -810,6 +810,16 @@ SHARED = "storytold/craft-common-actions/.github/workflows/"
 # stable-only environment guard (dry runs and non-release refs bind no environment); the
 # nightly-signer settings scan checks the resolved callee before creating or advancing the branch.
 REVIEWED_STABLE_RELEASE_CALLERS = {"release.yml"}
+# Scope A of the Fork's independent CI contract fix (out-of-repo design/NIGHTLY-CONTRACT.md §3,
+# independent review/nightly-contract.md §4.4). The Fork tree has exactly one extra reviewed
+# caller, pinned to the shared commit whose six environment guards were reviewed upstream.
+FORK_REVIEWED_STABLE_RELEASE_CALLERS = {"release.yml", "fork-release.yml"}
+FORK_STABLE_RELEASE_REF = {"fork-release.yml": "88148a57ef09ef407d73c0f385e04cc7f4c2720a"}
+FORK_SHARED_CALLEE = SHARED + "release.yml@" + FORK_STABLE_RELEASE_REF["fork-release.yml"]
+FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_STABLE_RELEASE_REF["fork-release.yml"]
+# Reviewed digest of the pinned fork-release.yml, UTF-8 with only CRLF normalised to LF.
+# Fixed after the pin change and independent review; never recomputed by the tests.
+REVIEWED_FORK_RELEASE_SHA256 = "50fca23391caf8adb8e575d605cfd2c1067fdb5200be9c19da34d3944b288ee9"
 
 
 def app_workflows():
@@ -969,13 +979,262 @@ def workflow_environment_problems(source):
 SHARED_CALLEE = re.compile(r"storytold/craft-common-actions/\.github/workflows/([\w.-]+\.ya?ml)@(\S+)", re.IGNORECASE)
 INSPECTED_KEYS = {"environment", "uses"}
 
+# Narrow literal business contract for the one reviewed Fork platforms caller. Plain block
+# scalars only; expressions, repeated keys, extra keys and extra permissions refuse rather than
+# being parsed as YAML. These are relations/literal identities of the reviewed caller, not a
+# second YAML parser. The whole-file digest below guards everything this reader deliberately
+# does not restate (triggers, guard script, needs and the other write job).
+FORK_TOP_PERMISSIONS = (("permissions:", "one root permissions block"),
+                        ("  contents: read", "root contents: read"))
+FORK_DISPATCH = (("on:", "one on block"),
+                 ("  workflow_dispatch:", "single workflow_dispatch trigger"),
+                 ("    inputs:", "one inputs block"),
+                 ("      upstream_release_id:", "one upstream_release_id input"),
+                 ("        description: Published storytold/photocraft Release ID for this tag", "input description"),
+                 ("        required: true", "required string input"),
+                 ("        type: string", "string input type"))
+FORK_ID_ENV = "          UPSTREAM_RELEASE_ID: ${{ inputs.upstream_release_id }}"
+FORK_ID_GUARD = '          if [[ ! "$UPSTREAM_RELEASE_ID" =~ ^[0-9]+$ ]]; then'
+FORK_ID_CHECK = ('          upstream_release="$(gh api "repos/storytold/photocraft/releases/$UPSTREAM_RELEASE_ID" '
+                 '--jq \'[.tag_name,.draft,.prerelease] | @tsv\')"')
+FORK_CREDITS_JOB = ("  credits:", "    needs: validate", "    permissions:",
+                    "      contents: read", "      pull-requests: read",
+                    "    uses: " + FORK_SHARED_CREDITS_CALLEE)
+FORK_PLATFORMS_JOB = ("  platforms:", "    needs: [validate, credits]",
+                      "    # GitHub checks the callee's declared permissions even for steps disabled by dry-run.",
+                      "    permissions:", "      contents: write", "      packages: write",
+                      "    uses: " + FORK_SHARED_CALLEE, "    with:",
+                      "      dry-run: true",
+                      "      app-name: photocraft",
+                      "      app-title: PhotoCraft",
+                      "      craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795",
+                      "      contributors-artifact: ${{ needs.credits.outputs.artifact-name }}")
+FORK_FORBIDDEN_LINES = ("    secrets:", "      secrets:", "    environment:", "      environment:",
+                        "    if:", "    runs-on:", "    strategy:", "    services:",
+                        "    container:", "    outputs:", "    steps:", "    env:", "    timeout-minutes:",
+                        "      version:")
+# The reviewed upper bound of the platforms job's own permissions, and the one expression
+# allowed anywhere in its `with` map (the credits artifact output).
+FORK_PLATFORMS_PERMISSIONS = {"contents": "write", "packages": "write"}
+FORK_PLATFORMS_WITH = {"dry-run": "true", "app-name": "photocraft", "app-title": "PhotoCraft",
+                       "craft-fonts-ref": "cc9269cd8d8258785dac603fba3122e5d2556795",
+                       "contributors-artifact": "${{ needs.credits.outputs.artifact-name }}"}
+FORK_ALLOWED_EXPRESSION_ROW = "      contributors-artifact: ${{ needs.credits.outputs.artifact-name }}"
 
-def trust_closure_problems(workflows):
+# The one reviewed Lite read-only build call in fork-release.yml. Plain block rows only;
+# the same whole-file digest keeps every other row of that caller under review.
+FORK_LITE_JOB = ("  lite:", "    needs: validate", "    permissions:",
+                 "      contents: read", "      actions: read",
+                 "    uses: ./.github/workflows/lite.yml", "    with:",
+                 "      expected_source_sha: ${{ github.sha }}")
+FORK_LITE_PERMISSIONS = {"contents": "read", "actions": "read"}
+FORK_LITE_WITH = {"expected_source_sha": "${{ github.sha }}"}
+FORK_LITE_FORBIDDEN_LINES = ("    secrets:", "      secrets:", "    if:", "    runs-on:",
+                             "    steps:", "    env:", "    outputs:", "    strategy:",
+                             "    container:", "    services:", "    continue-on-error:")
+
+
+def fork_block(source, header, problems):
+    """The one plain block with this header, its exact rows; refuse duplicates and odd shapes."""
+    lines = source.splitlines()
+    heads = [i for i, line in enumerate(lines) if line == header]
+    if len(heads) != 1:
+        problems.append(f"fork-release.yml needs exactly one {header} block")
+        return []
+    start = heads[0]
+    rows = [lines[start]]
+    for line in lines[start + 1:]:
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            break
+        if header.startswith("  ") and line.startswith("  ") and not line.startswith("    "):
+            break
+        rows.append(line)
+    return rows
+
+
+def fork_key_rows(source, problems):
+    """(line, key) from the existing narrow reader, to catch any YAML form it cannot read."""
+    keys, refused = workflow_keys(source)
+    problems.extend("fork-release.yml uses YAML the scan cannot read (" + reason + ")" for reason in refused)
+    return keys
+
+
+def fork_business_problems(source):
+    """Narrow literal assertions on the reviewed Fork caller; empty when its contract holds."""
+    problems = []
+    lines = source.splitlines()
+    keys = fork_key_rows(source, problems)
+
+    # Top-level permissions: read only, one block, no write-all or id-token anywhere.
+    root = fork_block(source, "permissions:", problems)
+    for expected, label in FORK_TOP_PERMISSIONS[1:]:
+        if root.count(expected) != 1:
+            problems.append("fork-release.yml root permissions: " + label)
+    if [row for row in root if row != "permissions:" and row.strip() and not row.lstrip().startswith("#")] != [FORK_TOP_PERMISSIONS[1][0]]:
+        problems.append("fork-release.yml root permissions must be exactly contents: read")
+    if any(row.strip() == "permissions: write-all" for row in lines):
+        problems.append("fork-release.yml must not use write-all")
+
+    # The only trigger is a manual dispatch with one required string ID.
+    dispatch = fork_block(source, "on:", problems)
+    expected_dispatch = [row[0] for row in FORK_DISPATCH[1:]]
+    for expected, label in FORK_DISPATCH[1:]:
+        if dispatch.count(expected) != 1:
+            problems.append("fork-release.yml trigger: " + label)
+    if [row for row in dispatch if row != "on:" and row.strip() and not row.lstrip().startswith("#")] != expected_dispatch:
+        problems.append("fork-release.yml trigger rows must be exactly the reviewed dispatch")
+    for forbidden in ("  push:", "  pull_request:", "  schedule:", "  workflow_run:",
+                      "  workflow_call:", "  release:", "  repository_dispatch:"):
+        if forbidden in dispatch:
+            problems.append("fork-release.yml has an extra trigger " + forbidden.strip())
+
+    # The ID goes through env, is checked as digits, and is used as a shell variable only.
+    validate = fork_block(source, "  validate:", problems)
+    for expected, label in ((FORK_ID_ENV, "ID via env"),
+                            (FORK_ID_GUARD, "numeric ID guard"),
+                            (FORK_ID_CHECK, "upstream response check")):
+        if validate.count(expected) != 1:
+            problems.append("fork-release.yml validate: " + label)
+    if re.search(r"\$\{\{\s*inputs\.upstream_release_id\s*\}\}", "\n".join(
+            row for row in validate if "run:" in row or "gh api" in row)):
+        problems.append("fork-release.yml must not interpolate the dispatch ID into run")
+
+    # credits depends on validate, stays read-only, and calls the one reviewed SHA.
+    credits = fork_block(source, "  credits:", problems)
+    if credits != list(FORK_CREDITS_JOB):
+        problems.append("fork-release.yml credits job differs from the reviewed read-only caller")
+
+    # platforms: exact needs, permissions, callee and with inputs; nothing else in the job.
+    platforms = fork_block(source, "  platforms:", problems)
+    if platforms != list(FORK_PLATFORMS_JOB):
+        problems.append("fork-release.yml platforms job differs from the reviewed caller")
+    with_rows = [row for row in platforms[platforms.index("    with:") + 1:]
+                 if row.startswith("      ")] if "    with:" in platforms else []
+    with_keys = [row.strip().split(":", 1)[0] for row in with_rows if ":" in row]
+    if "      dry-run: true" not in platforms:
+        problems.append("fork-release.yml platforms must pass a literal boolean dry-run: true")
+    expression_rows = [row for row in with_rows if "${{" in row and row != FORK_ALLOWED_EXPRESSION_ROW]
+    if expression_rows:
+        problems.append("fork-release.yml platforms with inputs must not use expressions")
+    if len(with_keys) != len(set(with_keys)):
+        problems.append("fork-release.yml platforms has repeated with or permission keys")
+    with_map = {}
+    for row in with_rows:
+        if ":" not in row:
+            continue
+        key, value = row.strip().split(":", 1)
+        with_map.setdefault(key, []).append(value.strip())
+    if with_map != {key: [value] for key, value in FORK_PLATFORMS_WITH.items()}:
+        problems.append("fork-release.yml platforms with inputs differ from the reviewed literals")
+    permission_rows = []
+    if "    permissions:" in platforms:
+        for row in platforms[platforms.index("    permissions:") + 1:]:
+            if row.startswith("      ") and ":" in row:
+                permission_rows.append(row)
+            elif row.startswith("    "):
+                break
+    permission_map = {}
+    for row in permission_rows:
+        key, value = row.strip().split(":", 1)
+        permission_map.setdefault(key, []).append(value.strip())
+    if permission_map != {key: [value] for key, value in FORK_PLATFORMS_PERMISSIONS.items()}:
+        problems.append("fork-release.yml platforms permissions differ from the reviewed upper bound")
+    for forbidden in FORK_FORBIDDEN_LINES:
+        if forbidden in platforms:
+            problems.append("fork-release.yml platforms has a forbidden key " + forbidden.strip())
+    if not platforms:
+        problems.append("fork-release.yml platforms job is missing")
+
+    # lite: exactly one job, gated by validate, same-commit callee and read-only scope.
+    lite = fork_block(source, "  lite:", problems)
+    if lite != list(FORK_LITE_JOB):
+        problems.append("fork-release.yml lite job differs from the reviewed read-only caller")
+    for forbidden in FORK_LITE_FORBIDDEN_LINES:
+        if forbidden in lite:
+            problems.append("fork-release.yml lite has a forbidden key " + forbidden.strip())
+    if lite:
+        permission_rows, with_rows = [], []
+        if "    permissions:" in lite:
+            for row in lite[lite.index("    permissions:") + 1:]:
+                if row.startswith("      ") and ":" in row:
+                    permission_rows.append(row)
+                elif row.startswith("    "):
+                    break
+        if "    with:" in lite:
+            for row in lite[lite.index("    with:") + 1:]:
+                if row.startswith("      ") and ":" in row:
+                    with_rows.append(row)
+        permission_map, with_map = {}, {}
+        for row in permission_rows:
+            key, value = row.strip().split(":", 1)
+            permission_map.setdefault(key, []).append(value.strip())
+        for row in with_rows:
+            key, value = row.strip().split(":", 1)
+            with_map.setdefault(key, []).append(value.strip())
+        if permission_map != {key: [value] for key, value in FORK_LITE_PERMISSIONS.items()}:
+            problems.append("fork-release.yml lite permissions differ from the reviewed read-only bound")
+        if with_map != {key: [value] for key, value in FORK_LITE_WITH.items()}:
+            problems.append("fork-release.yml lite with inputs differ from the reviewed literals")
+    # Exactly one local reusable-workflow call, and it is the reviewed Lite adapter.
+    local = [row.strip()[len("uses: "):] for row in lines
+             if row.startswith("    uses: ./")]
+    if local != ["./.github/workflows/lite.yml"]:
+        problems.append("fork-release.yml local reusable calls differ from the reviewed Lite adapter")
+    # No secrets, inherit, environment or extra job-level permissions anywhere in the file.
+    for number, key in keys:
+        if key.casefold() in ("secrets", "environment", "id-token"):
+            problems.append(f"fork-release.yml has a forbidden {key} key (line {number})")
+    for line in lines:
+        if re.fullmatch(r"\s*secrets:\s*inherit\s*", line):
+            problems.append("fork-release.yml must not inherit secrets")
+    return problems
+
+
+def fork_release_contract_problems(workflows):
+    """The explicitly selected Fork-tree contract; the upstream mode has no extra caller.
+
+    The Fork is an independent CI source-contract fix (design/NIGHTLY-CONTRACT.md §3,
+    independent review/nightly-contract.md §4.4 in the out-of-repo candidate-evidence set).
+    Upstream keeps its single-caller baseline: REVIEWED_STABLE_RELEASE_CALLERS is unchanged and
+    trust_closure_problems() has no Fork branch. Only this tree's test opts into the second
+    reviewed caller, by calling this narrow reader explicitly. Selection is fixed in test code;
+    nothing here reads a repository name, an environment variable, a workflow_dispatch input or
+    the presence of a file to decide whether the exception applies.
+
+    This is a source contract, not a runtime guarantee: it does not check GitHub token
+    permissions, environment approvals, resolved callee refs, referenced_workflows receipts or
+    real platform artifacts. Those need their own independent CI/API and run evidence.
+    """
+    problems = []
+    for name in ("fork-release.yml", "release.yml"):
+        if name not in workflows:
+            return ["fork contract requires " + name + " in the scanned tree"]
+    fork_source = workflows["fork-release.yml"]
+
+    # Business assertions come first, so no digest mismatch can stand in for a semantic test.
+    problems.extend(fork_business_problems(fork_source))
+
+    # A reviewed whole-file digest guards the remaining triggers, guard script, needs and write
+    # job. UTF-8, with CRLF normalised to LF only (Windows/Ubuntu checkouts must agree); the
+    # expected value is fixed, never recomputed. Any later edit, even a comment, needs review.
+    normalised = fork_source.encode("utf-8").replace(b"\r\n", b"\n")
+    if hashlib.sha256(normalised).hexdigest() != REVIEWED_FORK_RELEASE_SHA256:
+        problems.append("fork-release.yml reviewed digest differs")
+    return problems
+
+
+def trust_closure_problems(workflows, fork_mode=False):
     """The nightly-signer trust-closure scan over app workflow sources; empty when the tree is safe.
 
     Every key it inspects comes from workflow_entries(), never a regex over the raw text.
+    Every `uses` entry in every workflow file is counted and its exact target recorded, so a
+    third caller, a repeat in one file or a changed ref cannot hide behind a set of filenames.
+    fork_mode is an explicit argument set only by the Fork tree's own test, never derived from
+    the tree.
     """
-    problems, stable_callers, signer_calls = [], set(), 0
+    problems, stable_calls, signer_calls = [], [], 0
     for name, source in workflows.items():
         entries, refused = workflow_entries(source)
         problems.extend(name + " uses YAML the scan cannot read (" + reason + ")" for reason in refused)
@@ -1000,11 +1259,29 @@ def trust_closure_problems(workflows):
                 if name != "nightly-sign.yml" or ref != "main":
                     problems.append(name + " calls nightly-release.yml@" + ref)
             if workflow.lower() in ("release.yml", "release.yaml"):
-                stable_callers.add(name)
+                stable_calls.append((name, number, ref))
                 if ref != "main" and not re.fullmatch(r"[0-9a-f]{40}", ref):
                     problems.append(name + " calls release.yml@" + ref + "; use @main or a reviewed full SHA")
-    if stable_callers != REVIEWED_STABLE_RELEASE_CALLERS:
+    stable_callers = {name for name, _, _ in stable_calls}
+    reviewed = FORK_REVIEWED_STABLE_RELEASE_CALLERS if fork_mode else REVIEWED_STABLE_RELEASE_CALLERS
+    if stable_callers != reviewed:
         problems.append("shared release.yml callers are " + ", ".join(sorted(stable_callers)))
+    for name, number, ref in stable_calls:
+        expected = FORK_STABLE_RELEASE_REF.get(name) if fork_mode else None
+        if expected is not None and ref != expected:
+            problems.append(f"{name} calls release.yml@{ref}; expected the reviewed {expected} (line {number})")
+    if fork_mode:
+        counts = {}
+        for name, _, _ in stable_calls:
+            counts[name] = counts.get(name, 0) + 1
+        expected_counts = {name: 1 for name in FORK_REVIEWED_STABLE_RELEASE_CALLERS}
+        if counts != expected_counts:
+            problems.append("reviewed release.yml call counts are " + ", ".join(
+                f"{name}={count}" for name, count in sorted(counts.items())))
+        fork_calls = [call for call in stable_calls if call[0] == "fork-release.yml"]
+        if len(fork_calls) != 1:
+            problems.append("fork-release.yml must call release.yml exactly once")
+        problems.extend(fork_release_contract_problems(workflows))
     if signer_calls != 1:
         problems.append("nightly-sign.yml must call nightly-release.yml exactly once")
     return problems
@@ -1014,7 +1291,12 @@ class NightlySignerBranchTrustClosure(unittest.TestCase):
     """On refs/heads/nightly-signer, only the pinned signer caller may reach an environment."""
 
     def test_trust_closure_scan_passes_on_this_tree(self):
-        self.assertEqual(trust_closure_problems(app_workflows()), [])
+        # This is the Fork tree, so its test explicitly selects the reviewed second caller.
+        # The mode is a literal argument here, never picked from the tree or the environment.
+        self.assertEqual(trust_closure_problems(app_workflows(), fork_mode=True), [])
+        # The upstream single-caller baseline stays intact on this tree, with the same error.
+        self.assertEqual(trust_closure_problems(app_workflows()),
+                         ["shared release.yml callers are fork-release.yml, release.yml"])
 
     def test_trust_closure_scan_refuses_each_route_into_an_environment(self):
         tree = app_workflows()
@@ -1063,6 +1345,321 @@ class NightlySignerBranchTrustClosure(unittest.TestCase):
         self.assertEqual(json.loads(INSTALLED_POLICY.read_text())["release_branch"], SIGNER_BRANCH)
         self.assertEqual(json.loads((ROOT / "docs/nightly-signing-policy.example.json").read_text())["release_branch"],
                          SIGNER_BRANCH)
+
+
+class ForkReleaseContract(unittest.TestCase):
+    """The explicitly reviewed second stable caller: exact calls, narrow literals, digest.
+
+    Negative cases assert their own category of diagnostic in the business assertions, before
+    the whole-file digest. A digest mismatch alone can never make a business negative pass,
+    so a regression in one assertion is visible instead of being hidden by the global guard.
+    """
+
+    def variant(self, source, old, new, count=1):
+        self.assertEqual(source.count(old), count, "the variant must change exactly the reviewed row")
+        changed = source.replace(old, new, count)
+        self.assertNotEqual(source, changed, "the variant must change the input")
+        return changed
+
+    def business(self, source, expected):
+        """No digest involved: assert the specific business diagnostic for this category."""
+        problems = fork_business_problems(source)
+        self.assertTrue(any(re.fullmatch(expected, problem) for problem in problems),
+                        f"expected a {expected!r} diagnostic, got {problems}")
+
+    def setUp(self):
+        self.tree = app_workflows()
+        self.source = self.tree["fork-release.yml"]
+        # A clean positive control, and the unchanged upstream single-caller baseline.
+        self.assertEqual(fork_business_problems(self.source), [])
+        self.assertEqual(fork_release_contract_problems(self.tree), [])
+        self.assertEqual(trust_closure_problems(self.tree, fork_mode=True), [])
+        self.assertEqual(trust_closure_problems(self.tree),
+                         ["shared release.yml callers are fork-release.yml, release.yml"])
+
+    def test_explicit_mode_only_and_no_automatic_downgrade(self):
+        # The upstream pattern has no Fork caller; the Fork pattern has exactly one extra.
+        self.assertEqual(REVIEWED_STABLE_RELEASE_CALLERS, {"release.yml"})
+        self.assertEqual(FORK_REVIEWED_STABLE_RELEASE_CALLERS, {"release.yml", "fork-release.yml"})
+        # Only an explicit argument opens the exception: file presence, env and input do not.
+        with patch.dict(os.environ, {"FORK_MODE": "1", "GITHUB_REPOSITORY": "wojzj57/photocraft"}):
+            self.assertEqual(trust_closure_problems(self.tree),
+                             ["shared release.yml callers are fork-release.yml, release.yml"])
+        self.assertEqual(trust_closure_problems(self.tree, fork_mode=False),
+                         ["shared release.yml callers are fork-release.yml, release.yml"])
+        # A tree without the Fork file cannot pass the explicit mode either.
+        without = {name: source for name, source in self.tree.items() if name != "fork-release.yml"}
+        self.assertIn("fork contract requires fork-release.yml in the scanned tree",
+                      trust_closure_problems(without, fork_mode=True))
+        self.assertIn("shared release.yml callers are release.yml", trust_closure_problems(without, fork_mode=True))
+
+    def test_call_count_and_exact_target_refusals(self):
+        third = "jobs:\n  x:\n    uses: " + FORK_SHARED_CALLEE + "\n"
+        self.business_cases = {
+            "a third stable caller": ({**self.tree, "extra.yml": third}, r"shared release\.yml callers are .*"),
+            "a second Fork call in the same file": (
+                {**self.tree, "fork-release.yml": self.variant(
+                    self.source, "  platforms:", "  again:\n    uses: " + FORK_SHARED_CALLEE + "\n\n  platforms:")},
+                r"fork-release\.yml must call release\.yml exactly once"),
+            "a second call in release.yml": (
+                {**self.tree, "release.yml": self.tree["release.yml"] + "  again:\n    uses: " + SHARED + "release.yml@main\n"},
+                r"reviewed release\.yml call counts are .*"),
+            "a third caller with the same name spelled differently": (
+                {**self.tree, "extra.yml": "jobs:\n  x:\n    uses: " + SHARED + "release.yaml@main\n"},
+                r"shared release\.yml callers are .*"),
+            "a missing Fork file": (
+                {name: source for name, source in self.tree.items() if name != "fork-release.yml"},
+                r"fork contract requires fork-release\.yml in the scanned tree"),
+            "a missing stable caller": (
+                {name: source for name, source in self.tree.items() if name != "release.yml"},
+                r"fork contract requires release\.yml in the scanned tree"),
+            "Fork @main": (
+                {**self.tree, "fork-release.yml": self.variant(self.source, FORK_SHARED_CALLEE, SHARED + "release.yml@main")},
+                r"fork-release\.yml calls release\.yml@main; expected the reviewed .*"),
+            "another full SHA": (
+                {**self.tree, "fork-release.yml": self.variant(self.source, FORK_SHARED_CALLEE, SHARED + "release.yml@" + "a" * 40)},
+                r"fork-release\.yml calls release\.yml@[0-9a-f]{40}; expected the reviewed .*"),
+            "a short SHA": (
+                {**self.tree, "fork-release.yml": self.variant(self.source, FORK_SHARED_CALLEE, SHARED + "release.yml@88148a5")},
+                r"fork-release\.yml calls release\.yml@88148a5; use @main or a reviewed full SHA"),
+            "a differently cased ref or callee": (
+                {**self.tree, "fork-release.yml": self.variant(
+                    self.source, FORK_SHARED_CALLEE,
+                    "Storytold/Craft-Common-Actions/.github/workflows/RELEASE.yml@" + FORK_STABLE_RELEASE_REF["fork-release.yml"])},
+                r"fork-release\.yml platforms job differs from the reviewed caller"),
+            "an alias workflow name": (
+                {**self.tree, "fork-release.yml": self.variant(
+                    self.source, FORK_SHARED_CALLEE, SHARED + "release.yaml@" + FORK_STABLE_RELEASE_REF["fork-release.yml"])},
+                r"fork-release\.yml platforms job differs from the reviewed caller"),
+            "an unreadable uses value": (
+                {**self.tree, "fork-release.yml": self.variant(
+                    self.source, "    uses: " + FORK_SHARED_CALLEE,
+                    '    uses: "' + FORK_SHARED_CALLEE + '"')},
+                r"fork-release\.yml platforms job differs from the reviewed caller"),
+            "a folded uses value": (
+                {**self.tree, "fork-release.yml": self.variant(
+                    self.source, "    uses: " + FORK_SHARED_CALLEE,
+                    "    uses: >-\n      " + FORK_SHARED_CALLEE)},
+                r"fork-release\.yml has a uses value the scan cannot read \(line \d+\)"),
+            "a foreign reusable": (
+                {**self.tree, "fork-release.yml": self.variant(
+                    self.source, FORK_SHARED_CALLEE,
+                    "other-org/actions/.github/workflows/release.yml@" + "a" * 40)},
+                r"fork-release\.yml must call release\.yml exactly once"),
+            "an expression in the callee ref": (
+                {**self.tree, "fork-release.yml": self.variant(
+                    self.source, FORK_SHARED_CALLEE, SHARED + "release.yml@${{ inputs.pin }}")},
+                r"fork-release\.yml has an unrecognised shared release caller \(line \d+\)"),
+        }
+        for label, (workflows, expected) in self.business_cases.items():
+            with self.subTest(case=label):
+                problems = trust_closure_problems(workflows, fork_mode=True)
+                self.assertTrue(any(re.fullmatch(expected, problem) for problem in problems),
+                                f"{label}: expected {expected!r}, got {problems}")
+                self.assertNotEqual(problems, ["fork-release.yml reviewed digest differs"])
+
+    def test_lite_call_has_its_own_literal_diagnostics(self):
+        cases = {
+            "a wrong source SHA binding": (
+                self.variant(self.source, "      expected_source_sha: ${{ github.sha }}",
+                             "      expected_source_sha: ${{ github.event.pull_request.head.sha }}"),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "a hard-coded different full SHA": (
+                self.variant(self.source, "      expected_source_sha: ${{ github.sha }}",
+                             "      expected_source_sha: " + "a" * 40),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "a missing validate gate": (
+                self.variant(self.source, "  lite:\n    needs: validate", "  lite:"),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "a gate on credits instead": (
+                self.variant(self.source, "  lite:\n    needs: validate", "  lite:\n    needs: credits"),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "a foreign local callee": (
+                self.variant(self.source, "    uses: ./.github/workflows/lite.yml",
+                             "    uses: ./.github/workflows/lite-old.yml"),
+                r"fork-release\.yml local reusable calls differ from the reviewed Lite adapter"),
+            "an extra local call": (
+                self.variant(self.source, "    uses: ./.github/workflows/lite.yml",
+                             "    uses: ./.github/workflows/lite.yml\n  again:\n    uses: ./.github/workflows/lite.yml"),
+                r"fork-release\.yml local reusable calls differ from the reviewed Lite adapter"),
+            "widened lite permissions": (
+                self.variant(self.source, "  lite:\n    needs: validate\n    permissions:\n      contents: read",
+                             "  lite:\n    needs: validate\n    permissions:\n      contents: write"),
+                r"fork-release\.yml lite permissions differ from the reviewed read-only bound"),
+            "an extra lite permission": (
+                self.variant(self.source, "      actions: read\n    uses: ./.github/workflows/lite.yml",
+                             "      actions: read\n      packages: write\n    uses: ./.github/workflows/lite.yml"),
+                r"fork-release\.yml lite permissions differ from the reviewed read-only bound"),
+            "secrets inherit": (
+                self.variant(self.source, "    uses: ./.github/workflows/lite.yml",
+                             "    secrets: inherit\n    uses: ./.github/workflows/lite.yml"),
+                r"fork-release\.yml has a forbidden secrets key \(line \d+\)"),
+            "an ignored failure": (
+                self.variant(self.source, "    uses: ./.github/workflows/lite.yml",
+                             "    continue-on-error: true\n    uses: ./.github/workflows/lite.yml"),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "an if bypass": (
+                self.variant(self.source, "    uses: ./.github/workflows/lite.yml",
+                             "    if: always()\n    uses: ./.github/workflows/lite.yml"),
+                r"fork-release\.yml lite job differs from the reviewed read-only caller"),
+            "a restored macOS job": (
+                self.source + "  macos:\n    runs-on: macos-15\n    steps: []\n",
+                None),
+            "a restored old draft job": (
+                self.source + "  draft:\n    needs: [validate, platforms]\n    runs-on: ubuntu-24.04\n"
+                             "    permissions:\n      contents: write\n    steps: []\n",
+                None),
+        }
+        for label, (source, expected) in cases.items():
+            with self.subTest(case=label):
+                problems = fork_business_problems(source)
+                if expected is not None:
+                    self.assertTrue(any(re.fullmatch(expected, problem) for problem in problems),
+                                    f"{label}: expected {expected!r}, got {problems}")
+                full = trust_closure_problems({**self.tree, "fork-release.yml": source}, fork_mode=True)
+                if expected is not None:
+                    self.assertTrue(any(re.fullmatch(expected, problem) for problem in full),
+                                    f"{label}: expected {expected!r} in the full scan, got {full}")
+                if expected is None:
+                    self.assertEqual(full, ["fork-release.yml reviewed digest differs"])
+
+    def test_business_variants_hit_their_own_diagnostic(self):
+        cases = {
+            "dry-run false": (
+                self.variant(self.source, "      dry-run: true", "      dry-run: false"),
+                r"fork-release\.yml platforms must pass a literal boolean dry-run: true"),
+            "dry-run string": (
+                self.variant(self.source, "      dry-run: true", "      dry-run: 'true'"),
+                r"fork-release\.yml platforms must pass a literal boolean dry-run: true"),
+            "dry-run expression": (
+                self.variant(self.source, "      dry-run: true", "      dry-run: ${{ inputs.dry_run }}"),
+                r"fork-release\.yml platforms with inputs must not use expressions"),
+            "an extra with input": (
+                self.variant(self.source, "      dry-run: true", "      version: 1.0\n      dry-run: true"),
+                r"fork-release\.yml platforms with inputs differ from the reviewed literals"),
+            "a repeated with key": (
+                self.variant(self.source, "      app-name: photocraft", "      app-name: photocraft\n      app-name: photocraft"),
+                r"fork-release\.yml platforms has repeated with or permission keys"),
+            "an extra trigger": (
+                self.variant(self.source, "  workflow_dispatch:", "  pull_request:\n  workflow_dispatch:"),
+                r"fork-release\.yml has an extra trigger pull_request:"),
+            "a schedule trigger": (
+                self.variant(self.source, "  workflow_dispatch:", "  schedule:\n  workflow_dispatch:"),
+                r"fork-release\.yml has an extra trigger schedule:"),
+            "removed needs": (
+                self.variant(self.source, "  platforms:\n    needs: [validate, credits]", "  platforms:"),
+                r"fork-release\.yml platforms job differs from the reviewed caller"),
+            "needs only credits": (
+                self.variant(self.source, "  platforms:\n    needs: [validate, credits]",
+                             "  platforms:\n    needs: credits"),
+                r"fork-release\.yml platforms job differs from the reviewed caller"),
+            "root write-all": (
+                self.variant(self.source, "permissions:\n  contents: read", "permissions: write-all"),
+                r"fork-release\.yml must not use write-all"),
+            "job id-token": (
+                self.variant(self.source, "      packages: write", "      packages: write\n      id-token: write"),
+                r"fork-release\.yml has a forbidden id-token key \(line \d+\)"),
+            "job contents read instead of write": (
+                self.variant(self.source, "  platforms:\n    needs: [validate, credits]\n    # GitHub checks the callee's declared permissions even for steps disabled by dry-run.\n    permissions:\n      contents: write",
+                             "  platforms:\n    needs: [validate, credits]\n    # GitHub checks the callee's declared permissions even for steps disabled by dry-run.\n    permissions:\n      contents: read"),
+                r"fork-release\.yml platforms permissions differ from the reviewed upper bound"),
+            "secrets inherit": (
+                self.variant(self.source, "    with:\n      dry-run: true", "    secrets: inherit\n    with:\n      dry-run: true"),
+                r"fork-release\.yml must not inherit secrets"),
+            "a secrets map": (
+                self.variant(self.source, "    with:\n      dry-run: true", "    secrets:\n      FOO: bar\n    with:\n      dry-run: true"),
+                r"fork-release\.yml platforms has a forbidden key secrets:"),
+            "a direct environment": (
+                self.variant(self.source, "    with:\n      dry-run: true", "    environment: release\n    with:\n      dry-run: true"),
+                r"fork-release\.yml has a forbidden environment key \(line \d+\)"),
+            "an if bypass": (
+                self.variant(self.source, "    with:\n      dry-run: true", "    if: always()\n    with:\n      dry-run: true"),
+                r"fork-release\.yml platforms job differs from the reviewed caller"),
+            "a wrong credits artifact expression": (
+                self.variant(self.source, "contributors-artifact: ${{ needs.credits.outputs.artifact-name }}",
+                             "contributors-artifact: ${{ needs.validate.outputs.version }}"),
+                r"fork-release\.yml platforms with inputs must not use expressions"),
+            "a changed font ref": (
+                self.variant(self.source, "craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795",
+                             "craft-fonts-ref: " + "a" * 40),
+                r"fork-release\.yml platforms with inputs differ from the reviewed literals"),
+            "a changed app-name": (
+                self.variant(self.source, "app-name: photocraft", "app-name: photocraft-lite"),
+                r"fork-release\.yml platforms with inputs differ from the reviewed literals"),
+            "a changed credits ref": (
+                self.variant(self.source, FORK_SHARED_CREDITS_CALLEE,
+                             SHARED + "refresh-contributors.yml@1754016e67ca9b74dfa4cf4678b2ac3548e9840f"),
+                r"fork-release\.yml credits job differs from the reviewed read-only caller"),
+            "a changed credits needs": (
+                self.variant(self.source, "  credits:\n    needs: validate", "  credits:\n    needs: platforms"),
+                r"fork-release\.yml credits job differs from the reviewed read-only caller"),
+            "a changed ID env": (
+                self.variant(self.source, FORK_ID_ENV, "          UPSTREAM_RELEASE_ID: ${{ github.event.inputs.upstream_release_id }}"),
+                r"fork-release\.yml validate: ID via env"),
+            "a direct input interpolation": (
+                self.variant(self.source, FORK_ID_CHECK,
+                             FORK_ID_CHECK.replace("$UPSTREAM_RELEASE_ID", "${{ inputs.upstream_release_id }}")),
+                r"fork-release\.yml validate: upstream response check"),
+            "a comment-level drift": (
+                self.variant(self.source, "# GitHub checks", "# reviewed note"),
+                r"fork-release\.yml platforms job differs from the reviewed caller"),
+        }
+        for label, (source, expected) in cases.items():
+            with self.subTest(case=label):
+                # Business assertions alone, no digest: each category must be caught on its own.
+                self.business(source, expected)
+                # The full scan also refuses, and not only because the digest changed.
+                problems = trust_closure_problems({**self.tree, "fork-release.yml": source}, fork_mode=True)
+                self.assertTrue(any(re.fullmatch(expected, problem) for problem in problems),
+                                f"{label}: expected {expected!r}, got {problems}")
+
+    def test_reviewed_digest_normalises_crlf_only(self):
+        # Git objects are LF; a Windows CRLF checkout is the same reviewed file after the sole
+        # allowed normalisation. Nothing else may be rewritten to reach the expected digest.
+        lf = self.source.replace("\r\n", "\n")
+        self.assertEqual(hashlib.sha256(lf.encode("utf-8")).hexdigest(), REVIEWED_FORK_RELEASE_SHA256)
+        crlf = lf.replace("\n", "\r\n")
+        self.assertEqual(fork_release_contract_problems({**self.tree, "fork-release.yml": crlf}), [])
+        self.assertEqual(trust_closure_problems({**self.tree, "fork-release.yml": crlf}, fork_mode=True), [])
+        # An extra trailing newline or a trailing space is not a CRLF normalisation.
+        for label, changed in (("extra newline", lf + "\n"),
+                               ("trailing space", lf.replace("name: Fork release artifacts", "name: Fork release artifacts ")),
+                               ("a changed comment", lf.replace("# GitHub checks", "# reviewed note"))):
+            with self.subTest(case=label):
+                self.assertIn("fork-release.yml reviewed digest differs",
+                              fork_release_contract_problems({**self.tree, "fork-release.yml": changed}))
+                if label != "a changed comment":
+                    self.assertEqual(fork_business_problems(changed), [])
+
+    def test_environment_and_yaml_refusal_paths_still_close_under_fork_mode(self):
+        # The original refusal cases (nightly-signer closure) are unchanged; a representative
+        # set of their YAML/environment/caller routes must also stay closed under Fork mode.
+        tree = self.tree
+        extra = lambda body: {**tree, "extra.yml": "jobs:\n  x:\n    runs-on: ubuntu-latest\n" + body}
+        cases = {
+            "a workflow binds an environment": (extra("environment: release\n"), r"extra\.yml binds an environment directly \(line \d+\)"),
+            "a double-quoted environment key": ({**tree, "extra.yml": 'jobs:\n  x:\n    runs-on: ubuntu-latest\n    "environment": release\n'},
+                                                r"extra\.yml binds an environment directly \(line \d+\)"),
+            "an environment in a flow mapping": ({**tree, "extra.yml": "jobs:\n  x: {runs-on: ubuntu-latest, environment: release}\n"},
+                                                 r"extra\.yml uses YAML the scan cannot read \(.*\)"),
+            "an escaped key": ({**tree, "extra.yml": 'jobs:\n  x:\n    runs-on: ubuntu-latest\n    "environ\\u006dent": release\n'},
+                               r"extra\.yml uses YAML the scan cannot read \(.*\)"),
+            "a double-quoted uses key copying the signer": (
+                {**tree, "extra.yml": 'jobs:\n  x:\n    "uses": ' + SHARED + "nightly-release.yml@" + "a" * 40 + "\n"},
+                r"extra\.yml calls nightly-release\.yml@[0-9a-f]{40}"),
+            "another caller of the signer": (extra("uses: " + SHARED + "nightly-release.yml@" + "a" * 40 + "\n"),
+                                             r"extra\.yml calls nightly-release\.yml@[0-9a-f]{40}"),
+            "a new stable release caller": (extra("uses: " + SHARED + "release.yml@main\n"),
+                                            r"shared release\.yml callers are .*"),
+            "a stable caller on a branch or tag ref": ({**tree, "release.yml": tree["release.yml"].replace(SHARED + "release.yml@main", SHARED + "release.yml@v1")},
+                                                       r"release\.yml calls release\.yml@v1; use @main or a reviewed full SHA"),
+        }
+        for label, (workflows, expected) in cases.items():
+            with self.subTest(case=label):
+                for mode in (False, True):
+                    problems = trust_closure_problems(workflows, fork_mode=mode)
+                    self.assertTrue(any(re.fullmatch(expected, problem) for problem in problems),
+                                    f"{label} (fork_mode={mode}): expected {expected!r}, got {problems}")
 
 
 if __name__ == "__main__":
