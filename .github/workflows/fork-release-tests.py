@@ -41,6 +41,22 @@ def main() -> None:
     a_tag, b_tag = f"v{a_version}", f"v{b_version}"
     commit = "a" * 40
     run(HERE / "fork-release-policy.py", "selftest")
+    run(HERE / "fork-release-lite-tests.py")
+
+    # Publishing requires the merged PR ref or a manual promotion on release.
+    for event in ("pull_request", "workflow_dispatch"):
+        context = dict(
+            repository=policy.FORK_REPOSITORY, event_name=event,
+            server_url="https://github.com", api_url="https://api.github.com",
+        )
+        policy.assert_event_context(**context, ref="refs/heads/release")
+        for ref in ("refs/heads/main", "refs/pull/13/merge", "refs/tags/v0.24.6"):
+            try:
+                policy.assert_event_context(**context, ref=ref)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"{event} allowed publication from {ref}")
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 FORK_REPOSITORY = "wojzj57/photocraft"
-FORK_RELEASE_BRANCH = "main"
+FORK_RELEASE_BRANCH = "release"
 EVIDENCE_NAME = "fork-release-evidence.json"
 RELEASE_SWITCH = "PHOTOCRAFT_FORK_RELEASE_ENABLED"
 
@@ -203,8 +203,8 @@ def assert_event_context(
         fail("Unexpected GitHub endpoint for publication.")
     if event_name not in ("pull_request", "workflow_dispatch"):
         fail(f"Unsupported publication event: {event_name}")
-    if event_name == "workflow_dispatch" and ref != f"refs/heads/{FORK_RELEASE_BRANCH}":
-        fail(f"Manual publication must run on {FORK_RELEASE_BRANCH}.")
+    if ref != f"refs/heads/{FORK_RELEASE_BRANCH}":
+        fail(f"Publication must run on {FORK_RELEASE_BRANCH}.")
 
 
 def assert_promotion_source(
@@ -444,11 +444,15 @@ def _main() -> None:
     assert not classify_pull_request_changes([])["documentation_only"]
     assert should_build_prerelease(
         repository=FORK_REPOSITORY, event_name="pull_request", action="closed", merged=True,
+        base_ref="release", base_repository=FORK_REPOSITORY, prerelease_allowed=False,
+    )
+    assert not should_build_prerelease(
+        repository=FORK_REPOSITORY, event_name="pull_request", action="closed", merged=True,
         base_ref="main", base_repository=FORK_REPOSITORY, prerelease_allowed=False,
     )
     assert not should_build_prerelease(
         repository=FORK_REPOSITORY, event_name="push", action="", merged=False,
-        base_ref="main", base_repository=FORK_REPOSITORY, prerelease_allowed=False,
+        base_ref="release", base_repository=FORK_REPOSITORY, prerelease_allowed=False,
     )
     assert_asset_set(list(asset_names("0.24.6")), "0.24.6")
     assert should_mark_latest(
