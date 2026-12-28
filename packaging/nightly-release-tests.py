@@ -1930,7 +1930,7 @@ class ForkPlatformsContract(unittest.TestCase):
 # tree differs ONLY by indenting the 7 lines of the embedded python3 -c
 # script inside the run: | block scalar. Every other byte is identical.
 REVIEWED_R2_PROBE_SHA256 = "e2b5de6b587e565a90dbcebd3a4bcf539d005d4eb5a5663478c11ecded182464"
-INTEGRATED_STORAGE_PROBE_SHA256 = "a348ce436bd0be54d82559989d5657d5b0253fd601d8582c3175051cbb5c42c5"
+INTEGRATED_STORAGE_PROBE_SHA256 = "c6ba105c47d892c5a721542cc362b6b1bf6ea04045c65ba4460ff8e32c216fee"
 STORAGE_PROBE_FILES_SHA256 = {
     "digest.py": "9599f31e7f434f6a6598df0e38b1dc17a4c96f630f170afd648e911df7f02df1",
     "record.py": "0803b12c295b522895e771aac86cdf063b8b26f63a76a5a2fe874f36bd0d990d",
@@ -1965,7 +1965,7 @@ class StorageProbeIntegration(unittest.TestCase):
         lf = self.probe.encode("utf-8").replace(b"\r\n", b"\n")
         self.assertEqual(hashlib.sha256(lf).hexdigest(),
                          INTEGRATED_STORAGE_PROBE_SHA256)
-        self.assertEqual(len(lf), 14106)
+        self.assertEqual(len(lf), 14637)
         self.assertNotEqual(INTEGRATED_STORAGE_PROBE_SHA256,
                            REVIEWED_R2_PROBE_SHA256)
 
@@ -3138,6 +3138,96 @@ class PackagingLintFirstFailure(unittest.TestCase):
         self.assertEqual((len(g), sum(len(v) for v in g.values()),
                           len(fr.expected_asset_names("0.24.6"))), (12, 26, 29))
         # Pinned Git LF bytes for all three changed workflows.
+        for name, const in (("fork-platforms.yml", "REVIEWED_FORK_PLATFORMS_SHA256"),
+                            ("fork-platforms-rehearsal.yml", "REHEARSAL_SHA256"),
+                            ("lite-storage-probe.yml", "INTEGRATED_STORAGE_PROBE_SHA256")):
+            lf = self.tree[name].encode("utf-8").replace(bytes([13, 10]), bytes([10]))
+            self.assertEqual(hashlib.sha256(lf).hexdigest(), globals()[const], name)
+
+
+# ---- PR 15 first repair: probe gate checkout and real reachability --------
+# Independent review (pr15-lint-review/REVIEW.md §3, §5) flagged a high-
+# confidence blocker: the probe gate runs git cat-file / git diff on the
+# push's parent SHA without any actions/checkout step. A fresh empty directory
+# reproduces "explicit probe before commit is unavailable". The fix adds the
+# reviewed pinned checkout with depth 2 (so GH_BEFORE is available) and a
+# checkout-vs-event SHA check; no dedicated request file is needed because the
+# single-file marker commit that triggers the probe does not contradict the
+# in-repo digest pin (it is maintained in the same PR, as here).
+class ProbeGateCheckout(unittest.TestCase):
+    def setUp(self):
+        self.probe = (ROOT / ".github/workflows/lite-storage-probe.yml").read_text(encoding="utf-8")
+        self.tree = app_workflows()
+
+    def test_pinned_checkout_precedes_git_commands(self):
+        gate = self.probe.split("gate:", 1)[1].split("claim-a:", 1)[0]
+        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", gate)
+        self.assertIn("persist-credentials: false", gate)
+        self.assertIn("fetch-depth: 2", gate)
+        # The checkout is listed BEFORE the run step that uses git.
+        self.assertLess(gate.index("- uses: actions/checkout@"),
+                        gate.index("Derive synthetic identifiers"))
+        self.assertIn("git cat-file -e \"$GH_BEFORE^{commit}\"", gate)
+        self.assertIn("git diff --name-only \"$GH_BEFORE\" \"$GH_SHA\"", gate)
+        self.assertIn("checkout does not match this event's SHA", gate)
+        # Ordinary skip must still happen before ANY git command.
+        skip_code = "\n".join(l for l in gate.split(
+            'echo "selected=no" >> "$GITHUB_OUTPUT"', 1)[0].splitlines()
+            if not l.lstrip().startswith("#"))
+        self.assertNotIn("git diff --name-only", skip_code)
+        self.assertNotIn("git cat-file", skip_code)
+        # Gate permissions remain minimal and identity checks intact.
+        self.assertIn("permissions: {}", gate)
+        for g in ("wrong repository", "wrong ref", "wrong event",
+                  "wrong trigger actor", "non-decimal run identity",
+                  "non-sha source"):
+            self.assertIn(g, gate)
+        self.assertIn("selected: ${{ steps.scope.outputs.selected }}", gate)
+
+    def test_no_necessary_pin_contradiction_and_job_bindings(self):
+        # on.push.paths includes the probe YAML itself; the gate's changed
+        # check accepts exactly that one file, so a single-file marker commit
+        # can satisfy both without a separate request file.
+        head = self.probe.split("\npermissions:", 1)[0]
+        self.assertIn("      - .github/workflows/lite-storage-probe.yml", head)
+        self.assertIn('if [[ "$changed" != ".github/workflows/lite-storage-probe.yml" ]]',
+                      self.probe)
+        self.assertIn('*"[lite-storage-probe]"*', self.probe)
+        self.assertIn('first_line="${HEAD_COMMIT_MESSAGE%%$\'\\n\'*}"', self.probe)
+        # The platform rehearsal uses its OWN dedicated request file; the two
+        # explicit-selection paths must stay strictly separate.
+        caller = self.tree["fork-platforms-rehearsal.yml"]
+        self.assertIn("      - .github/workflows/lite-platform-rehearsal.request.txt", caller)
+        self.assertIn('*"[lite-platform-rehearsal]"*', caller)
+        self.assertNotIn("[lite-platform-rehearsal]", self.probe.split("name:", 1)[1])
+        # Independent gate outputs/needs must be valid at runtime.
+        for job in ("claim-a", "claim-b", "read-back"):
+            b = re.search(r"(?ms)^  " + job + r":\n(.*?)(?=^  \w|\Z)", self.probe).group(1)
+            self.assertIn("needs: gate", b.replace("needs: [gate, claim-a, claim-b]", "needs: gate"))
+            self.assertIn("if: needs.gate.outputs.selected == 'yes'", b)
+        # Exactly-one-winner semantics and the two-same-name refusal unchanged.
+        self.assertIn("expected exactly one successful claim", self.probe)
+        self.assertIn("record is not unique by name", self.probe)
+        self.assertIn("overwrite: false", self.probe)
+        self.assertNotIn("at least one claim", self.probe)
+
+    def test_restoring_the_no_checkout_shape_is_refused(self):
+        checkout = ("      - uses: actions/checkout@"
+                    "3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+                    "        with:\n          persist-credentials: false\n"
+                    "          fetch-depth: 2\n")
+        self.assertIn(checkout, self.probe)
+        variant = self.probe.replace(checkout, "", 1)
+        self.assertNotIn("actions/checkout@", variant.split("claim-a:", 1)[0])
+        # The gate still contains the git commands that would fail without it.
+        self.assertIn("git cat-file -e", variant)
+
+    def test_static_contracts_and_three_pins(self):
+        for name, fn in (("trust_fork", lambda: trust_closure_problems(self.tree, fork_mode=True)),
+                         ("trust_default", lambda: trust_closure_problems(self.tree)),
+                         ("fork_contract", lambda: fork_release_contract_problems(self.tree)),
+                         ("fork_platforms", lambda: fork_platforms_contract_problems(self.tree))):
+            self.assertEqual(fn(), [], name)
         for name, const in (("fork-platforms.yml", "REVIEWED_FORK_PLATFORMS_SHA256"),
                             ("fork-platforms-rehearsal.yml", "REHEARSAL_SHA256"),
                             ("lite-storage-probe.yml", "INTEGRATED_STORAGE_PROBE_SHA256")):

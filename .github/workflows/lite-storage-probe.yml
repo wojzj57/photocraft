@@ -43,6 +43,13 @@ jobs:
       name: ${{ steps.scope.outputs.name }}
       selected: ${{ steps.scope.outputs.selected }}
     steps:
+      # The gate uses git cat-file / git diff on GH_BEFORE (the push's parent),
+      # so a real checkout with depth 2 is required before those commands.
+      # Match the reviewed platform rehearsal gate's pinned checkout shape.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
       - id: scope
         name: Derive synthetic identifiers from the real event
         shell: bash
@@ -87,6 +94,9 @@ jobs:
           fi
           if ! changed="$(git diff --name-only "$GH_BEFORE" "$GH_SHA")"; then
             echo "explicit probe changed files cannot be verified"; exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$GH_SHA" ]]; then
+            echo "checkout does not match this event's SHA"; exit 1
           fi
           if [[ "$changed" != ".github/workflows/lite-storage-probe.yml" ]]; then
             echo "selected push changed unexpected files"; exit 1
