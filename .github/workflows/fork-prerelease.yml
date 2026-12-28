@@ -1,20 +1,21 @@
-# Fork a-series prerelease: six verified deliverables for every merged, non-docs PR on main.
+# Fork a-series prerelease: six verified deliverables for every merged, non-docs PR on release.
 # Versioning follows D:/Arca/orca's fork release lanes: v<public base>-aN, where the base is
 # [workspace.package] version in Cargo.toml and N comes from the release list. Products keep the
 # public base version; the lane lives in the tag, release notes and fork-release-evidence.json.
 #
 # plan -> package (Windows x64, Linux x64, web, lite) -> verify -> publish. Publication is
-# gated by vars.PHOTOCRAFT_FORK_RELEASE_ENABLED (default off). The nightly-signer trust-closure
-# contract forbids app workflows from binding a GitHub environment directly.
+# gated by PHOTOCRAFT_FORK_RELEASE_ENABLED=release. The old main workflow expects "true".
+# The nightly-signer contract forbids binding a GitHub environment directly.
 name: Fork prerelease
 
 on:
   pull_request:
+    branches: [release]
     types: [closed]
   workflow_dispatch:
     inputs:
       commit:
-        description: Full 40-character merge commit SHA for a manual a-series rebuild
+        description: Full SHA of the current release tip for a verification-only rebuild
         required: true
         type: string
 
@@ -29,7 +30,11 @@ concurrency:
 
 jobs:
   plan:
-    if: github.repository == 'wojzj57/photocraft'
+    if: >-
+      github.repository == 'wojzj57/photocraft' &&
+      github.ref == 'refs/heads/release' &&
+      (github.event.pull_request.merged == true ||
+       (github.event_name == 'workflow_dispatch' && inputs.commit == github.sha))
     name: Vet merged source and reserve an a number
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -60,13 +65,13 @@ jobs:
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name || github.repository }}
           REQUESTED_SHA: ${{ inputs.commit }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python3 .github/workflows/fork-release-policy.py selftest
+          python3 .github/workflows/fork-release-tests.py
           python3 .github/workflows/fork-release-plan.py prerelease "$GITHUB_OUTPUT"
 
   # The two native binaries come from one cargo build on windows-2022: the desktop GUI app and
@@ -298,48 +303,22 @@ jobs:
           SOURCE_TREE="$(git rev-parse 'HEAD^{tree}')"
           export SOURCE_TREE
           python3 .github/workflows/lite-report.py "$dist/verification.json" "$dist/$ZIP_NAME" "$dist/$ZIP_NAME.sha256" -
-      # One build, two subsets: the CLI-only and WASM/glue-only packages are cut from the
-      # same verified Lite ZIP. The 17-member layout is read back from the ZIP itself.
+      # The CLI needs the same WASM and glue as the standalone browser subset.
       - name: Split the Lite ZIP into CLI and WASM subsets
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.base_version }}
         run: |
           set -euo pipefail
-          python3 - "$RUNNER_TEMP/lite-out" "$VERSION" <<'PY'
-          import json, sys, zipfile
-          from pathlib import Path
-          out, version = Path(sys.argv[1]), sys.argv[2]
-          src = out / f"photocraft-lite-{version}.zip"
-          cli_names = {"photocraft-lite.mjs", "photocraft-lite.cmd", "photocraft-lite", "package.json"}
-          wasm_names = {"ag-psd-photocraft_bg.wasm", "ag-psd-photocraft.js",
-                        "ag-psd-photocraft.d.ts", "ag-psd-photocraft_bg.wasm.d.ts"}
-          subsets = {
-              f"photocraft-lite-cli-{version}.zip": cli_names,
-              f"photocraft-lite-wasm-{version}.zip": wasm_names,
-          }
-          with zipfile.ZipFile(src) as z:
-              members = {m.filename: (z.read(m.filename), m.create_system, m.external_attr) for m in z.infolist()}
-          if len(members) != 17:
-              raise SystemExit(f"Lite ZIP has {len(members)} members, expected the audited 17")
-          for name, wanted in subsets.items():
-              if not wanted <= set(members):
-                  raise SystemExit(f"Lite ZIP is missing {sorted(wanted - set(members))}")
-              with zipfile.ZipFile(out / name, "w", compression=zipfile.ZIP_STORED) as z:
-                  for member in sorted(wanted):
-                      data, system, attr = members[member]
-                      info = zipfile.ZipInfo(member)
-                      info.create_system = system
-                      info.external_attr = attr
-                      z.writestr(info, data)
-              with zipfile.ZipFile(out / name) as z:
-                  if set(z.namelist()) != wanted or z.testzip() is not None:
-                      raise SystemExit(f"Subset {name} failed its read-back")
-              print(f"wrote {name}: {len(wanted)} files")
-          PY
-          for f in "photocraft-lite-cli-$VERSION.zip" "photocraft-lite-wasm-$VERSION.zip"; do
-            test -s "$RUNNER_TEMP/lite-out/$f" || { echo "missing $f" >&2; exit 1; }
-          done
+          out="$RUNNER_TEMP/lite-out"
+          python3 .github/workflows/fork-release-lite.py "$out" "$VERSION"
+          cli="$RUNNER_TEMP/lite-cli"
+          unzip -q "$out/photocraft-lite-cli-$VERSION.zip" -d "$cli"
+          test "$(node "$cli/photocraft-lite.mjs" --version)" = "$VERSION"
+          node "$cli/photocraft-lite.mjs" render packaging/lite/fixtures/blue.psd -o "$cli/blue.png"
+          test -s "$cli/blue.png"
+          unzip -p "$out/photocraft-lite-wasm-$VERSION.zip" ag-psd-photocraft_bg.wasm |
+            cmp - "$cli/ag-psd-photocraft_bg.wasm"
       - name: Upload the Lite packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -450,8 +429,9 @@ jobs:
       needs.plan.outputs.should_build == 'true' &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.merged == true &&
-      github.event.pull_request.base.ref == 'main' &&
-      vars.PHOTOCRAFT_FORK_RELEASE_ENABLED == 'true'
+      github.event.pull_request.base.ref == 'release' &&
+      github.ref == 'refs/heads/release' &&
+      vars.PHOTOCRAFT_FORK_RELEASE_ENABLED == 'release'
     name: Publish the a-series prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 20

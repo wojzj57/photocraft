@@ -4,7 +4,7 @@
 # fork-windows-promotion.yml, with the digest check extended to all six deliverables.
 #
 # plan -> package (download + verify) -> verify (evidence) -> publish. Publication is gated by
-# vars.PHOTOCRAFT_FORK_RELEASE_ENABLED. The nightly-signer trust-closure contract forbids
+# PHOTOCRAFT_FORK_RELEASE_ENABLED=release. The nightly-signer trust-closure contract forbids
 # app workflows from binding a GitHub environment directly.
 name: Fork promotion
 
@@ -25,7 +25,7 @@ concurrency:
 
 jobs:
   plan:
-    if: github.repository == 'wojzj57/photocraft' && github.ref == 'refs/heads/main'
+    if: github.repository == 'wojzj57/photocraft' && github.ref == 'refs/heads/release'
     name: Resolve the selected a release and reserve a b number
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -45,7 +45,7 @@ jobs:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Resolve selected a release and reserve a b number
         id: plan
@@ -201,8 +201,8 @@ jobs:
     if: >
       github.repository == 'wojzj57/photocraft' &&
       needs.plan.outputs.should_build == 'true' &&
-      github.ref == 'refs/heads/main' &&
-      vars.PHOTOCRAFT_FORK_RELEASE_ENABLED == 'true'
+      github.ref == 'refs/heads/release' &&
+      vars.PHOTOCRAFT_FORK_RELEASE_ENABLED == 'release'
     name: Publish the b-series release
     runs-on: ubuntu-24.04
     timeout-minutes: 20
