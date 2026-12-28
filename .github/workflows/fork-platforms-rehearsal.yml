@@ -1,0 +1,131 @@
+# Independent caller candidate: Fork-managed, no-publish platform rehearsal.
+# Lives outside the repository until the sole author decides to integrate it.
+# Does NOT modify fork-release.yml, fork-platforms.yml, lite.yml or any rule.
+#
+# Why a push trigger: a new workflow_dispatch workflow does not exist on the
+# default branch until merged, and old tags cannot load an unmerged callee
+# (build-review/REVIEW.md §7). A push on this exact branch resolves
+# `uses: ./.github/workflows/...` against the same ref's tree, so the same
+# frozen callee can be called BEFORE any merge (official events-that-trigger-
+# workflows: workflow_dispatch = "Last commit on the GITHUB_REF branch or tag").
+#
+# Explicit human selection is REQUIRED: the run only proceeds when the push's
+# commit message carries the exact marker `[lite-platform-rehearsal]` AND the
+# push changes only this caller file. Ordinary commits, storage-probe-only
+# pushes, tags and other branches never start the expensive build.
+name: Fork platforms rehearsal (explicit, no release)
+
+on:
+  push:
+    branches:
+      - wojzj57/photocraft-lite-distribution
+    paths:
+      - .github/workflows/fork-platforms-rehearsal.yml
+
+permissions: {}
+
+concurrency:
+  group: fork-platforms-rehearsal-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Gate first: scope, identity, explicit human choice, input validation.
+  # NO build job is scheduled unless this job succeeds.
+  gate:
+    name: Verify rehearsal scope and human selection
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+      contributors_artifact: ${{ steps.resolve.outputs.contributors_artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: resolve
+        name: Check event, actor, explicit marker and reviewed inputs
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+          GH_EVENT: ${{ github.event_name }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_ACTOR_ID: ${{ github.actor_id }}
+          GH_SHA: ${{ github.sha }}
+          GH_BEFORE: ${{ github.event.before }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          if [[ "$GH_REPO" != wojzj57/photocraft ]]; then
+            echo "wrong repository"; exit 1
+          fi
+          if [[ "$GH_REF" != refs/heads/wojzj57/photocraft-lite-distribution ]]; then
+            echo "wrong ref"; exit 1
+          fi
+          if [[ "$GH_EVENT" != push ]]; then
+            echo "wrong event"; exit 1
+          fi
+          if [[ "$GH_ACTOR" != wojzj57 || "$GH_ACTOR_ID" != 44139210 ]]; then
+            echo "wrong trigger actor"; exit 1
+          fi
+          if [[ ! "$GH_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "non-sha source"; exit 1
+          fi
+          # EXPLICIT human selection: the marker must be on the FIRST line
+          # (subject) of the head commit message, so a mention in the body,
+          # a DCO trailer or a quoted note cannot start the expensive build.
+          # No input, variable, label or comment can set it.
+          first_line="${HEAD_COMMIT_MESSAGE%%$'\n'*}"
+          if [[ "$first_line" != *"[lite-platform-rehearsal]"* ]]; then
+            echo "no explicit rehearsal selection on the subject: build not started"; exit 1
+          fi
+          # Only this caller file may change in the selected push.
+          changed="$(git diff --name-only "$GH_BEFORE" "$GH_SHA")"
+          if [[ "$changed" != ".github/workflows/fork-platforms-rehearsal.yml" ]]; then
+            echo "selected push changed unexpected files"; exit 1
+          fi
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "workspace version is not plain SemVer"; exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$GH_SHA" ]]; then
+            echo "checkout does not match this event's SHA"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$GH_SHA" >> "$GITHUB_OUTPUT"
+          # SYNTHETIC, explicitly labelled, and NOT consumed by the callee
+          # (build-review/REVIEW.md §2 C): never presented as a real credits
+          # artifact. A real credits artifact would need the pinned shared
+          # refresh-contributors action, which is NOT part of this rehearsal.
+          echo "contributors_artifact=synthetic-unused-contributor-snapshot" >> "$GITHUB_OUTPUT"
+
+  # The ONE call to the same-version, existing workflow_call callee.
+  # No pinned shared release.yml, no publish input, no tag, no environment.
+  platforms:
+    name: Read-only platform build (explicit rehearsal)
+    needs: gate
+    uses: ./.github/workflows/fork-platforms.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      version: ${{ needs.gate.outputs.version }}
+      source_sha: ${{ needs.gate.outputs.source_sha }}
+      craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795
+      contributors-artifact: ${{ needs.gate.outputs.contributors_artifact }}
+
+  # Lite is an INDEPENDENT, cheap read-only build; it is included only to show
+  # the caller-side reuse boundary and is NOT part of the 12 platform groups.
+  # Removing this job keeps the expensive platform build unchanged.
+  lite:
+    name: Lite read-only build (independent)
+    needs: gate
+    uses: ./.github/workflows/lite.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      expected_source_sha: ${{ needs.gate.outputs.source_sha }}

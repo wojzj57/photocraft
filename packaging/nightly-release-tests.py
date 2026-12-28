@@ -2159,5 +2159,313 @@ class ForkPlatformsSemantics(unittest.TestCase):
         self.assertEqual(len(set(upload_groups)), 12)
 
 
+# ---- Explicit no-tag platform rehearsal caller -----------------------------
+# The caller is a 23rd workflow; the tree-wide trust closure must still pass.
+# These regressions use only the repo's narrow workflow_entries reader and the
+# real gate `run:` script, never a private out-of-repo path or PyYAML.
+REHEARSAL_WORKFLOW = "fork-platforms-rehearsal.yml"
+REHEARSAL_SHA256 = "106745661abeb6aad68a1a4174881717255fc86daedd9c518b113dab64ada355"
+REHEARSAL_MARKER = "[lite-platform-rehearsal]"
+REHEARSAL_CALLER = ".github/workflows/fork-platforms-rehearsal.yml"
+REHEARSAL_DCO = ("Signed-off-by: wojzj57 <wojzj57@users.noreply.github.com>\n"
+                 "Co-Authored-By: Claude Code <noreply@anthropic.com>")
+REHEARSAL_CONTEXTS = {
+    "GH_REPO": "wojzj57/photocraft",
+    "GH_REF": "refs/heads/wojzj57/photocraft-lite-distribution",
+    "GH_EVENT": "push", "GH_ACTOR": "wojzj57", "GH_ACTOR_ID": "44139210",
+    "GH_SHA": "b" * 40, "GH_BEFORE": "a" * 40,
+}
+REHEARSAL_CASES = {
+    # label: (first line, extra body, changed paths, head_commit present, expected)
+    "dco-first-line-marker": (REHEARSAL_MARKER + " ci: rehearsal", "", [REHEARSAL_CALLER], True, True),
+    "ordinary-commit": ("ci: routine change", "", [REHEARSAL_CALLER], True, False),
+    "storage-probe-only": (REHEARSAL_MARKER + " ci: rehearsal", "",
+                           [".github/workflows/lite-storage-probe.yml"], True, False),
+    "marker-in-body-only": ("ci: routine change", "Mention " + REHEARSAL_MARKER,
+                            [REHEARSAL_CALLER], True, False),
+    "path-change-no-marker": ("ci: edit caller", "", [REHEARSAL_CALLER], True, False),
+    "extra-changed-path": (REHEARSAL_MARKER + " ci: rehearsal", "",
+                           [REHEARSAL_CALLER, "Cargo.toml"], True, False),
+    "no-marker-no-path": ("ci: routine", "", ["docs/x.md"], True, False),
+    "no-head-commit": ("", "", [REHEARSAL_CALLER], False, False),
+    "wrong-actor": (REHEARSAL_MARKER + " ci: rehearsal", "", [REHEARSAL_CALLER], True, False),
+    "wrong-repo": (REHEARSAL_MARKER + " ci: rehearsal", "", [REHEARSAL_CALLER], True, False),
+    "wrong-branch": (REHEARSAL_MARKER + " ci: rehearsal", "", [REHEARSAL_CALLER], True, False),
+    "non-push-event": (REHEARSAL_MARKER + " ci: rehearsal", "", [REHEARSAL_CALLER], True, False),
+}
+
+
+def rehearsal_gate_source():
+    """The real gate `run:` block, extracted with the repo's narrow reader."""
+    src = (ROOT / ".github/workflows" / REHEARSAL_WORKFLOW).read_text(encoding="utf-8")
+    lines = src.splitlines()
+    out, inside = [], False
+    for line in lines:
+        if line.strip() == "run: |":
+            inside = True
+            continue
+        if inside:
+            if line.strip() and (len(line) - len(line.lstrip(" "))) <= 8:
+                break
+            out.append(line[10:] if line.startswith(" " * 10) else line)
+    assert out, "gate run block not found"
+    return "\n".join(out) + "\n"
+
+
+def rehearsal_run_gate(env, changed, version="0.24.6"):
+    """Execute the REAL gate script in an isolated temp dir with stdlib only.
+
+    `git`/`python3` are shell-function doubles so no repo write, network or
+    workflow is touched. The trigger-side branch/path filter is applied by the
+    caller from the parsed YAML literals (modelled, not GitHub's evaluator).
+    """
+    import os, subprocess, tempfile
+    def q(v):
+        return "'" + str(v).replace("'", "'\\''") + "'"
+    script = rehearsal_gate_source()
+    preamble = "".join("export %s=%s\n" % (k, q(v)) for k, v in env.items())
+    preamble += ("git() { if [ \"$1\" = diff ]; then printf %s %s; "
+                 "elif [ \"$1\" = rev-parse ]; then printf %s %s; fi; }\n"
+                 % (q(changed), q(changed), q(env.get("GH_SHA", "")), q(env.get("GH_SHA", ""))))
+    preamble += "python3() { printf \"%s\\n\" %s; }\n" % ("%s", q(version))
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TEMP"),
+                                    ignore_cleanup_errors=True) as td:
+        w = Path(td)
+        # Relative to cwd=w: no Windows/MSYS path translation needed.
+        preamble += "export GITHUB_OUTPUT=output.txt\n"
+        r = subprocess.run(["bash", "-s"], input=(preamble + script).encode("utf-8"),
+                           capture_output=True, cwd=w, timeout=30)
+        outs = (w / "output.txt").read_text() if (w / "output.txt").exists() else ""
+        return r.returncode, outs.strip(), (r.stdout + r.stderr).decode("utf-8", "replace")
+
+
+class ForkPlatformsRehearsal(unittest.TestCase):
+    """Explicit-selection, no-tag rehearsal caller: static + event regressions."""
+
+    def setUp(self):
+        self.wf = (ROOT / ".github/workflows" / REHEARSAL_WORKFLOW).read_text(encoding="utf-8")
+        self.tree = app_workflows()
+        self.entries, self.refused = workflow_entries(self.wf)
+        self.code = "\n".join(l for l in self.wf.splitlines()
+                              if not l.lstrip().startswith("#"))
+
+    def test_reviewed_bytes_and_yaml_reader(self):
+        lf = self.wf.encode("utf-8").replace(bytes([13, 10]), bytes([10]))
+        self.assertEqual(hashlib.sha256(lf).hexdigest(), REHEARSAL_SHA256)
+        self.assertEqual(len(lf), 5893)
+        self.assertEqual(self.refused, [])
+        self.assertGreater(len(self.entries), 40)
+        self.assertEqual(workflow_environment_problems(self.wf), [])
+        self.assertNotIn(b"\r\n", lf)
+
+    def test_explicit_trigger_permissions_jobs_and_pins(self):
+        keys = [k for _, k, _, _ in self.entries]
+        self.assertEqual(len(re.findall(r"(?m)^on:\s*$", self.wf)), 1)
+        self.assertEqual(len(re.findall(r"(?m)^  push:\s*$", self.wf)), 1)
+        self.assertIn("      - wojzj57/photocraft-lite-distribution", self.wf)
+        self.assertEqual(len(re.findall(r"(?m)^      - \.github/", self.wf)), 1)
+        self.assertIn("      - .github/workflows/fork-platforms-rehearsal.yml", self.wf)
+        head = self.wf.split("\npermissions:", 1)[0]
+        self.assertEqual(len(re.findall(r"(?m)^      - \S", head)), 2)
+        self.assertIn("permissions: {}", self.wf)
+        self.assertIn("cancel-in-progress: false", self.wf)
+        self.assertIn("fork-platforms-rehearsal-", self.wf)
+        jobs = [j for j in re.findall(r"(?m)^  ([a-z][a-z0-9-]*):$", self.wf)
+                if j != "push"]
+        self.assertEqual(jobs, ["gate", "platforms", "lite"])
+        uses = [(k, v) for _, k, v, _ in self.entries if k == "uses"]
+        self.assertEqual(uses, [
+            ("uses", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
+            ("uses", "./.github/workflows/fork-platforms.yml"),
+            ("uses", "./.github/workflows/lite.yml")])
+        for bad in ("workflow_dispatch", "pull_request", "schedule:", "release:",
+                    "workflow_run", "environment:", "secrets.", "vars.", "id-token",
+                    "contents: write", "actions: write", "packages: write",
+                    "PHOTOCRAFT_FORK_RELEASE_ENABLED", "PHOTOCRAFT_FORK_RELEASE_AUTHORIZED",
+                    "fork-prerelease", "fork-promotion", "--oci", "macos", "draft",
+                    "gh release", "sign", "tag:"):
+            self.assertNotIn(bad, self.code, bad)
+        self.assertNotIn("publish", self.code)
+
+    def test_real_callee_bindings_and_expressions(self):
+        self.assertIn("uses: ./.github/workflows/fork-platforms.yml", self.wf)
+        self.assertIn("uses: ./.github/workflows/lite.yml", self.wf)
+        self.assertEqual(self.wf.count("needs: gate"), 2)
+        with_rows = [l.strip() for l in self.wf.splitlines()
+                     if l.strip().startswith(("version:", "source_sha:",
+                         "craft-fonts-ref:", "contributors-artifact:", "expected_source_sha:"))]
+        self.assertIn("version: ${{ needs.gate.outputs.version }}", with_rows)
+        self.assertIn("source_sha: ${{ needs.gate.outputs.source_sha }}", with_rows)
+        self.assertIn("craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795", with_rows)
+        self.assertIn("contributors-artifact: ${{ needs.gate.outputs.contributors_artifact }}", with_rows)
+        self.assertIn("expected_source_sha: ${{ needs.gate.outputs.source_sha }}", with_rows)
+        # Real callee inputs, as declared by fork-platforms.yml / lite.yml.
+        fp = self.tree["fork-platforms.yml"].split("\npermissions:", 1)[0]
+        declared = re.findall(r"(?m)^      ([a-z][a-z0-9_-]*):\s*$", fp)
+        self.assertIn("version", declared)
+        self.assertIn("source_sha", declared)
+        self.assertIn("craft-fonts-ref", declared)
+        self.assertIn("contributors-artifact", declared)
+        self.assertIn("expected_source_sha", self.tree["lite.yml"])
+        # Only reviewed contexts; no inputs/vars/secrets/env/matrix.
+        ctx = set(re.findall(r"\$\{\{\s*([A-Za-z0-9_.]+)", self.wf))
+        bad = {c for c in ctx if c.startswith(("inputs.", "vars.", "secrets.",
+                                               "env.", "matrix."))}
+        self.assertEqual(bad, set())
+        for c in ("github.repository", "github.ref", "github.event_name",
+                  "github.actor", "github.actor_id", "github.sha",
+                  "github.event.before", "github.event.head_commit.message"):
+            self.assertIn(c, self.wf)
+        self.assertIn("synthetic-unused-contributor-snapshot", self.wf)
+        self.assertIn("NOT consumed by the callee", self.wf)
+        # Read-only permissions on all three jobs.
+        self.assertEqual(len(re.findall(r"(?m)^      contents: read", self.wf)), 3)
+        self.assertEqual(len(re.findall(r"(?m)^      actions: read", self.wf)), 2)
+        self.assertIn("persist-credentials: false", self.wf)
+        self.assertIn("fetch-depth: 2", self.wf)
+
+    def test_gate_invariants_and_bash_syntax(self):
+        script = rehearsal_gate_source()
+        import subprocess as _sp
+        r = _sp.run(["bash", "-n"], input=script.encode("utf-8"),
+                    capture_output=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        for gate in ('"$GH_REPO" != wojzj57/photocraft',
+                     '"$GH_REF" != refs/heads/wojzj57/photocraft-lite-distribution',
+                     '"$GH_EVENT" != push',
+                     '"$GH_ACTOR" != wojzj57 || "$GH_ACTOR_ID" != 44139210',
+                     'first_line="${HEAD_COMMIT_MESSAGE%%$\'\\n\'*}"',
+                     '"$first_line" != *"' + REHEARSAL_MARKER + '"*',
+                     'if [[ "$changed" != "' + REHEARSAL_CALLER + '" ]]; then',
+                     '"$(git rev-parse HEAD)" != "$GH_SHA"'):
+            self.assertIn(gate, script, gate)
+        self.assertNotIn('"$HEAD_COMMIT_MESSAGE" != *"' + REHEARSAL_MARKER, script)
+        # Trigger text is passed as env data, never concatenated into shell.
+        self.assertIn("HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}", self.wf)
+        self.assertNotIn("${{ github.event.head_commit.message }}", script)
+
+    def test_single_variable_static_regressions_are_detected(self):
+        cases = {
+            "other branch": ("      - wojzj57/photocraft-lite-distribution\n", "      - main\n"),
+            "extra path": ("      - .github/workflows/fork-platforms-rehearsal.yml\n",
+                           "      - .github/workflows/fork-platforms-rehearsal.yml\n      - Cargo.toml\n"),
+            "no marker": ('*"' + REHEARSAL_MARKER + '"*', '*"[not-selected]"*'),
+            "no first line": ('"$first_line" != *"' + REHEARSAL_MARKER + '"*',
+                              '"$HEAD_COMMIT_MESSAGE" != *"' + REHEARSAL_MARKER + '"*'),
+            "no actor gate": ('if [[ "$GH_ACTOR" != wojzj57 || "$GH_ACTOR_ID" != 44139210 ]]; then',
+                              'if [[ "$GH_ACTOR" != nobody ]]; then'),
+            "no path check": ('if [[ "$changed" != "' + REHEARSAL_CALLER + '" ]]; then',
+                              'if false; then'),
+            "write scope": ("      contents: read\n", "      contents: write\n"),
+            "second trigger": ("  push:\n", "  push:\n  workflow_dispatch:\n"),
+            "shared callee": ("./.github/workflows/fork-platforms.yml",
+                              "storytold/craft-common-actions/.github/workflows/release.yml@88148a57ef09ef407d73c0f385e04cc7f4c2720a"),
+            "release switch": ("permissions: {}\n", "permissions: {}\nenv:\n  PHOTOCRAFT_FORK_RELEASE_ENABLED: 'true'\n"),
+            "extra job": ("  lite:\n", "  extra:\n    runs-on: ubuntu-24.04\n    steps: []\n  lite:\n"),
+        }
+        for label, (old, new) in cases.items():
+            self.assertIn(old, self.wf, "fixture unusable: " + label)
+            variant = self.wf.replace(old, new, 1)
+            caught = (variant == self.wf) or bool(
+                rehearsal_static_problems(variant))
+            self.assertTrue(caught, "regression not detected: " + label)
+
+    def test_event_allow_and_refuse_both_sides(self):
+        for label, (first, body, paths, has_head, want) in REHEARSAL_CASES.items():
+            env = dict(REHEARSAL_CONTEXTS)
+            if label == "wrong-actor":
+                env["GH_ACTOR_ID"] = "99999999"
+            elif label == "wrong-repo":
+                env["GH_REPO"] = "someone/photocraft"
+            elif label == "wrong-branch":
+                env["GH_REF"] = "refs/heads/main"
+            elif label == "non-push-event":
+                env["GH_EVENT"] = "pull_request"
+            msg = ""
+            if has_head:
+                msg = first + ("\n\n" + body if body else "") + "\n\n" + REHEARSAL_DCO
+            env["HEAD_COMMIT_MESSAGE"] = msg
+            # Trigger-side branch/path filter from the parsed YAML literals.
+            gh = (env["GH_REF"] == "refs/heads/wojzj57/photocraft-lite-distribution"
+                  and REHEARSAL_CALLER in paths)
+            rc, outs, log = rehearsal_run_gate(env, " ".join(paths))
+            scheduled = bool(gh and rc == 0)
+            self.assertEqual(scheduled, want,
+                             "%s: rc=%d gh=%s log=%s" % (label, rc, gh, log[:200]))
+            if want:
+                self.assertIn("version=0.24.6", outs)
+                self.assertIn("source_sha=" + "b" * 40, outs)
+                self.assertIn("contributors_artifact=synthetic-unused-contributor-snapshot", outs)
+            else:
+                self.assertNotIn("version=", outs)
+
+    def test_tree_wide_trust_closure_still_passes(self):
+        self.assertIn(REHEARSAL_WORKFLOW, self.tree)
+        self.assertEqual(trust_closure_problems(self.tree, fork_mode=True), [])
+        self.assertEqual(trust_closure_problems(self.tree), [])
+        self.assertEqual(workflow_environment_problems(self.wf), [])
+        self.assertEqual(fork_release_contract_problems(self.tree), [])
+        self.assertEqual(fork_platforms_contract_problems(self.tree), [])
+
+
+def rehearsal_static_problems(source):
+    """Narrow static guard for the caller; one-variable negatives must be caught."""
+    problems = []
+    code = "\n".join(l for l in source.splitlines()
+                     if not l.lstrip().startswith("#"))
+    for token in ("secrets.", "environment:", "id-token", "packages: write",
+                  "contents: write", "actions: write", "deployments",
+                  "workflow_dispatch", "pull_request", "schedule:", "release:",
+                  "workflow_run", "draft", "sign", "--oci", "macos",
+                  "PHOTOCRAFT_FORK_RELEASE_ENABLED", "PHOTOCRAFT_FORK_RELEASE_AUTHORIZED",
+                  "fork-release-publish.py", "vars.", "secrets: inherit"):
+        if token.lower() in code.lower():
+            problems.append("forbidden code token: " + token)
+    if re.search(r"(?i)(?<![A-Za-z-])publish(?![A-Za-z-])", code):
+        problems.append("forbidden code token: publish")
+    if REHEARSAL_MARKER not in source or '*"' + REHEARSAL_MARKER + '"*' not in source:
+        problems.append("explicit selection marker missing")
+    if 'first_line="${HEAD_COMMIT_MESSAGE%%$\'\\n\'*}"' not in source \
+            or '"$first_line" != *"' + REHEARSAL_MARKER + '"*' not in source:
+        problems.append("marker is not restricted to the first line")
+    if '"$GH_ACTOR" != wojzj57 || "$GH_ACTOR_ID" != 44139210' not in source:
+        problems.append("exact actor gate missing")
+    if 'if [[ "$changed" != "' + REHEARSAL_CALLER + '" ]]; then' not in source:
+        problems.append("exact changed-path check missing")
+    entries, refused = workflow_entries(source)
+    if refused:
+        problems.append("YAML refused: " + repr(refused))
+    keys = [k for _, k, _, _ in entries]
+    if len(re.findall(r"(?m)^on:\s*$", source)) != 1 \
+            or len(re.findall(r"(?m)^  push:\s*$", source)) != 1:
+        problems.append("trigger must be exactly push")
+    if "      - wojzj57/photocraft-lite-distribution" not in source:
+        problems.append("branches must be exactly the one Lite branch")
+    if len(re.findall(r"(?m)^      - \.github/", source)) != 1 \
+            or "      - " + REHEARSAL_CALLER not in source:
+        problems.append("paths must be exactly this caller file")
+    head = source.split("\npermissions:", 1)[0]
+    if len(re.findall(r"(?m)^      - \S", head)) != 2:
+        problems.append("expected exactly one branch and one path filter")
+    if "permissions: {}" not in source:
+        problems.append("root permissions must be exactly empty")
+    jobs = [j for j in re.findall(r"(?m)^  ([a-z][a-z0-9-]*):$", source)
+            if j != "push"]
+    if jobs != ["gate", "platforms", "lite"]:
+        problems.append("job set differs: " + repr(jobs))
+    for _, k, v, _ in entries:
+        if k == "uses" and not (v.startswith("./.github/workflows/")
+                                or re.fullmatch(r"[a-z-]+/[a-z-]+@[0-9a-f]{40}", v)):
+            problems.append("unpinned or unreviewed uses: " + v)
+    if "uses: ./.github/workflows/fork-platforms.yml" not in source:
+        problems.append("platforms callee differs")
+    if "version: ${{ needs.gate.outputs.version }}" not in source \
+            or "source_sha: ${{ needs.gate.outputs.source_sha }}" not in source \
+            or "contributors-artifact: ${{ needs.gate.outputs.contributors_artifact }}" not in source \
+            or "expected_source_sha: ${{ needs.gate.outputs.source_sha }}" not in source:
+        problems.append("reviewed callee input bindings differ")
+    return problems
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
