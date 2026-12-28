@@ -825,7 +825,7 @@ FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_REVIEWE
 FORK_LOCAL_PLATFORMS = "./.github/workflows/fork-platforms.yml"
 # Reviewed whole-file LF digests of the two Fork YAML files. Fixed, never recomputed.
 REVIEWED_FORK_RELEASE_SHA256 = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
-REVIEWED_FORK_PLATFORMS_SHA256 = "db4160d6316ea8a5d652dd6c066d9b49ebe9523e4d4b313d09e107515f676b01"
+REVIEWED_FORK_PLATFORMS_SHA256 = "7b43af8b730117641fa442f8701bf7efc87f753f37ed22feb4a6a177c4c3b478"
 
 
 def app_workflows():
@@ -2097,7 +2097,11 @@ class ForkPlatformsSemantics(unittest.TestCase):
         for c in "abcde":
             self.assertNotIn('"' + (c * 64) + '"', self.wf, c)
         self.assertEqual(self.wf.count('download_verified "$base/checksums.txt"'), 3)
-        self.assertEqual(self.wf.count('grep -F "  nfpm_${NFPM_VERSION}_Linux_'), 3)
+        # Exact full-name match only: a prefix grep also matched the official
+        # .sbom.json row (N1), which made sha256sum -c fail on two lines.
+        self.assertEqual(self.wf.count('awk -v want="nfpm_${NFPM_VERSION}_Linux_'), 3)
+        self.assertEqual(self.wf.count("'$2 == want { print $1"), 3)
+        self.assertNotIn("grep -F", self.wf)
         self.assertIn("NFPM_CHECKSUMS_SHA256", self.wf)
         self.assertIn("f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b", self.wf)
         # Negative: reintroducing a fake digest must be refused by this reader.
@@ -2164,9 +2168,9 @@ class ForkPlatformsSemantics(unittest.TestCase):
 # These regressions use only the repo's narrow workflow_entries reader and the
 # real gate `run:` script, never a private out-of-repo path or PyYAML.
 REHEARSAL_WORKFLOW = "fork-platforms-rehearsal.yml"
-REHEARSAL_SHA256 = "106745661abeb6aad68a1a4174881717255fc86daedd9c518b113dab64ada355"
+REHEARSAL_SHA256 = "9379ff07b670d699efffb0d95d7e389bd6af0e6898bce02b871bab3d39d324b6"
 REHEARSAL_MARKER = "[lite-platform-rehearsal]"
-REHEARSAL_CALLER = ".github/workflows/fork-platforms-rehearsal.yml"
+REHEARSAL_CALLER = ".github/workflows/lite-platform-rehearsal.request.txt"
 REHEARSAL_DCO = ("Signed-off-by: wojzj57 <wojzj57@users.noreply.github.com>\n"
                  "Co-Authored-By: Claude Code <noreply@anthropic.com>")
 REHEARSAL_CONTEXTS = {
@@ -2252,7 +2256,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
     def test_reviewed_bytes_and_yaml_reader(self):
         lf = self.wf.encode("utf-8").replace(bytes([13, 10]), bytes([10]))
         self.assertEqual(hashlib.sha256(lf).hexdigest(), REHEARSAL_SHA256)
-        self.assertEqual(len(lf), 5893)
+        self.assertEqual(len(lf), 6149)
         self.assertEqual(self.refused, [])
         self.assertGreater(len(self.entries), 40)
         self.assertEqual(workflow_environment_problems(self.wf), [])
@@ -2264,7 +2268,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^  push:\s*$", self.wf)), 1)
         self.assertIn("      - wojzj57/photocraft-lite-distribution", self.wf)
         self.assertEqual(len(re.findall(r"(?m)^      - \.github/", self.wf)), 1)
-        self.assertIn("      - .github/workflows/fork-platforms-rehearsal.yml", self.wf)
+        self.assertIn("      - " + REHEARSAL_CALLER, self.wf)
         head = self.wf.split("\npermissions:", 1)[0]
         self.assertEqual(len(re.findall(r"(?m)^      - \S", head)), 2)
         self.assertIn("permissions: {}", self.wf)
@@ -2347,8 +2351,8 @@ class ForkPlatformsRehearsal(unittest.TestCase):
     def test_single_variable_static_regressions_are_detected(self):
         cases = {
             "other branch": ("      - wojzj57/photocraft-lite-distribution\n", "      - main\n"),
-            "extra path": ("      - .github/workflows/fork-platforms-rehearsal.yml\n",
-                           "      - .github/workflows/fork-platforms-rehearsal.yml\n      - Cargo.toml\n"),
+            "extra path": ("      - " + REHEARSAL_CALLER + "\n",
+                           "      - " + REHEARSAL_CALLER + "\n      - Cargo.toml\n"),
             "no marker": ('*"' + REHEARSAL_MARKER + '"*', '*"[not-selected]"*'),
             "no first line": ('"$first_line" != *"' + REHEARSAL_MARKER + '"*',
                               '"$HEAD_COMMIT_MESSAGE" != *"' + REHEARSAL_MARKER + '"*'),
@@ -2465,6 +2469,104 @@ def rehearsal_static_problems(source):
             or "expected_source_sha: ${{ needs.gate.outputs.source_sha }}" not in source:
         problems.append("reviewed callee input bindings differ")
     return problems
+
+
+# ---- N1: exact full-name nfpm checksum verification (command semantics) ---
+# The earlier `grep -F "  nfpm_<...>.tar.gz"` also matched the official
+# `.sbom.json` row, giving sha256sum -c two lines and failing all three nfpm
+# install steps. These regressions execute the ACTUAL awk | sha256sum -c
+# command from fork-platforms.yml against small controlled samples.
+N1_FIXED_PINS = ("57145efa88e31a9b471755dad60b4d58a607ea4ef869a33fae902dceaf30b98b",
+                 "0660ca602b2d2d2ae4781a06c692b3eeb9d437ffea05b831d76e41f4a3188783",
+                 "1c0f5f2999b9a974bfb04fdb0cc3306096de530ac5dbb25d739cc5f5219c919c",
+                 "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b")
+
+
+def n1_commands(wf_source):
+    return [l.strip() for l in wf_source.splitlines() if "awk -v want=" in l]
+
+
+def n1_run(command, sample_path, workdir):
+    """Run the exact verification command with controlled relative paths."""
+    import subprocess
+    c = command.replace("${NFPM_VERSION}", "2.47.0")
+    c = c.replace("/tmp/nfpm-checksums.txt", "sample.txt")
+    c = c.replace('print $1 "  /tmp/nfpm.tgz"', 'print $1 "  archive.bin"')
+    (workdir / "run.sh").write_text(c + "\n", encoding="utf-8", newline="\n")
+    (workdir / "sample.txt").write_bytes(sample_path.read_bytes())
+    return subprocess.run(["bash", "run.sh"], cwd=workdir,
+                          capture_output=True, timeout=20).returncode
+
+
+class N1ExactNfpmChecksum(unittest.TestCase):
+    def setUp(self):
+        import hashlib, os, tempfile
+        self.wf = (ROOT / ".github/workflows/fork-platforms.yml").read_text(encoding="utf-8")
+        self.cmds = n1_commands(self.wf)
+        self.td = tempfile.TemporaryDirectory(dir=os.environ.get("TEMP"),
+                                             ignore_cleanup_errors=True)
+        self.w = Path(self.td.name)
+        self.blob = b"synthetic-nfpm-archive\n"
+        (self.w / "archive.bin").write_bytes(self.blob)
+        self.real = hashlib.sha256(self.blob).hexdigest()
+        self.sample = self.w / "sample.txt"
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def row(self, digest, name):
+        return ("%s  %s\n" % (digest, name)).encode("utf-8")
+
+    def check(self, rows, expect_pass):
+        self.sample.write_bytes(b"".join(rows))
+        rcs = [n1_run(c, self.sample, self.w) for c in self.cmds]
+        want = 0 if expect_pass else 1
+        self.assertTrue(all(rc == want for rc in rcs), (rcs, want))
+        return rcs
+
+    def test_exact_match_commands_and_fixed_pins(self):
+        self.assertEqual(len(self.cmds), 3)
+        self.assertEqual(self.wf.count('download_verified "$base/checksums.txt"'), 3)
+        for pin in N1_FIXED_PINS:
+            self.assertIn(pin, self.wf)
+        self.assertNotIn("grep -F", self.wf)
+        for cmd in self.cmds:
+            self.assertIn("$2 == want", cmd)
+            self.assertIn("sha256sum -c -", cmd)
+        # A restored prefix grep must be refused by this reader.
+        self.assertIn("grep -F", self.wf.replace("awk -v want=", "grep -F ", 1))
+
+    def test_official_row_with_sbom_present_passes(self):
+        rows = [self.row("57145efa88e31a9b471755dad60b4d58a607ea4ef869a33fae902dceaf30b98b", "checksums.txt"),
+                self.row(self.real, "nfpm_2.47.0_Linux_x86_64.tar.gz"),
+                self.row("db5e4de84e610a2a8c70c42d5beb096220f8ee703536ad3a5f16aedc9536c8ef",
+                         "nfpm_2.47.0_Linux_x86_64.tar.gz.sbom.json"),
+                self.row(self.real, "nfpm_2.47.0_Linux_arm64.tar.gz"),
+                self.row("9d5b3e264df383f60eff594a150e1ac6ef35a367f736453a9f9447ad325c4ef2",
+                         "nfpm_2.47.0_Linux_arm64.tar.gz.sbom.json")]
+        self.assertEqual(self.check(rows, True), [0, 0, 0])
+
+    def test_all_negatives_are_refused(self):
+        X, A = "nfpm_2.47.0_Linux_x86_64.tar.gz", "nfpm_2.47.0_Linux_arm64.tar.gz"
+        cases = {
+            "missing exact row": [self.row("0" * 64, "checksums.txt"),
+                                  self.row("db5e4de84e610a2a8c70c42d5beb096220f8ee703536ad3a5f16aedc9536c8ef", X + ".sbom.json"),
+                                  self.row("9d5b3e264df383f60eff594a150e1ac6ef35a367f736453a9f9447ad325c4ef2", A + ".sbom.json")],
+            "sbom.json only": [self.row("db5e4de84e610a2a8c70c42d5beb096220f8ee703536ad3a5f16aedc9536c8ef", X + ".sbom.json"),
+                               self.row("9d5b3e264df383f60eff594a150e1ac6ef35a367f736453a9f9447ad325c4ef2", A + ".sbom.json")],
+            "wrong exact digest": [self.row("0" * 64, X), self.row("0" * 64, A)],
+            "duplicate exact rows": [self.row(self.real, X), self.row("1" * 64, X),
+                                     self.row(self.real, A), self.row("1" * 64, A)],
+        }
+        for label, rows in cases.items():
+            self.assertEqual(self.check(rows, False), [1, 1, 1], label)
+
+    def test_target_and_same_prefix_coexist(self):
+        rows = [self.row(self.real, "nfpm_2.47.0_Linux_x86_64.tar.gz"),
+                self.row("1" * 64, "nfpm_2.47.0_Linux_x86_64.tar.gz.extra"),
+                self.row(self.real, "nfpm_2.47.0_Linux_arm64.tar.gz"),
+                self.row("1" * 64, "nfpm_2.47.0_Linux_arm64.tar.gz.extra")]
+        self.assertEqual(self.check(rows, True), [0, 0, 0])
 
 
 if __name__ == "__main__":

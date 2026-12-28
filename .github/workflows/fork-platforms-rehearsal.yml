@@ -11,8 +11,11 @@
 #
 # Explicit human selection is REQUIRED: the run only proceeds when the push's
 # commit message carries the exact marker `[lite-platform-rehearsal]` AND the
-# push changes only this caller file. Ordinary commits, storage-probe-only
-# pushes, tags and other branches never start the expensive build.
+# push changes ONLY .github/workflows/lite-platform-rehearsal.request.txt.
+# That file is a non-executing single-file request identifier: changing it
+# requests one rehearsal WITHOUT modifying this pinned workflow (whose LF
+# SHA256 the offline static suite verifies). Ordinary commits, storage-probe-
+# only pushes, tags and other branches never start the expensive build.
 name: Fork platforms rehearsal (explicit, no release)
 
 on:
@@ -20,7 +23,7 @@ on:
     branches:
       - wojzj57/photocraft-lite-distribution
     paths:
-      - .github/workflows/fork-platforms-rehearsal.yml
+      - .github/workflows/lite-platform-rehearsal.request.txt
 
 permissions: {}
 
@@ -82,9 +85,9 @@ jobs:
           if [[ "$first_line" != *"[lite-platform-rehearsal]"* ]]; then
             echo "no explicit rehearsal selection on the subject: build not started"; exit 1
           fi
-          # Only this caller file may change in the selected push.
+          # Only the dedicated request file may change in the selected push.
           changed="$(git diff --name-only "$GH_BEFORE" "$GH_SHA")"
-          if [[ "$changed" != ".github/workflows/fork-platforms-rehearsal.yml" ]]; then
+          if [[ "$changed" != ".github/workflows/lite-platform-rehearsal.request.txt" ]]; then
             echo "selected push changed unexpected files"; exit 1
           fi
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
