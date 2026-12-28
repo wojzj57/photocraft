@@ -1,0 +1,259 @@
+# Storage-only, no-publish probe for Lite #26, r2. NOT a production writer.
+# Independent, complete candidate for the sole author on the one Lite feature
+# branch. It can run on a push to that branch WITHOUT merging into main first:
+# the official manual-run docs require workflow_dispatch workflows to be on the
+# default branch to get the Run workflow button. So this candidate uses a
+# strictly scoped branch push instead, plus safe defaults for the real event.
+#
+# Verifies ONLY whether GitHub Actions artifacts can act as an exclusive,
+# same-run create-intent record across two independent executors. It never
+# calls a release/draft/upload API, uses no secret, no environment and no
+# writable token scope beyond upload-artifact itself (see r2/REPORT.md).
+# All inputs and records are synthetic. No cloud result is claimed here.
+name: Lite storage only probe
+
+on:
+  push:
+    branches:
+      - wojzj57/photocraft-lite-distribution
+    paths:
+      - .github/workflows/lite-storage-probe.yml
+      - .github/actions/lite-storage-probe/**
+
+permissions: {}
+
+concurrency:
+  group: lite-storage-probe-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Gate: exact repository, exact branch ref, exact event, exact numeric actor.
+  # A push from any other repo/ref/actor stops before any artifact is created.
+  gate:
+    name: Verify trigger scope
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      batch: ${{ steps.scope.outputs.batch }}
+      attempt: ${{ steps.scope.outputs.attempt }}
+      name: ${{ steps.scope.outputs.name }}
+    steps:
+      - id: scope
+        name: Derive synthetic identifiers from the real event
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+          GH_EVENT: ${{ github.event_name }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_ACTOR_ID: ${{ github.actor_id }}
+          GH_RUN_ID: ${{ github.run_id }}
+          GH_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GH_REPO" == wojzj57/photocraft ]] || { echo "wrong repository"; exit 1; }
+          [[ "$GH_REF" == refs/heads/wojzj57/photocraft-lite-distribution ]] || {
+            echo "wrong ref"; exit 1; }
+          [[ "$GH_EVENT" == push ]] || { echo "wrong event"; exit 1; }
+          [[ "$GH_ACTOR" == wojzj57 && "$GH_ACTOR_ID" == 44139210 ]] || {
+            echo "wrong trigger actor"; exit 1; }
+          [[ "$GH_RUN_ID" =~ ^[0-9]+$ && "$GH_RUN_ATTEMPT" =~ ^[0-9]+$ ]] || {
+            echo "non-decimal run identity"; exit 1; }
+          [[ "$GH_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "non-sha source"; exit 1; }
+          # Synthetic batch/attempt are derived only from the real run identity.
+          # They are NOT release, tag, draft or asset IDs.
+          echo "batch=$GH_RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GH_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "name=fork-intent-$GH_RUN_ID-$GH_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  # Two independent executors try to claim the SAME fixed artifact name for
+  # one (batch, attempt). A v4+ artifact is immutable and overwrite: false
+  # makes a duplicate name fail. Both jobs publish their step conclusion so
+  # the reader can prove exactly one winner without trusting either job.
+  claim-a:
+    name: Claim attempt (executor A)
+    needs: gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      claimed: ${{ steps.claim.outcome }}
+      artifact-id: ${{ steps.claim.outputs.artifact-id }}
+      artifact-digest: ${{ steps.claim.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: record
+        name: Build synthetic NOT-SENT record
+        shell: bash
+        env:
+          RECORD_DIR: ${{ runner.temp }}/lite-storage-record
+          BATCH: ${{ needs.gate.outputs.batch }}
+          ATTEMPT: ${{ needs.gate.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RECORD_DIR"
+          python3 -I -S -B .github/actions/lite-storage-probe/record.py \
+            --batch "$BATCH" --attempt "$ATTEMPT" \
+            --executor executor-a --state not-sent \
+            --out "$RECORD_DIR/record.json" > "$RECORD_DIR/record.sha256"
+          test "$(python3 -I -S -B .github/actions/lite-storage-probe/digest.py \
+            "$RECORD_DIR/record.json")" = "$(cat "$RECORD_DIR/record.sha256")"
+      - id: claim
+        name: Exclusive claim by artifact name
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.gate.outputs.name }}
+          path: ${{ runner.temp }}/lite-storage-record/record.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
+          compression-level: 0
+
+  claim-b:
+    name: Claim attempt (executor B)
+    needs: gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      claimed: ${{ steps.claim.outcome }}
+      artifact-id: ${{ steps.claim.outputs.artifact-id }}
+      artifact-digest: ${{ steps.claim.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: record
+        name: Build synthetic NOT-SENT record
+        shell: bash
+        env:
+          RECORD_DIR: ${{ runner.temp }}/lite-storage-record
+          BATCH: ${{ needs.gate.outputs.batch }}
+          ATTEMPT: ${{ needs.gate.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RECORD_DIR"
+          python3 -I -S -B .github/actions/lite-storage-probe/record.py \
+            --batch "$BATCH" --attempt "$ATTEMPT" \
+            --executor executor-b --state not-sent \
+            --out "$RECORD_DIR/record.json" > "$RECORD_DIR/record.sha256"
+          test "$(python3 -I -S -B .github/actions/lite-storage-probe/digest.py \
+            "$RECORD_DIR/record.json")" = "$(cat "$RECORD_DIR/record.sha256")"
+      - id: claim
+        name: Exclusive claim by artifact name
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.gate.outputs.name }}
+          path: ${{ runner.temp }}/lite-storage-record/record.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
+          compression-level: 0
+
+  # Independent, read-only executor: exactly one winner, then a full-paged
+  # artifact listing by name and a download BY ID with digest/read-back.
+  # A missing, expired, replaced or unreadable record is a HARD FAILURE;
+  # two failures, two successes or zero claimants are never a pass.
+  read-back:
+    name: Read back by ID (independent)
+    needs: [gate, claim-a, claim-b]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prove exactly one winner
+        shell: bash
+        env:
+          A: ${{ needs.claim-a.outputs.claimed }}
+          B: ${{ needs.claim-b.outputs.claimed }}
+        run: |
+          set -euo pipefail
+          echo "claim-a=$A claim-b=$B"
+          if [[ "$A" == success && "$B" != success ]]; then w=A
+          elif [[ "$B" == success && "$A" != success ]]; then w=B
+          else echo "expected exactly one successful claim"; exit 1; fi
+          echo "winner=$w" >> "$GITHUB_ENV"
+      - name: Read the artifact record by ID (GET only)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          A_ID: ${{ needs.claim-a.outputs.artifact-id }}
+          B_ID: ${{ needs.claim-b.outputs.artifact-id }}
+          A_DIGEST: ${{ needs.claim-a.outputs.artifact-digest }}
+          B_DIGEST: ${{ needs.claim-b.outputs.artifact-digest }}
+          BATCH: ${{ needs.gate.outputs.batch }}
+          ATTEMPT: ${{ needs.gate.outputs.attempt }}
+          NAME: ${{ needs.gate.outputs.name }}
+        run: |
+          set -euo pipefail
+          if [[ "$winner" == A ]]; then ID="$A_ID"; DIGEST="$A_DIGEST"; EX=executor-a
+          else ID="$B_ID"; DIGEST="$B_DIGEST"; EX=executor-b; fi
+          [[ "$ID" =~ ^[0-9]+$ ]] || { echo "no numeric artifact ID"; exit 1; }
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "no artifact digest"; exit 1; }
+          # Stable full-paged lookup by name; a duplicate name is a refusal.
+          found=0
+          page=1
+          while :; do
+            resp="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100&page=$page")"
+            n="$(echo "$resp" | python3 -I -S -B -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for a in d["artifacts"] if a["name"] == sys.argv[1]))' "$NAME")"
+            found=$((found + n))
+            total="$(echo "$resp" | python3 -I -S -B -c 'import json,sys; print(len(json.load(sys.stdin)["artifacts"]))')"
+            [[ "$total" -lt 100 ]] && break
+            page=$((page + 1))
+            [[ "$page" -le 100 ]] || { echo "page budget exceeded"; exit 1; }
+          done
+          [[ "$found" == 1 ]] || { echo "record is not unique by name: $found"; exit 1; }
+          meta="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID")"
+          exp="$(echo "$meta" | python3 -I -S -B -c 'import json,sys; d=json.load(sys.stdin); print("yes" if d["expired"] is False and d.get("expires_at") else "no")')"
+          [[ "$exp" == yes ]] || { echo "record expired or has no expiry"; exit 1; }
+          echo "$meta" | python3 -I -S -B -c '
+          import json,sys
+          d = json.load(sys.stdin)
+          assert d["name"] == sys.argv[1], "artifact name changed"
+          assert d["digest"] == "sha256:" + sys.argv[2], "artifact digest changed"
+          assert d["workflow_run"]["id"] == int(sys.argv[3]), "artifact belongs to another run"
+          assert d["workflow_run"]["repository_id"] == int(sys.argv[4]), "another repository"
+          ' "$NAME" "$DIGEST" "$GITHUB_RUN_ID" "$GITHUB_REPOSITORY_ID"
+      - name: Download by ID and re-check exact bytes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.claim-a.outputs.claimed == 'success' && needs.claim-a.outputs.artifact-id || needs.claim-b.outputs.artifact-id }}
+          path: ${{ runner.temp }}/lite-storage-download
+      - name: Offline content verification
+        shell: bash
+        env:
+          BATCH: ${{ needs.gate.outputs.batch }}
+          ATTEMPT: ${{ needs.gate.outputs.attempt }}
+          A_DIGEST: ${{ needs.claim-a.outputs.artifact-digest }}
+          B_DIGEST: ${{ needs.claim-b.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          if [[ "$winner" == A ]]; then EX=executor-a; DIGEST="$A_DIGEST"
+          else EX=executor-b; DIGEST="$B_DIGEST"; fi
+          f="${{ runner.temp }}/lite-storage-download/record.json"
+          [[ "$(python3 -I -S -B .github/actions/lite-storage-probe/digest.py "$f")" == "$DIGEST" ]] || {
+            echo "downloaded bytes differ from the artifact digest"; exit 1; }
+          python3 -I -S -B .github/actions/lite-storage-probe/verify_record.py \
+            --batch "$BATCH" --attempt "$ATTEMPT" --executor "$EX" \
+            --state not-sent --digest "$DIGEST" --record "$f"
+      - name: Record the observed result for later comparison
+        shell: bash
+        env:
+          A: ${{ needs.claim-a.outputs.claimed }}
+          B: ${{ needs.claim-b.outputs.claimed }}
+          A_ID: ${{ needs.claim-a.outputs.artifact-id }}
+          B_ID: ${{ needs.claim-b.outputs.artifact-id }}
+          NAME: ${{ needs.gate.outputs.name }}
+        run: |
+          set -euo pipefail
+          echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT name=$NAME" >> "$GITHUB_STEP_SUMMARY"
+          echo "claim-a=$A id=$A_ID claim-b=$B id=$B_ID winner=$winner" >> "$GITHUB_STEP_SUMMARY"

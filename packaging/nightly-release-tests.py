@@ -1925,5 +1925,111 @@ class ForkPlatformsContract(unittest.TestCase):
         self.assertNotIn("contents: write", self.tree["fork-release.yml"])
 
 
+# ---- Integrated storage-only probe (r2 candidate, 7-line indent fix) ------
+# The reviewed candidate's workflow SHA was e2b5de6b...; the copy in this
+# tree differs ONLY by indenting the 7 lines of the embedded python3 -c
+# script inside the run: | block scalar. Every other byte is identical.
+REVIEWED_R2_PROBE_SHA256 = "e2b5de6b587e565a90dbcebd3a4bcf539d005d4eb5a5663478c11ecded182464"
+INTEGRATED_STORAGE_PROBE_SHA256 = "1b5ac15dd69131a00462a89bbaaf44ec6d7858b963dbd677a5d4a7863623b75a"
+STORAGE_PROBE_FILES_SHA256 = {
+    "digest.py": "9599f31e7f434f6a6598df0e38b1dc17a4c96f630f170afd648e911df7f02df1",
+    "record.py": "0803b12c295b522895e771aac86cdf063b8b26f63a76a5a2fe874f36bd0d990d",
+    "static_check.py": "cd2705998df84a87507a853f8730b5e05749d8f361dccf8dcecb0f5df199a971",
+    "storage_gate.py": "b07ab85ac456c2b446530e73730a82707e5a96d29b819bb844b85cf1ce1c400c",
+    "verify_record.py": "5397457d7927a18745a1c26bb79ccad00e3a452199ecb77f0f2375e43a8695ed",
+    "tests/test_storage_gate.py": "61ab83a13059a26f3fdf24b3a9ca17ea328412873eff3e265dc5cc5c703b0e21",
+}
+
+
+class StorageProbeIntegration(unittest.TestCase):
+    """The storage-only probe is read-only, pinned and YAML-readable."""
+
+    def setUp(self):
+        self.tree = app_workflows()
+        self.probe = self.tree["lite-storage-probe.yml"]
+        self.action = ROOT / ".github/actions/lite-storage-probe"
+        # No existing check was weakened to admit this workflow.
+        self.assertEqual(trust_closure_problems(self.tree, fork_mode=True), [])
+        self.assertEqual(trust_closure_problems(self.tree), [])
+        self.assertEqual(fork_release_contract_problems(self.tree), [])
+
+    def test_reviewed_modules_and_integrated_workflow_digests(self):
+        for name, want in STORAGE_PROBE_FILES_SHA256.items():
+            got = hashlib.sha256((self.action / name).read_bytes()).hexdigest()
+            self.assertEqual(got, want, name)
+        lf = self.probe.encode("utf-8").replace(b"\r\n", b"\n")
+        self.assertEqual(hashlib.sha256(lf).hexdigest(),
+                         INTEGRATED_STORAGE_PROBE_SHA256)
+        self.assertEqual(len(lf), 12194)
+        self.assertNotEqual(INTEGRATED_STORAGE_PROBE_SHA256,
+                           REVIEWED_R2_PROBE_SHA256)
+
+    def test_integrated_workflow_differs_only_in_seven_indent_lines(self):
+        # Reconstruct the exact reviewed candidate: de-indent ONLY those 7
+        # lines, then the SHA256 must equal the reviewed SHA list.
+        lines = self.probe.splitlines()
+        rebuilt = []
+        changed = []
+        for n, line in enumerate(lines, 1):
+            if 219 <= n <= 225:
+                self.assertEqual(line[:10], " " * 10, n)
+                rebuilt.append(line[10:]); changed.append(n)
+            else:
+                rebuilt.append(line)
+        self.assertEqual(changed, [219, 220, 221, 222, 223, 224, 225])
+        candidate = "\n".join(rebuilt) + "\n"
+        self.assertEqual(hashlib.sha256(candidate.encode("utf-8")).hexdigest(),
+                         REVIEWED_R2_PROBE_SHA256)
+        # The ORIGINAL shape is refused by the existing YAML reader; the
+        # failure is caught by the static audit, so no check was lowered.
+        _, refused = workflow_entries(candidate)
+        self.assertIn("line 225: unterminated or multi-line quoted scalar",
+                      refused)
+        self.assertEqual(
+            trust_closure_problems(
+                {**self.tree, "lite-storage-probe.yml": candidate},
+                fork_mode=True),
+            ["lite-storage-probe.yml uses YAML the scan cannot read "
+             "(line 225: unterminated or multi-line quoted scalar)"])
+        # The integrated shape has NO refused YAML forms.
+        self.assertEqual(workflow_entries(self.probe)[1], [])
+        self.assertEqual(workflow_environment_problems(self.probe), [])
+
+    def test_probe_is_read_only_and_exactly_one_winner_is_required(self):
+        code = "\n".join(l for l in self.probe.splitlines()
+                          if not l.lstrip().startswith("#"))
+        for bad in ("environment:", "secrets.", "contents: write",
+                    "actions: write", "packages: write", "id-token",
+                    "gh release", "/releases", "draft: true", "create-draft",
+                    "overwrite: true", "workflow_dispatch", "pull_request",
+                    "schedule:", "workflow_run:", "macos"):
+            self.assertNotIn(bad, code, bad)
+        self.assertIn("expected exactly one successful claim", self.probe)
+        self.assertIn("overwrite: false", self.probe)
+        self.assertIn("permissions: {}", self.probe)
+        # Exactly the four reviewed jobs and the one approved branch/path set.
+        jobs = [j for j in re.findall(r"(?m)^  ([a-z][a-z0-9-]*):$", self.probe)
+                if j != "push"]
+        self.assertEqual(jobs, ["gate", "claim-a", "claim-b", "read-back"])
+        head = self.probe.split("\npermissions:", 1)[0]
+        self.assertEqual(len(re.findall(r"(?m)^      - \S", head)), 3)
+
+    def test_run_blocks_are_well_indented(self):
+        lines = self.probe.splitlines()
+        found = 0
+        for i, line in enumerate(lines):
+            if line.strip() != "run: |":
+                continue
+            found += 1
+            base = len(line) - len(line.lstrip(" "))
+            for follow in lines[i + 1:]:
+                if follow.strip() and (len(follow) - len(follow.lstrip(" "))) <= base:
+                    break
+                if follow.strip():
+                    self.assertGreaterEqual(
+                        len(follow) - len(follow.lstrip(" ")), 10)
+        self.assertEqual(found, 7)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
