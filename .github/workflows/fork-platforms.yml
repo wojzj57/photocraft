@@ -411,9 +411,29 @@ jobs:
           copyback: false
           envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'
           prepare: sh packaging/freebsd/prepare-cross.sh x86_64 "${{ inputs.freebsd-version }}"
-      - name: Package FreeBSD x86_64 (architecture check, only matching tar.gz)
+          # `run` is executed by the action inside the VM via execSSH, with
+          # cd "$GITHUB_WORKSPACE"; packaging must never move back to the host.
+          run: |
+            set -eu
+            [ "$(uname -s)" = FreeBSD ] || { echo "packaging must run inside the FreeBSD VM" >&2; exit 1; }
+            bash packaging/freebsd/package.sh
+            found=
+            for archive in dist/release/*-freebsd-*.tar.gz; do
+              [ -f "$archive" ] || continue
+              case "$archive" in
+                *-freebsd-x86_64.tar.gz) found=1 ;;
+                *) echo "error: $archive is not a FreeBSD x86_64 archive" >&2; exit 1 ;;
+              esac
+            done
+            [ -n "$found" ] || { echo "error: no FreeBSD x86_64 archive was produced" >&2; exit 1; }
+      - name: Copy the verified FreeBSD x86_64 archive from the VM
         shell: bash
-        run: ./packaging/freebsd/package.sh
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          rsync -a --timeout=1800 --rsync-path='env PATH=/usr/local/bin:/usr/bin:/bin rsync' \
+            -e 'ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=60 -o ConnectTimeout=120' \
+            "freebsd:$GITHUB_WORKSPACE/dist/release/" dist/release/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-freebsd-x86_64
@@ -441,11 +461,31 @@ jobs:
           copyback: false
           envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'
           prepare: sh packaging/freebsd/prepare-cross.sh aarch64 "${{ inputs.freebsd-version }}"
-      - name: Package FreeBSD aarch64 (CARGO_BUILD_TARGET cross build)
+          # CARGO_BUILD_TARGET is passed through `envs:`; the action forwards
+          # it into the VM environment for `run`.
+          envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR CARGO_BUILD_TARGET'
+          run: |
+            set -eu
+            export CARGO_BUILD_TARGET=aarch64-unknown-freebsd
+            [ "$(uname -s)" = FreeBSD ] || { echo "packaging must run inside the FreeBSD VM" >&2; exit 1; }
+            bash packaging/freebsd/package.sh
+            found=
+            for archive in dist/release/*-freebsd-*.tar.gz; do
+              [ -f "$archive" ] || continue
+              case "$archive" in
+                *-freebsd-aarch64.tar.gz) found=1 ;;
+                *) echo "error: $archive is not a FreeBSD aarch64 archive; package.sh must honor CARGO_BUILD_TARGET" >&2; exit 1 ;;
+              esac
+            done
+            [ -n "$found" ] || { echo "error: no FreeBSD aarch64 archive was produced" >&2; exit 1; }
+      - name: Copy the verified FreeBSD aarch64 archive from the VM
         shell: bash
-        env:
-          CARGO_BUILD_TARGET: aarch64-unknown-freebsd
-        run: ./packaging/freebsd/package.sh
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          rsync -a --timeout=1800 --rsync-path='env PATH=/usr/local/bin:/usr/bin:/bin rsync' \
+            -e 'ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=60 -o ConnectTimeout=120' \
+            "freebsd:$GITHUB_WORKSPACE/dist/release/" dist/release/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-freebsd-aarch64

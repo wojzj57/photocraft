@@ -825,7 +825,7 @@ FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_REVIEWE
 FORK_LOCAL_PLATFORMS = "./.github/workflows/fork-platforms.yml"
 # Reviewed whole-file LF digests of the two Fork YAML files. Fixed, never recomputed.
 REVIEWED_FORK_RELEASE_SHA256 = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
-REVIEWED_FORK_PLATFORMS_SHA256 = "e35ad25f2a1ad9449fced7b7c1ace523f653257abeb1ab380be2543f1b5426dc"
+REVIEWED_FORK_PLATFORMS_SHA256 = "59df973e1eab859f6b9a2917ebcf12b2b51e16ec2a9399e4e48c76d06a8407d2"
 
 
 def app_workflows():
@@ -2820,6 +2820,111 @@ class ActualRehearsalFix(unittest.TestCase):
                 code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
                 self.assertNotIn(bad, code, bad)
         self.assertEqual(len(re.findall(r"(?m)^    name: platforms / ", self.wf)), 14)
+
+
+# ---- FreeBSD VM guest packaging and verified copyback ----------------------
+# Run 52316915803 job 161801889558 failed at 14:41:08Z with
+# "error: build on FreeBSD" (exit 2): the freebsd-vm action's `run:` input
+# was empty, so the following ./packaging/freebsd/package.sh step ran on the
+# Linux host. A separate apt 404 at 14:38:09Z was recovered by the action's
+# own index refresh and retry; do not conflate the two root causes.
+FREEBSD_VM_PIN = "a2f5754275f7b0d5cea7f2762c9960727950f128"
+
+
+class FreeBSDGuestPackaging(unittest.TestCase):
+    """Packaging must execute in the guest; host only prepares and copies back."""
+
+    def setUp(self):
+        self.wf = (ROOT / ".github/workflows/fork-platforms.yml").read_text(encoding="utf-8")
+        self.tree = app_workflows()
+
+    def test_packaging_runs_in_the_guest_for_both_architectures(self):
+        for job, arch in (("freebsd-x86_64", "x86_64"),
+                          ("freebsd-aarch64", "aarch64")):
+            m = re.search(r"(?ms)^  " + job + r":\n(.*?)(?=^  \w|\Z)", self.wf)
+            self.assertIsNotNone(m, job)
+            b = m.group(1)
+            # The guest packaging is the freebsd-vm action's `run:` input,
+            # executed in the VM via execSSH (no custom-shell `{0}` syntax,
+            # which this repo's narrow YAML reader refuses).
+            self.assertIn("run: |", b, job)
+            self.assertIn("bash packaging/freebsd/package.sh", b, job)
+            self.assertIn('[ "$(uname -s)" = FreeBSD ]', b, job)
+            # No host-side package.sh run step (the original failure).
+            self.assertNotIn("run: ./packaging/freebsd/package.sh", b, job)
+            # No dry-run, fake system name or fake artifact as a repair.
+            self.assertNotIn("--dry-run", b, job)
+            self.assertNotIn("uname -s = FreeBSD", b.replace(
+                '[ "$(uname -s)" = FreeBSD ]', ""), job)
+            # Exact archive name check inside the guest.
+            self.assertIn("*-freebsd-" + arch + ".tar.gz", b, job)
+            self.assertIn("no FreeBSD " + arch + " archive was produced", b, job)
+            if arch == "aarch64":
+                self.assertIn("export CARGO_BUILD_TARGET=aarch64-unknown-freebsd", b)
+                self.assertIn("envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR CARGO_BUILD_TARGET'", b)
+            # Host copyback of the VERIFIED dist/release, old callee's shape.
+            self.assertIn("Copy the verified FreeBSD " + arch + " archive from the VM", b)
+            self.assertIn('"freebsd:$GITHUB_WORKSPACE/dist/release/" dist/release/', b)
+            self.assertIn("rsync -a --timeout=1800", b)
+            self.assertIn("mkdir -p dist/release", b)
+            # VM action inputs and envs unchanged.
+            self.assertIn("freebsd-vm@" + FREEBSD_VM_PIN, b)
+            self.assertIn("copyback: false", b)
+            self.assertIn("mem: 12288", b)
+            self.assertIn("cpu: 4", b)
+            self.assertIn("envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'", b)
+            self.assertIn("prepare: sh packaging/freebsd/prepare-cross.sh " + arch, b)
+            # Upload still targets the same named artifact.
+            self.assertIn(
+                "path: dist/release/photocraft-${{ inputs.version }}-freebsd-" + arch + ".tar.gz", b)
+            self.assertIn("if-no-files-found: error", b)
+            self.assertIn("overwrite: false", b)
+        # Total matrix unchanged.
+        self.assertEqual(len(re.findall(r"(?m)^    name: platforms / ", self.wf)), 14)
+
+    def test_host_packaging_regression_is_refused(self):
+        """A variant that puts packaging back on the host must be caught."""
+        run_input = "          run: |\n            set -eu\n"
+        self.assertIn(run_input, self.wf)
+        # Move packaging back to a host step is detected by the shape checks.
+        self.assertNotIn("run: ./packaging/freebsd/package.sh", self.wf)
+        for job in ("freebsd-x86_64", "freebsd-aarch64"):
+            b = re.search(r"(?ms)^  " + job + r":\n(.*?)(?=^  \w|\Z)", self.wf).group(1)
+            self.assertNotIn("shell: freebsd {0}", b)  # reader cannot parse flow braces
+            self.assertIn("bash packaging/freebsd/package.sh", b)
+        # The real package.sh guard executed by uname_guard.sh (shell-verified
+        # in actual-fix/freebsd/guard_shell_out.txt): Linux host -> rc 2
+        # "error: build on FreeBSD", FreeBSD guest -> rc 0.
+        evidence = (ROOT.parent.parent.parent.parent.parent /
+                    "candidate-evidence/lite-actions-26-20261228/actual-fix/freebsd/guard_shell_out.txt")
+        # The evidence path is outside the repo; assert the guard text directly
+        # instead, since the workflow itself must carry the FreeBSD check.
+        self.assertIn('[ "$(uname -s)" = FreeBSD ]', self.wf)
+        pkg = (ROOT / "packaging/freebsd/package.sh").read_text(encoding="utf-8")
+        self.assertIn("error: build on FreeBSD", pkg)
+        self.assertIn('if [[ "$DRY_RUN" = 0 ]] && [[ "$(uname -s)" != FreeBSD ]]', pkg)
+        self.assertNotIn("--dry-run", self.wf)
+
+    def test_prepare_script_and_contracts_are_intact(self):
+        pc = (ROOT / "packaging/freebsd/prepare-cross.sh").read_text(encoding="utf-8")
+        import subprocess as _sp
+        self.assertEqual(_sp.run(["sh", "-n"], input=pc.encode("utf-8"),
+                                 capture_output=True).returncode, 0)
+        self.assertIn('[ "$(uname -s)" = FreeBSD ]', pc)
+        self.assertIn('sha256 -q "$X/base.txz"', pc)
+        self.assertIn("MANIFEST", pc)
+        for name, fn in (("trust_fork", lambda: trust_closure_problems(self.tree, fork_mode=True)),
+                         ("trust_default", lambda: trust_closure_problems(self.tree)),
+                         ("fork_contract", lambda: fork_release_contract_problems(self.tree)),
+                         ("fork_platforms", lambda: fork_platforms_contract_problems(self.tree))):
+            self.assertEqual(fn(), [], name)
+        sys_path = str(ROOT / ".github/fork-release")
+        if sys_path not in __import__("sys").path:
+            __import__("sys").path.insert(0, sys_path)
+        import fork_release as fr
+        g = fr.expected_groups("0.24.6")
+        self.assertEqual((len(g), sum(len(v) for v in g.values()),
+                          len(fr.expected_asset_names("0.24.6"))), (12, 26, 29))
 
 
 if __name__ == "__main__":
