@@ -156,3 +156,4 @@ jobs:
       actions: read
     with:
       expected_source_sha: ${{ needs.gate.outputs.source_sha }}
+      rehearsal-selected: ${{ needs.gate.outputs.selected }}

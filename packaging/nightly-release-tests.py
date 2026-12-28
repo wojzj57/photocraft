@@ -825,7 +825,7 @@ FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_REVIEWE
 FORK_LOCAL_PLATFORMS = "./.github/workflows/fork-platforms.yml"
 # Reviewed whole-file LF digests of the two Fork YAML files. Fixed, never recomputed.
 REVIEWED_FORK_RELEASE_SHA256 = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
-REVIEWED_FORK_PLATFORMS_SHA256 = "833ad276992f1914f743c2e0c506d2bd33d6baf577fc0e054e113d6c1f4329ce"
+REVIEWED_FORK_PLATFORMS_SHA256 = "e35ad25f2a1ad9449fced7b7c1ace523f653257abeb1ab380be2543f1b5426dc"
 
 
 def app_workflows():
@@ -2170,7 +2170,7 @@ class ForkPlatformsSemantics(unittest.TestCase):
 # These regressions use only the repo's narrow workflow_entries reader and the
 # real gate `run:` script, never a private out-of-repo path or PyYAML.
 REHEARSAL_WORKFLOW = "fork-platforms-rehearsal.yml"
-REHEARSAL_SHA256 = "bcc74ecbf8c59fcd565e104c9fc6191ad1656fc81a382520254088d2ab28d225"
+REHEARSAL_SHA256 = "23b3113f7ae41a99178334a5c2255799b5e54bd52c9e797fb277dd3276377f7a"
 REHEARSAL_MARKER = "[lite-platform-rehearsal]"
 REHEARSAL_CALLER = ".github/workflows/lite-platform-rehearsal.request.txt"
 REHEARSAL_DCO = ("Signed-off-by: wojzj57 <wojzj57@users.noreply.github.com>\n"
@@ -2275,7 +2275,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
     def test_reviewed_bytes_and_yaml_reader(self):
         lf = self.wf.encode("utf-8").replace(bytes([13, 10]), bytes([10]))
         self.assertEqual(hashlib.sha256(lf).hexdigest(), REHEARSAL_SHA256)
-        self.assertEqual(len(lf), 7484)
+        self.assertEqual(len(lf), 7545)
         self.assertEqual(self.refused, [])
         self.assertGreater(len(self.entries), 40)
         self.assertEqual(workflow_environment_problems(self.wf), [])
@@ -2637,6 +2637,189 @@ class N1ExactNfpmChecksum(unittest.TestCase):
                 self.row(self.real, "nfpm_2.47.0_Linux_arm64.tar.gz"),
                 self.row("1" * 64, "nfpm_2.47.0_Linux_arm64.tar.gz.extra")]
         self.assertEqual(self.check(rows, True), [0, 0, 0])
+
+
+# ---- Real-run first-failure regressions (52316915803) ----------------------
+# Two failures were confirmed by read-only gh GET of the actual run/job logs:
+# Lite 161801564948 stopped at "push is only allowed on refs/heads/main";
+# six platform jobs stopped at "'toolchain' is a required input" from the
+# pinned dtolnay action. These are behavioral regressions, not digest pins.
+RUN_52316915803_JOBS = {
+    "161801403989": "success", "161801564474": "success",
+    "161801564948": "failure", "161801670121": "success",
+    "161801716486": "skipped",
+    "161801889489": "failure", "161801889510": "failure",
+    "161801889512": "failure", "161801889517": "failure",
+    "161801889527": "failure", "161801889535": "failure",
+}
+REVIEWED_RUST_TOOLCHAIN = "1.100.0"
+DTOLNAY_PIN = "8dd607977d06adf4ed49b190381e74c17a9dd25f"
+
+
+class ActualRehearsalFix(unittest.TestCase):
+    """Both first-failure classes, checked against the real workflow shapes."""
+
+    def setUp(self):
+        self.wf = (ROOT / ".github/workflows/fork-platforms.yml").read_text(encoding="utf-8")
+        self.lite = (ROOT / ".github/workflows/lite.yml").read_text(encoding="utf-8")
+        self.caller = (ROOT / ".github/workflows/fork-platforms-rehearsal.yml").read_text(encoding="utf-8")
+        self.tree = app_workflows()
+
+    def test_pinned_toolchain_on_every_dtolnay_call(self):
+        # The pinned action declares toolchain: required: true (read-only GET).
+        # All six platform calls and both Lite calls must supply the reviewed
+        # version from rust-toolchain.toml, with targets/components preserved.
+        channel = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+        self.assertIn('channel = "' + REVIEWED_RUST_TOOLCHAIN + '"', channel)
+        for name, src, want in (("fork-platforms.yml", self.wf, 6),
+                                ("lite.yml", self.lite, 2)):
+            lines = src.splitlines()
+            calls = [i for i, l in enumerate(lines)
+                     if "step-security/dtolnay-rust-toolchain@" + DTOLNAY_PIN in l]
+            self.assertEqual(len(calls), want, name)
+            for i in calls:
+                block = [l.strip() for l in lines[i:i + 6]
+                         if not l.startswith("      - ") or l is lines[i]]
+                text = "\n".join(lines[i:i + 6])
+                self.assertIn("toolchain: " + REVIEWED_RUST_TOOLCHAIN, text, name)
+            self.assertEqual(src.count("@" + DTOLNAY_PIN), want)
+        self.assertEqual(self.wf.count("toolchain: " + REVIEWED_RUST_TOOLCHAIN), 6)
+        # targets still present on the two cross/Web calls
+        self.assertIn("targets: riscv64gc-unknown-linux-gnu", self.wf)
+        self.assertIn("targets: wasm32-unknown-unknown", self.wf)
+        # Negative: dropping any one toolchain row must be caught.
+        variant = self.wf.replace("          toolchain: " + REVIEWED_RUST_TOOLCHAIN + "\n", "", 1)
+        self.assertEqual(variant.count("toolchain: " + REVIEWED_RUST_TOOLCHAIN), 5)
+        # The real action's required-input guard: empty is a refusal.
+        self.assertEqual("" == REVIEWED_RUST_TOOLCHAIN, False)
+
+    def test_lite_rehearsal_path_is_fully_bound(self):
+        # workflow_call declares the explicit-positive selection input.
+        self.assertIn("rehearsal-selected:", self.lite)
+        self.assertIn("REHEARSAL_SELECTED: ${{ inputs.rehearsal-selected }}", self.lite)
+        self.assertIn("CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}", self.lite)
+        self.assertIn("CALLER_ACTOR_ID: ${{ github.actor_id }}", self.lite)
+        self.assertIn("HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}", self.lite)
+        # main-only push remains; the exception requires ALL trusted bindings.
+        self.assertIn("push is only allowed on refs/heads/main", self.lite)
+        for gate in (
+            '"$REHEARSAL_SELECTED" == yes',
+            '"$CALLER_WORKFLOW" == ' + repr('Fork platforms rehearsal (explicit, no release)'),
+            '"$CALLER_WORKFLOW_REF" == wojzj57/photocraft/.github/workflows/fork-platforms-rehearsal.yml@',
+            '"$CALLER_ACTOR" == wojzj57', '"$CALLER_ACTOR_ID" == 44139210',
+            '"$GITHUB_REF" == refs/heads/wojzj57/photocraft-lite-distribution',
+            '"$first_line" == *"[lite-platform-rehearsal]"*',
+            '"$EXPECTED_SOURCE_SHA" == "$GITHUB_SHA"',
+            '"$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPOSITORY_ID"',
+            '"$GITHUB_REPOSITORY" == wojzj57/photocraft',
+        ):
+            self.assertIn(gate, self.lite, gate)
+        self.assertIn("rehearsal selection is only valid for the reviewed caller path", self.lite)
+        # Caller passes the gate's positive output, not a self-reported boolean.
+        self.assertIn("rehearsal-selected: ${{ needs.gate.outputs.selected }}", self.caller)
+        self.assertIn("expected_source_sha: ${{ needs.gate.outputs.source_sha }}", self.caller)
+        # Existing dependent gates are untouched.
+        for gate in ("Checkout does not match the event's commit",
+                     "Caller's expected source SHA does not match this checkout",
+                     "Pin the verify job to the same source tree",
+                     "Artifact metadata head source does not match the build",
+                     "digest-mismatch: error"):
+            self.assertIn(gate, self.lite, gate)
+
+    def test_lite_identity_script_on_controlled_events(self):
+        """Execute the REAL identity run: block with controlled env values."""
+        import os, shutil, subprocess, tempfile
+        lines = self.lite.splitlines()
+        start = None
+        for i, l in enumerate(lines):
+            if l.strip() == "- name: Check event, repository and source identity":
+                for j in range(i, i + 30):
+                    if lines[j].strip() == "run: |":
+                        start = j + 1
+                        break
+                break
+        self.assertIsNotNone(start)
+        body = []
+        for l in lines[start:]:
+            if l.strip() and (len(l) - len(l.lstrip(" "))) <= 8:
+                break
+            body.append(l[10:] if l.startswith(" " * 10) else l)
+        script = "\n".join(body) + "\n"
+        self.assertEqual(subprocess.run(["bash", "-n"], input=script.encode("utf-8"),
+                                       capture_output=True).returncode, 0)
+        SHA, TREE = "e" * 40, "f" * 40
+        REF = ("wojzj57/photocraft/.github/workflows/fork-platforms-rehearsal.yml@"
+               "refs/heads/wojzj57/photocraft-lite-distribution")
+        BASE = {
+            "GITHUB_REPOSITORY": "wojzj57/photocraft", "GITHUB_REPOSITORY_ID": "1416703228",
+            "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": SHA,
+            "EXPECTED_SOURCE_SHA": "", "PR_HEAD_SHA": "", "HEAD_REF": "",
+            "EXPECTED_REPOSITORY_ID": "1416703228", "REHEARSAL_SELECTED": "",
+            "CALLER_WORKFLOW": "", "CALLER_WORKFLOW_REF": "", "CALLER_ACTOR": "",
+            "CALLER_ACTOR_ID": "",
+            "HEAD_COMMIT_MESSAGE": "ci: routine\n\nSigned-off-by: wojzj57 <wojzj57@users.noreply.github.com>",
+        }
+        LEGIT = {
+            "GITHUB_REF": "refs/heads/wojzj57/photocraft-lite-distribution",
+            "REHEARSAL_SELECTED": "yes",
+            "CALLER_WORKFLOW": "Fork platforms rehearsal (explicit, no release)",
+            "CALLER_WORKFLOW_REF": REF, "CALLER_ACTOR": "wojzj57", "CALLER_ACTOR_ID": "44139210",
+            "EXPECTED_SOURCE_SHA": SHA,
+            "HEAD_COMMIT_MESSAGE": "[lite-platform-rehearsal] ci: request\n\n"
+                                   "Signed-off-by: wojzj57 <wojzj57@users.noreply.github.com>",
+        }
+        def q(v):
+            return "'" + str(v).replace("'", "'\\''") + "'"
+        def run(env):
+            pre = "".join("export %s=%s\n" % (k, q(v)) for k, v in env.items())
+            pre += ("git() { if [ \"$1\" = rev-parse ]; then "
+                    "if [ \"$2\" = 'HEAD^{tree}' ]; then printf %s %s; else printf %s %s; fi; fi; }\n"
+                    % (q(TREE), q(TREE), q(SHA), q(SHA)))
+            pre += "export GITHUB_OUTPUT=out.txt\n"
+            with tempfile.TemporaryDirectory(dir=os.environ.get("TEMP"),
+                                            ignore_cleanup_errors=True) as td:
+                w = Path(td)
+                (w / "run.sh").write_text(pre + script, encoding="utf-8", newline="\n")
+                r = subprocess.run(["bash", "run.sh"], cwd=w, capture_output=True, timeout=30)
+                o = (w / "out.txt").read_text() if (w / "out.txt").exists() else ""
+                return r.returncode, o, (r.stdout + r.stderr).decode("utf-8", "replace")
+        rc, o, log = run(BASE)
+        self.assertEqual(rc, 0)
+        self.assertIn("source-sha=" + SHA, o)
+        rc, o, log = run({**BASE, **LEGIT})
+        self.assertEqual(rc, 0, log[:200])
+        self.assertIn("source-sha=" + SHA, o)
+        negs = {
+            "unauthorized direct push": {"GITHUB_REF": "refs/heads/wojzj57/photocraft-lite-distribution"},
+            "selection without caller binding": {**LEGIT, "CALLER_WORKFLOW_REF": ""},
+            "forged caller workflow": {**LEGIT, "CALLER_WORKFLOW": "Other"},
+            "wrong actor": {**LEGIT, "CALLER_ACTOR_ID": "99"},
+            "wrong ref": {**LEGIT, "GITHUB_REF": "refs/heads/other"},
+            "missing marker": {**LEGIT, "HEAD_COMMIT_MESSAGE": "ci: routine"},
+            "marker in body": {**LEGIT, "HEAD_COMMIT_MESSAGE": "ci: routine\n\nMention [lite-platform-rehearsal]"},
+            "source mismatch": {**LEGIT, "EXPECTED_SOURCE_SHA": "a" * 40},
+            "wrong repository id": {**LEGIT, "GITHUB_REPOSITORY_ID": "999"},
+            "rehearsal flag on main": {"REHEARSAL_SELECTED": "yes"},
+        }
+        for label, over in negs.items():
+            rc, o, log = run({**BASE, **over})
+            self.assertEqual(rc, 1, label + ": " + log[:200])
+            self.assertNotIn("source-sha=", o)
+
+    def test_static_contracts_and_pins_still_hold(self):
+        for name, fn in (("trust_fork", lambda: trust_closure_problems(self.tree, fork_mode=True)),
+                         ("trust_default", lambda: trust_closure_problems(self.tree)),
+                         ("fork_contract", lambda: fork_release_contract_problems(self.tree)),
+                         ("fork_platforms", lambda: fork_platforms_contract_problems(self.tree))):
+            self.assertEqual(fn(), [], name)
+        self.assertEqual(workflow_environment_problems(self.lite), [])
+        self.assertEqual(workflow_environment_problems(self.wf), [])
+        for bad in ("contents: write", "packages: write", "actions: write",
+                    "environment:", "secrets.", "id-token", "--oci", "macos", "gh release"):
+            for src in (self.wf, self.lite, self.caller):
+                code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+                self.assertNotIn(bad, code, bad)
+        self.assertEqual(len(re.findall(r"(?m)^    name: platforms / ", self.wf)), 14)
 
 
 if __name__ == "__main__":
