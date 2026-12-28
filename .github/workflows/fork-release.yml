@@ -72,15 +72,13 @@ jobs:
 
   platforms:
     needs: [validate, credits]
-    # GitHub checks the callee's declared permissions even for steps disabled by dry-run.
     permissions:
-      contents: write
-      packages: write
-    uses: storytold/craft-common-actions/.github/workflows/release.yml@88148a57ef09ef407d73c0f385e04cc7f4c2720a
+      contents: read
+      actions: read
+    uses: ./.github/workflows/fork-platforms.yml
     with:
-      dry-run: true
-      app-name: photocraft
-      app-title: PhotoCraft
+      version: ${{ needs.validate.outputs.version }}
+      source_sha: ${{ github.sha }}
       craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795
       contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
 

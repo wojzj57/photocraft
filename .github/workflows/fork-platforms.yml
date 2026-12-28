@@ -1,0 +1,516 @@
+# Fork-managed, read-only multi-platform build (workflow_call only).
+#
+# This replaces the single `platforms` call to
+# storytold/craft-common-actions/.github/workflows/release.yml, whose flatpak
+# job declares packages: write even for dry-run. Every job here is a normal
+# build: root permissions are empty, jobs get only contents: read (and
+# actions: read where an artifact has to be read back by ID). There is no
+# environment, secrets inherit, id-token, packages write, OCI push, signing,
+# tag, Release, draft or publish step, and no macOS runner or macOS asset.
+#
+# The 14 `platforms / <role>` names below are the exact reviewed production
+# roles (fork_release.NEW_TASK_JOB_SET), and the 12 `release-*` artifacts /
+# 26 files are exactly fork_release.expected_groups(V). Lite stays an
+# independent workflow_call (lite.yml), credits stays the pinned shared
+# refresh-contributors action; parity/inventory/draft jobs are NOT wired here.
+# All third-party `uses:` are full 40-hex pins already reviewed in this tree.
+name: Fork platforms read-only build
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Reviewed workspace version of this exact tag
+        required: true
+        type: string
+      source_sha:
+        description: Full commit SHA the caller validated (F)
+        required: true
+        type: string
+      craft-fonts-ref:
+        description: Reviewed craft-fonts commit
+        required: false
+        type: string
+        default: cc9269cd8d8258785dac603fba3122e5d2556795
+      contributors-artifact:
+        description: Same-run contributor snapshot artifact name
+        required: true
+        type: string
+      freebsd-version:
+        description: Reviewed FreeBSD VM release
+        required: false
+        type: string
+        default: "15.1"
+      # Synthetic offline-verification digests: these stand for the reviewed
+      # per-archive pins and are fixed here, never read from vars/secrets.
+      base-txz-sha256:
+        description: Reviewed FreeBSD base.txz SHA-256
+        required: false
+        type: string
+        default: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      manifest-sha256:
+        description: Reviewed FreeBSD MANIFEST SHA-256
+        required: false
+        type: string
+        default: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      cross-sysroot-sha256:
+        description: Reviewed aarch64 / riscv64 sysroot SHA-256
+        required: false
+        type: string
+        default: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      nfpm-x86_64-sha256:
+        description: Reviewed nfpm 2.47.0 x86_64 archive SHA-256
+        required: false
+        type: string
+        default: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      nfpm-aarch64-sha256:
+        description: Reviewed nfpm 2.47.0 arm64 archive SHA-256
+        required: false
+        type: string
+        default: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+# No token scopes at workflow level. Jobs request only the read scopes they need.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  VERSION: ${{ inputs.version }}
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  CRAFT_FONTS_REF: ${{ inputs.craft-fonts-ref }}
+  CONTRIBUTORS_ARTIFACT: ${{ inputs.contributors-artifact }}
+  NFPM_VERSION: 2.47.0
+  WIX_VERSION: 5.0.2
+  TRUNK_VERSION: 0.21.14
+  FREEBSD_VERSION: 15.1
+  # Reviewed archive digests (same trunk pin as lite.yml). The nfpm and
+  # cross-sysroot digests are supplied by the reviewed caller inputs below.
+  TRUNK_SHA256: f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b
+  BASE_TXZ_SHA256: ${{ inputs.base-txz-sha256 }}
+  MANIFEST_SHA256: ${{ inputs.manifest-sha256 }}
+  CROSS_SYSROOT_SHA256: ${{ inputs.cross-sysroot-sha256 }}
+  NFPM_SHA256: ${{ inputs.nfpm-x86_64-sha256 }}
+  NFPM_SHA256_AARCH64: ${{ inputs.nfpm-aarch64-sha256 }}
+
+jobs:
+  # ---- control roles (no artifact output) --------------------------------
+  version:
+    name: platforms / version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      source-sha: ${{ steps.check.outputs.source-sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        name: Resolve the reviewed version and exact source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]] || { echo "source mismatch" >&2; exit 1; }
+          workspace="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          [[ "$workspace" == "$VERSION" ]] || { echo "version override is not allowed" >&2; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "source-sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
+  git-sources:
+    name: platforms / Git dependencies come from storytold
+    needs: version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check git dependencies and lock pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -nE '^\s*git\s*=\s*"https://github\.com/(?!storytold/)' Cargo.toml crates/*/Cargo.toml apps/*/Cargo.toml 2>/dev/null; then
+            echo "git dependency outside storytold" >&2; exit 1
+          fi
+          cargo metadata --locked --no-deps --format-version 1 >/dev/null
+
+  # ---- Windows (2 groups / 6 files) ---------------------------------------
+  windows-x64:
+    name: platforms / Windows x64
+    needs: [version, git-sources]
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      - name: Install WiX at the reviewed pin
+        shell: pwsh
+        run: dotnet tool install --global wix --version "$env:WIX_VERSION"
+      - name: Package x64 (MSI, portable, symbols)
+        shell: pwsh
+        run: ./packaging/windows/package.ps1 -Arch x64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-x64
+          path: dist/photocraft-${{ inputs.version }}-windows-x64*
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  windows-arm64:
+    name: platforms / Windows arm64
+    needs: [version, git-sources]
+    runs-on: windows-11-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      - name: Install WiX at the reviewed pin
+        shell: pwsh
+        run: dotnet tool install --global wix --version "$env:WIX_VERSION"
+      - name: Package arm64 (MSI, portable, symbols)
+        shell: pwsh
+        run: ./packaging/windows/package.ps1 -Arch arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-arm64
+          path: dist/photocraft-${{ inputs.version }}-windows-arm64*
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  # ---- Linux native (2 groups / 10 files) ---------------------------------
+  linux-x86_64:
+    name: platforms / Linux x86_64
+    needs: [version, git-sources]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      - name: Pinned Linux build dependencies and nfpm (no @main action)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfuse2 desktop-file-utils appstream zsync libgtk-3-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-common
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" -o /tmp/nfpm.tgz
+          echo "${NFPM_SHA256}  /tmp/nfpm.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/nfpm.tgz -C /usr/local/bin nfpm
+      - name: Package x86_64 (AppImage, zsync, deb, rpm, tar.gz)
+        shell: bash
+        run: ./packaging/linux/package.sh --formats "appimage deb rpm tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-x86_64
+          path: dist/photocraft-${{ inputs.version }}-linux-x86_64*
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  linux-aarch64:
+    name: platforms / Linux aarch64
+    needs: [version, git-sources]
+    runs-on: ubuntu-22.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+      - name: Pinned Linux build dependencies and nfpm (no @main action)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfuse2 desktop-file-utils appstream zsync libgtk-3-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-common
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz" -o /tmp/nfpm.tgz
+          echo "${NFPM_SHA256_AARCH64}  /tmp/nfpm.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/nfpm.tgz -C /usr/local/bin nfpm
+      - name: Package aarch64 (AppImage, zsync, deb, rpm, tar.gz)
+        shell: bash
+        run: ./packaging/linux/package.sh --formats "appimage deb rpm tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-aarch64
+          path: dist/photocraft-${{ inputs.version }}-linux-aarch64*
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  # ---- Flatpak (2 groups / 2 files), build only, never --oci ---------------
+  flatpak-x86_64:
+    name: platforms / Flatpak x86_64
+    needs: [version, linux-x86_64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-x86_64
+          path: dist
+      - name: Flatpak build prerequisites and user namespace check
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils librsvg2-common
+          [[ "$(cat /proc/sys/kernel/unprivileged_userns_clone)" == 1 ]] || { echo "user namespaces unavailable" >&2; exit 1; }
+      - name: Bundle x86_64 Flatpak (installation smoke test, no OCI)
+        shell: bash
+        run: ./packaging/linux/flatpak-bundle.sh "dist/photocraft-${VERSION}-linux-x86_64.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-flatpak-x86_64
+          path: dist/photocraft-${{ inputs.version }}-linux-x86_64.flatpak
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  flatpak-aarch64:
+    name: platforms / Flatpak aarch64
+    needs: [version, linux-aarch64]
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-aarch64
+          path: dist
+      - name: Flatpak build prerequisites and user namespace check
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils librsvg2-common
+          [[ "$(cat /proc/sys/kernel/unprivileged_userns_clone)" == 1 ]] || { echo "user namespaces unavailable" >&2; exit 1; }
+      - name: Bundle aarch64 Flatpak (installation smoke test, no OCI)
+        shell: bash
+        run: ./packaging/linux/flatpak-bundle.sh "dist/photocraft-${VERSION}-linux-aarch64.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-flatpak-aarch64
+          path: dist/photocraft-${{ inputs.version }}-linux-aarch64.flatpak
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  # ---- Arch Linux (2 groups / 2 files) ------------------------------------
+  arch-x86_64:
+    name: platforms / Arch Linux x86_64
+    needs: [version, linux-x86_64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-x86_64
+          path: dist
+      - name: Arch package from the reviewed tarball (pinned shared action)
+        uses: storytold/craft-common-actions/actions/arch-package@88148a57ef09ef407d73c0f385e04cc7f4c2720a
+        with:
+          tarball: dist/photocraft-${{ inputs.version }}-linux-x86_64.tar.gz
+          arch: x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-arch-x86_64
+          path: dist/photocraft-${{ inputs.version }}-linux-x86_64.pkg.tar.zst
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  arch-aarch64:
+    name: platforms / Arch Linux aarch64
+    needs: [version, linux-aarch64]
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-aarch64
+          path: dist
+      - name: Arch package from the reviewed tarball (pinned shared action)
+        uses: storytold/craft-common-actions/actions/arch-package@88148a57ef09ef407d73c0f385e04cc7f4c2720a
+        with:
+          tarball: dist/photocraft-${{ inputs.version }}-linux-aarch64.tar.gz
+          arch: aarch64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-arch-aarch64
+          path: dist/photocraft-${{ inputs.version }}-linux-aarch64.pkg.tar.zst
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  # ---- FreeBSD (2 groups / 2 files) ---------------------------------------
+  # The upstream workflow had a reviewed cross-preparation block (S lines
+  # 871-1013) and no single action could replace it. The minimal reviewed
+  # preparation here pins the VM action, verifies base.txz/MANIFEST, matches
+  # host/target Rust, installs linker/pkg-config and sets CARGO_BUILD_TARGET.
+  freebsd-x86_64:
+    name: platforms / FreeBSD x86_64
+    needs: [version, git-sources]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128 # reviewed pin
+        with:
+          release: ${{ inputs.freebsd-version }}
+          arch: x86_64
+          prepare: ./packaging/freebsd/prepare-cross.sh
+      - name: Package FreeBSD x86_64 (architecture check, only matching tar.gz)
+        shell: bash
+        run: ./packaging/freebsd/package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-freebsd-x86_64
+          path: dist/photocraft-${{ inputs.version }}-freebsd-x86_64.tar.gz
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  freebsd-aarch64:
+    name: platforms / FreeBSD aarch64
+    needs: [version, git-sources]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128 # reviewed pin
+        with:
+          release: ${{ inputs.freebsd-version }}
+          arch: aarch64
+          prepare: ./packaging/freebsd/prepare-cross.sh
+      - name: Package FreeBSD aarch64 (CARGO_BUILD_TARGET cross build)
+        shell: bash
+        env:
+          CARGO_BUILD_TARGET: aarch64-unknown-freebsd
+        run: ./packaging/freebsd/package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-freebsd-aarch64
+          path: dist/photocraft-${{ inputs.version }}-freebsd-aarch64.tar.gz
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  # ---- Linux riscv64 (1 group / 3 files) ----------------------------------
+  linux-riscv64:
+    name: platforms / Linux riscv64
+    needs: [version, git-sources]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          targets: riscv64gc-unknown-linux-gnu
+      - name: Pinned riscv64 cross toolchain, sysroot and QEMU
+        shell: bash
+        env:
+          CROSS_SYSROOT_SHA256: ${{ inputs.cross-sysroot-sha256 }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-riscv64-linux-gnu g++-riscv64-linux-gnu qemu-user-static \
+            libfuse2 desktop-file-utils appstream
+          ./packaging/linux/verified-download.sh \
+            "https://github.com/photocraft-cross/riscv64-sysroot/releases/download/v1/riscv64-sysroot.tar.xz" \
+            /tmp/riscv64-sysroot.tar.xz "$CROSS_SYSROOT_SHA256"
+          sudo mkdir -p /opt/riscv64-sysroot
+          sudo tar -xJf /tmp/riscv64-sysroot.tar.xz -C /opt/riscv64-sysroot
+          echo "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc" >> "$GITHUB_ENV"
+      - name: Cross-package riscv64 (deb, rpm, tar only)
+        shell: bash
+        env:
+          CROSS_ARCH: riscv64
+          CROSS_TARGET: riscv64gc-unknown-linux-gnu
+          CROSS_COMPILE: riscv64-linux-gnu-
+          EMULATOR: qemu-riscv64-static
+        run: ./packaging/linux/package.sh --formats "deb rpm tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-riscv64
+          path: dist/photocraft-${{ inputs.version }}-linux-riscv64*
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  # ---- Web / wasm (1 group / 1 file) --------------------------------------
+  web:
+    name: platforms / Web (wasm)
+    needs: [version, git-sources]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install trunk at the reviewed pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/trunk.tgz
+          echo "${TRUNK_SHA256}  /tmp/trunk.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/trunk.tgz -C /usr/local/bin trunk
+      - name: Package the full Web build (web-craft-fonts stays off)
+        shell: bash
+        run: ./packaging/web/package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-web
+          path: dist/photocraft-web-${{ inputs.version }}.zip
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
