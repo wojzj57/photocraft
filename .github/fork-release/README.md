@@ -527,6 +527,7 @@ workflow was triggered and no real Release state was read or written.
   status/conclusion and wrong job IDs are refused. No authorization was
   relaxed. GET-probe wiring belongs to another change; the production paging
   limit is unchanged.
+* The independent synthetic storage probe is only a no-publish observation, not a production write basis. In the first ordinary push's real run (52299154565) both same-name claim artifacts succeeded, so the exactly-one-winner check correctly failed: Actions artifacts did NOT demonstrate exclusive creation. The winner threshold is unchanged, no winner is chosen by hand, and the probe's trigger path is untouched. Neither that mechanism nor its `not-sent` record authorizes a create request; cross-machine/cross-attempt persistence, deletion and expiry windows remain unproven.
 * The Fork does not build, sign or release macOS packages, so no real
   no-publish macOS run or 180-minute budget check is part of this scope.
   A real `workflow_call` cross-job output check, and a real clean-snapshot

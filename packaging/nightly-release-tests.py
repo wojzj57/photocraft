@@ -2170,7 +2170,7 @@ class ForkPlatformsSemantics(unittest.TestCase):
 # These regressions use only the repo's narrow workflow_entries reader and the
 # real gate `run:` script, never a private out-of-repo path or PyYAML.
 REHEARSAL_WORKFLOW = "fork-platforms-rehearsal.yml"
-REHEARSAL_SHA256 = "9379ff07b670d699efffb0d95d7e389bd6af0e6898bce02b871bab3d39d324b6"
+REHEARSAL_SHA256 = "bcc74ecbf8c59fcd565e104c9fc6191ad1656fc81a382520254088d2ab28d225"
 REHEARSAL_MARKER = "[lite-platform-rehearsal]"
 REHEARSAL_CALLER = ".github/workflows/lite-platform-rehearsal.request.txt"
 REHEARSAL_DCO = ("Signed-off-by: wojzj57 <wojzj57@users.noreply.github.com>\n"
@@ -2180,6 +2180,23 @@ REHEARSAL_CONTEXTS = {
     "GH_REF": "refs/heads/wojzj57/photocraft-lite-distribution",
     "GH_EVENT": "push", "GH_ACTOR": "wojzj57", "GH_ACTOR_ID": "44139210",
     "GH_SHA": "b" * 40, "GH_BEFORE": "a" * 40,
+}
+# Expected GATE outcome per case. `None` means a hard refusal (rc=1),
+# `no` means a green ordinary skip (rc=0, selected=no) and `yes` means an
+# explicitly selected, fully validated request (rc=0, selected=yes).
+REHEARSAL_GATE_OUTCOMES = {
+    "dco-first-line-marker": "yes",
+    "ordinary-commit": "no",
+    "storage-probe-only": None,
+    "marker-in-body-only": "no",
+    "path-change-no-marker": "no",
+    "extra-changed-path": None,
+    "no-marker-no-path": "no",
+    "no-head-commit": "no",
+    "wrong-actor": None,
+    "wrong-repo": None,
+    "wrong-branch": None,
+    "non-push-event": None,
 }
 REHEARSAL_CASES = {
     # label: (first line, extra body, changed paths, head_commit present, expected)
@@ -2258,7 +2275,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
     def test_reviewed_bytes_and_yaml_reader(self):
         lf = self.wf.encode("utf-8").replace(bytes([13, 10]), bytes([10]))
         self.assertEqual(hashlib.sha256(lf).hexdigest(), REHEARSAL_SHA256)
-        self.assertEqual(len(lf), 6149)
+        self.assertEqual(len(lf), 7484)
         self.assertEqual(self.refused, [])
         self.assertGreater(len(self.entries), 40)
         self.assertEqual(workflow_environment_problems(self.wf), [])
@@ -2279,6 +2296,12 @@ class ForkPlatformsRehearsal(unittest.TestCase):
         jobs = [j for j in re.findall(r"(?m)^  ([a-z][a-z0-9-]*):$", self.wf)
                 if j != "push"]
         self.assertEqual(jobs, ["gate", "platforms", "lite"])
+        self.assertEqual(self.wf.count("if: needs.gate.outputs.selected == 'yes'"), 2)
+        for job in ("platforms", "lite"):
+            block = re.search(r"(?ms)^  " + job + r":\n(.*?)(?=^  \w|\Z)", self.wf).group(1)
+            self.assertIn("needs: gate", block, job)
+            self.assertIn("if: needs.gate.outputs.selected == 'yes'", block, job)
+        self.assertIn("selected: ${{ steps.resolve.outputs.selected }}", self.wf)
         uses = [(k, v) for _, k, v, _ in self.entries if k == "uses"]
         self.assertEqual(uses, [
             ("uses", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
@@ -2305,6 +2328,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
         self.assertIn("craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795", with_rows)
         self.assertIn("contributors-artifact: ${{ needs.gate.outputs.contributors_artifact }}", with_rows)
         self.assertIn("expected_source_sha: ${{ needs.gate.outputs.source_sha }}", with_rows)
+        self.assertIn("selected: ${{ steps.resolve.outputs.selected }}", self.wf)
         # Real callee inputs, as declared by fork-platforms.yml / lite.yml.
         fp = self.tree["fork-platforms.yml"].split("\npermissions:", 1)[0]
         declared = re.findall(r"(?m)^      ([a-z][a-z0-9_-]*):\s*$", fp)
@@ -2346,6 +2370,21 @@ class ForkPlatformsRehearsal(unittest.TestCase):
                      '"$(git rev-parse HEAD)" != "$GH_SHA"'):
             self.assertIn(gate, script, gate)
         self.assertNotIn('"$HEAD_COMMIT_MESSAGE" != *"' + REHEARSAL_MARKER, script)
+        # Ordinary push is a green skip with an explicit negative output.
+        self.assertIn('echo "selected=no" >> "$GITHUB_OUTPUT"', script)
+        self.assertIn('echo "selected=yes" >> "$GITHUB_OUTPUT"', script)
+        self.assertIn('"$GH_BEFORE" =~ ^0{40}$', script)
+        self.assertIn('git cat-file -e "$GH_BEFORE^{commit}"', script)
+        self.assertIn('if ! changed="$(git diff --name-only "$GH_BEFORE" "$GH_SHA")"; then', script)
+        self.assertIn("explicit rehearsal has no verifiable before commit", script)
+        self.assertIn("explicit rehearsal before commit is unavailable", script)
+        self.assertIn("explicit rehearsal changed files cannot be verified", script)
+        # The ordinary-skip branch must exit 0 before any git diff.
+        skip = script.split('echo "selected=no" >> "$GITHUB_OUTPUT"', 1)[0]
+        self.assertNotIn("git diff --name-only", skip, "ordinary push must not touch git diff")
+        positive = script.split('echo "selected=yes" >> "$GITHUB_OUTPUT"', 1)[0]
+        self.assertIn('if [[ "$changed" != "' + REHEARSAL_CALLER + '" ]]; then', positive)
+        self.assertIn('"$GH_ACTOR" != wojzj57 || "$GH_ACTOR_ID" != 44139210', positive)
         # Trigger text is passed as env data, never concatenated into shell.
         self.assertIn("HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}", self.wf)
         self.assertNotIn("${{ github.event.head_commit.message }}", script)
@@ -2368,6 +2407,11 @@ class ForkPlatformsRehearsal(unittest.TestCase):
                               "storytold/craft-common-actions/.github/workflows/release.yml@88148a57ef09ef407d73c0f385e04cc7f4c2720a"),
             "release switch": ("permissions: {}\n", "permissions: {}\nenv:\n  PHOTOCRAFT_FORK_RELEASE_ENABLED: 'true'\n"),
             "extra job": ("  lite:\n", "  extra:\n    runs-on: ubuntu-24.04\n    steps: []\n  lite:\n"),
+            "no positive job if": ("    if: needs.gate.outputs.selected == 'yes'\n", ""),
+            "selection output removed": ("      selected: ${{ steps.resolve.outputs.selected }}\n", ""),
+            "skip becomes failure": ('echo "selected=no" >> "$GITHUB_OUTPUT"', 'exit 1'),
+            "diff failure ignored": ('if ! changed="$(git diff --name-only "$GH_BEFORE" "$GH_SHA")"; then', 'if false; then'),
+            "zero before accepted": ('if [[ "$GH_BEFORE" =~ ^0{40}$ ]]; then', 'if false; then'),
         }
         for label, (old, new) in cases.items():
             self.assertIn(old, self.wf, "fixture unusable: " + label)
@@ -2395,15 +2439,22 @@ class ForkPlatformsRehearsal(unittest.TestCase):
             gh = (env["GH_REF"] == "refs/heads/wojzj57/photocraft-lite-distribution"
                   and REHEARSAL_CALLER in paths)
             rc, outs, log = rehearsal_run_gate(env, " ".join(paths))
-            scheduled = bool(gh and rc == 0)
-            self.assertEqual(scheduled, want,
-                             "%s: rc=%d gh=%s log=%s" % (label, rc, gh, log[:200]))
+            # The two call jobs require gate success AND the explicit positive
+            # output; the trigger-side branch/path filter gates the workflow.
+            selected = "yes" if "selected=yes" in outs else ("no" if "selected=no" in outs else None)
+            jobs = bool(gh and rc == 0 and selected == "yes")
+            self.assertEqual(jobs, want,
+                             "%s: rc=%d gh=%s selected=%s log=%s" % (label, rc, gh, selected, log[:200]))
+            outcome = REHEARSAL_GATE_OUTCOMES[label]
+            self.assertEqual(selected, outcome, "%s: selected" % label)
+            self.assertEqual(rc, 0 if outcome is not None else 1, "%s: gate rc" % label)
             if want:
                 self.assertIn("version=0.24.6", outs)
                 self.assertIn("source_sha=" + "b" * 40, outs)
                 self.assertIn("contributors_artifact=synthetic-unused-contributor-snapshot", outs)
             else:
                 self.assertNotIn("version=", outs)
+                self.assertNotIn("selected=yes", outs)
 
     def test_tree_wide_trust_closure_still_passes(self):
         self.assertIn(REHEARSAL_WORKFLOW, self.tree)
@@ -2463,6 +2514,18 @@ def rehearsal_static_problems(source):
         if k == "uses" and not (v.startswith("./.github/workflows/")
                                 or re.fullmatch(r"[a-z-]+/[a-z-]+@[0-9a-f]{40}", v)):
             problems.append("unpinned or unreviewed uses: " + v)
+    if "selected: ${{ steps.resolve.outputs.selected }}" not in source:
+        problems.append("explicit selected output missing")
+    if 'echo "selected=no" >> "$GITHUB_OUTPUT"' not in source \
+            or 'echo "selected=yes" >> "$GITHUB_OUTPUT"' not in source:
+        problems.append("explicit positive/negative selection outputs missing")
+    if source.count("if: needs.gate.outputs.selected == 'yes'") != 2:
+        problems.append("both call jobs must require the positive selected output")
+    if '"$GH_BEFORE" =~ ^0{40}$' not in source \
+            or 'git cat-file -e "$GH_BEFORE^{commit}"' not in source:
+        problems.append("explicit request before-object check missing")
+    if "if ! changed=" not in source:
+        problems.append("git diff failure must be a hard refusal")
     if "uses: ./.github/workflows/fork-platforms.yml" not in source:
         problems.append("platforms callee differs")
     if "version: ${{ needs.gate.outputs.version }}" not in source \
