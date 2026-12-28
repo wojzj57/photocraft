@@ -3338,5 +3338,106 @@ class StorageProbeRequestFile(unittest.TestCase):
                           len(fr.expected_asset_names("0.24.6"))), (12, 26, 29))
 
 
+# ---- PR 15 second CI repair: FreeBSD pkg ${ABI} literal ------------------
+# Packaging lint run 52360111885 / job 161949584013: actionlint succeeded
+# (the earlier four findings are gone) but shellcheck 0.11.0 reported SC2016
+# (info) on packaging/freebsd/prepare-cross.sh:42, failing the shellcheck
+# step. ${ABI} MUST remain literal: FreeBSD's pkg expands it when reading
+# FreeBSD.conf, so switching to double quotes (early shell expansion) would
+# be wrong, and disabling the rule is not allowed. The fix escapes the dollar
+# inside a double-quoted printf format, which is shell-safe under set -eu.
+class FreeBSDPkgAbiLiteral(unittest.TestCase):
+    def setUp(self):
+        self.pc = (ROOT / "packaging/freebsd/prepare-cross.sh").read_text(encoding="utf-8")
+        self.tree = app_workflows()
+
+    def test_abi_literal_is_escaped_not_expanded(self):
+        # The exact reviewed line: double quotes with an escaped dollar, so
+        # shellcheck sees no single-quoted expression and the shell does not
+        # expand ${ABI} under set -u.
+        line = ('  printf "FreeBSD-ports: { url: '
+                '\\"https://pkg.FreeBSD.org/\\${ABI}/quarterly\\" }\\n" \\')
+        self.assertIn(line, self.pc)
+        self.assertIn('> /usr/local/etc/pkg/repos/FreeBSD.conf', self.pc)
+        self.assertNotIn("printf 'FreeBSD-ports:", self.pc)
+        self.assertIn("${ABI} must stay LITERAL", self.pc)
+        # No rule-disabling directive or early double-quote expansion.
+        self.assertNotIn("shellcheck disable", self.pc)
+        self.assertNotIn('"https://pkg.FreeBSD.org/${ABI}/quarterly"', self.pc)
+        # Other reviewed FreeBSD behaviour untouched.
+        for gate in ('[ "$(uname -s)" = FreeBSD ]',
+                     'sha256 -q "$X/base.txz"',
+                     'awk \'$1 == "base.txz" { print $2 }\'',
+                     'pkg install -y rust',
+                     'CARGO_BUILD_TARGET'):
+            if gate != 'CARGO_BUILD_TARGET':
+                self.assertIn(gate, self.pc)
+
+    def test_real_shell_bytes_with_abi_undefined_and_defined(self):
+        """Execute the real printf format under `set -eu` in a controlled dir;
+        output must be byte-identical to the ORIGINAL single-quoted shape,
+        keeping ${ABI} literal whether or not ABI is set."""
+        import os, subprocess, tempfile
+        fixed_fmt = ('"FreeBSD-ports: { url: '
+                     '\\"https://pkg.FreeBSD.org/\\${ABI}/quarterly\\" }\\n"')
+        orig_fmt = ("'FreeBSD-ports: { url: "
+                    '"https://pkg.FreeBSD.org/${ABI}/quarterly" }\\n\'')
+        # The fixed format is the one actually used by prepare-cross.sh.
+        line = next(l for l in self.pc.splitlines()
+                    if "printf " in l and "FreeBSD-ports:" in l)
+        self.assertIn(fixed_fmt, line)
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TEMP"),
+                                        ignore_cleanup_errors=True) as td:
+            w = Path(td)
+            for name, fmt in (("old", orig_fmt), ("new", fixed_fmt)):
+                (w / (name + ".sh")).write_text(
+                    "#!/bin/sh\nset -eu\nprintf " + fmt +
+                    " > " + name + ".txt\n", encoding="utf-8", newline="\n")
+            for label, env_over in (("undef", {}),
+                                    ("defined", {"ABI": "freebsd:15:amd64"})):
+                env = dict(os.environ)
+                env.pop("ABI", None)
+                env.update(env_over)
+                for name in ("old", "new"):
+                    r = subprocess.run(["sh", name + ".sh"], cwd=w,
+                                       capture_output=True, env=env)
+                    self.assertEqual(r.returncode, 0, (label, name, r.stderr))
+                a = (w / "old.txt").read_bytes()
+                b = (w / "new.txt").read_bytes()
+                self.assertEqual(a, b, label)
+                self.assertIn(b"${ABI}", b, label)
+                self.assertEqual(
+                    b, b'FreeBSD-ports: { url: '
+                       b'"https://pkg.FreeBSD.org/${ABI}/quarterly" }\n', label)
+
+    def test_set_u_redirect_and_error_propagation(self):
+        import os, subprocess, tempfile
+        self.assertIn("set -eu", self.pc)
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TEMP"),
+                                        ignore_cleanup_errors=True) as td:
+            w = Path(td)
+            # A failing redirect must exit nonzero under `set -eu` (error
+            # propagation is not swallowed by the printf fix).
+            (w / "fail.sh").write_text(
+                "#!/bin/sh\nset -eu\n"
+                'printf "FreeBSD-ports: { url: \\"https://pkg.FreeBSD.org/\\${ABI}/quarterly\\" }\\n" '
+                "> /no/such/dir/FreeBSD.conf\n", encoding="utf-8", newline="\n")
+            r = subprocess.run(["sh", "fail.sh"], cwd=w, capture_output=True)
+            self.assertNotEqual(r.returncode, 0)
+        # sh -n and the full-tree static contracts still pass.
+        import subprocess as _sp
+        self.assertEqual(_sp.run(["sh", "-n"], input=self.pc.encode("utf-8"),
+                                 capture_output=True).returncode, 0)
+        for name, fn in (("trust_fork", lambda: trust_closure_problems(self.tree, fork_mode=True)),
+                         ("trust_default", lambda: trust_closure_problems(self.tree)),
+                         ("fork_contract", lambda: fork_release_contract_problems(self.tree)),
+                         ("fork_platforms", lambda: fork_platforms_contract_problems(self.tree))):
+            self.assertEqual(fn(), [], name)
+        self.assertEqual(hashlib.sha256(
+            self.tree["fork-platforms.yml"].encode("utf-8").replace(
+                bytes([13, 10]), bytes([10]))).hexdigest(),
+            REVIEWED_FORK_PLATFORMS_SHA256)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -39,7 +39,10 @@ pkg install -y bash git curl pkgconf cmake-core python3 libxkbcommon wayland \
 # it, so use FreeBSD's lang/rust package instead for the cross compiler.
 if [ "$ARCH" = aarch64 ]; then
   mkdir -p /usr/local/etc/pkg/repos
-  printf 'FreeBSD-ports: { url: "https://pkg.FreeBSD.org/${ABI}/quarterly" }\n' \
+  # ${ABI} must stay LITERAL: FreeBSD's pkg expands it when it reads this
+  # config. Escape the dollar inside double quotes so the shell does not
+  # expand it under `set -eu` (and shellcheck sees no quoted expression).
+  printf "FreeBSD-ports: { url: \"https://pkg.FreeBSD.org/\${ABI}/quarterly\" }\n" \
     > /usr/local/etc/pkg/repos/FreeBSD.conf
   pkg update -f -q
   pkg install -y rust
