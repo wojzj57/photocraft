@@ -459,7 +459,6 @@ jobs:
           mem: 12288
           cpu: 4
           copyback: false
-          envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'
           prepare: sh packaging/freebsd/prepare-cross.sh aarch64 "${{ inputs.freebsd-version }}"
           # CARGO_BUILD_TARGET is passed through `envs:`; the action forwards
           # it into the VM environment for `run`.

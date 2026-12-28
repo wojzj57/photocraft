@@ -825,7 +825,7 @@ FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_REVIEWE
 FORK_LOCAL_PLATFORMS = "./.github/workflows/fork-platforms.yml"
 # Reviewed whole-file LF digests of the two Fork YAML files. Fixed, never recomputed.
 REVIEWED_FORK_RELEASE_SHA256 = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
-REVIEWED_FORK_PLATFORMS_SHA256 = "59df973e1eab859f6b9a2917ebcf12b2b51e16ec2a9399e4e48c76d06a8407d2"
+REVIEWED_FORK_PLATFORMS_SHA256 = "faa73e1edaf8ce224124cc5173450cfb52098ffbded5abe558533685b70f68a0"
 
 
 def app_workflows():
@@ -2127,8 +2127,10 @@ class ForkPlatformsSemantics(unittest.TestCase):
         self.assertNotIn("prepare: ./packaging/freebsd/prepare-cross.sh", self.wf)
 
     def test_p5_no_phantom_vm_vars_and_freebsd_hash_tool(self):
+        # Exactly one short envs row (x86_64) and one complete row (aarch64):
+        # the aarch64 with map must not contain a duplicate envs key.
         self.assertEqual(self.wf.count(
-            "envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'"), 2)
+            "envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'"), 1)
         for phantom in ("VM_DIST_DIR", "MANIFEST_SHA256", "BASE_TXZ_SHA256",
                         "CROSS_SYSROOT_SHA256", "CROSS_SYSROOT_URL", "sha256sum -c -"):
             self.assertNotIn(phantom, self.pc_code, phantom)
@@ -2872,7 +2874,9 @@ class FreeBSDGuestPackaging(unittest.TestCase):
             self.assertIn("copyback: false", b)
             self.assertIn("mem: 12288", b)
             self.assertIn("cpu: 4", b)
-            self.assertIn("envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'", b)
+            self.assertIn("envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR" +
+                          (" CARGO_BUILD_TARGET'" if arch == "aarch64" else "'"), b)
+            self.assertEqual(b.count("envs: 'VERSION"), 1, job)
             self.assertIn("prepare: sh packaging/freebsd/prepare-cross.sh " + arch, b)
             # Upload still targets the same named artifact.
             self.assertIn(
@@ -2925,6 +2929,129 @@ class FreeBSDGuestPackaging(unittest.TestCase):
         g = fr.expected_groups("0.24.6")
         self.assertEqual((len(g), sum(len(v) for v in g.values()),
                           len(fr.expected_asset_names("0.24.6"))), (12, 26, 29))
+
+
+# ---- FreeBSD VM `with:` duplicate-key regression --------------------------
+# The aarch64 freebsd-vm `with:` map had TWO `envs:` rows; loose YAML keeps
+# the last, which cannot guarantee a strict parser/actionlint accepts it.
+# This reader inspects the ACTUAL same-level `with` entries BEFORE any dict
+# conversion, so duplicates are visible and get their own diagnostic.
+def freebsd_vm_with_entries(source):
+    """(job, [key,...]) for each freebsd-vm step's direct `with:` mappings."""
+    out = []
+    lines = source.splitlines()
+    job = None
+    for i, line in enumerate(lines):
+        m = re.match(r"^  ([a-z][a-z0-9_-]*):$", line) if line.startswith(
+            "  ") and not line.startswith("    ") else None
+        if m:
+            job = m.group(1)
+        if "step-security/freebsd-vm@" + FREEBSD_VM_PIN not in line:
+            continue
+        # Find the direct `with:` block of this uses step (indent 8).
+        j = i + 1
+        while j < len(lines) and lines[j].strip() != "with:":
+            if lines[j].startswith("      - ") and j > i + 1:
+                break
+            j += 1
+        if j >= len(lines) or lines[j].strip() != "with:":
+            continue
+        keys = []
+        for row in lines[j + 1:]:
+            if row.strip() and (len(row) - len(row.lstrip(" "))) <= 8:
+                break
+            if not row.strip() or row.lstrip().startswith("#"):
+                continue
+            km = re.match(r"^          ([A-Za-z0-9_-]+):", row)
+            if km:
+                keys.append(km.group(1))
+        out.append((job, keys))
+    return out
+
+
+def duplicate_with_keys(source):
+    """Explicit reasons for any duplicate key inside a VM with mapping."""
+    problems = []
+    for job, keys in freebsd_vm_with_entries(source):
+        for key in sorted({k for k in keys if keys.count(k) > 1}):
+            problems.append(
+                "freebsd-vm with mapping in " + job +
+                " has duplicate " + key + " key")
+    return problems
+
+
+class FreeBSDVmWithMapping(unittest.TestCase):
+    """One complete `envs` per architecture; duplicates have their own reason."""
+
+    def setUp(self):
+        self.wf = (ROOT / ".github/workflows/fork-platforms.yml").read_text(encoding="utf-8")
+
+    def test_exactly_one_envs_in_each_architecture_with_mapping(self):
+        entries = freebsd_vm_with_entries(self.wf)
+        by_job = dict(entries)
+        print("VM with mappings", by_job)
+        self.assertEqual(sorted(by_job), ["freebsd-aarch64", "freebsd-x86_64"])
+        self.assertEqual(duplicate_with_keys(self.wf), [])
+        for job, keys in entries:
+            self.assertEqual(keys.count("envs"), 1, job)
+            for needed in ("release", "arch", "mem", "cpu", "copyback",
+                           "prepare", "run", "envs"):
+                self.assertIn(needed, keys, job + ": " + needed)
+        # The complete value (incl. CARGO_BUILD_TARGET) is the only aarch64 one.
+        self.assertEqual(self.wf.count(
+            "          envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'"), 1)
+        self.assertEqual(self.wf.count(
+            "          envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR CARGO_BUILD_TARGET'"), 1)
+        self.assertIn("export CARGO_BUILD_TARGET=aarch64-unknown-freebsd", self.wf)
+        # Unaffected same-level keys elsewhere (other jobs, comments, run text)
+        # must NOT be mistaken for duplicates.
+        self.assertGreater(self.wf.count("          envs:"), 0)
+        self.assertIn("# CARGO_BUILD_TARGET is passed through `envs:`", self.wf)
+
+    def test_reinserting_each_duplicate_row_is_refused(self):
+        short = "          envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'\n"
+        full = "          envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR CARGO_BUILD_TARGET'\n"
+        prepare_a = ('          prepare: sh packaging/freebsd/prepare-cross.sh aarch64 '
+                     '"${{ inputs.freebsd-version }}"\n')
+        # Reinsert the ORIGINAL short row right after the aarch64 prepare line.
+        v1 = self.wf.replace(prepare_a, prepare_a + short, 1)
+        self.assertIn("duplicate envs key", " ".join(duplicate_with_keys(v1)))
+        self.assertIn("freebsd-aarch64", " ".join(duplicate_with_keys(v1)))
+        # Reinsert a second complete row: same explicit reason, not digest-only.
+        v2 = self.wf.replace(full, full + full, 1)
+        self.assertIn("duplicate envs key", " ".join(duplicate_with_keys(v2)))
+        # x86_64 must not be blamed for the aarch64 duplication.
+        for v in (v1, v2):
+            reasons = " ".join(duplicate_with_keys(v))
+            self.assertNotIn("freebsd-x86_64", reasons)
+        # Baseline has no duplicate reason.
+        self.assertEqual(duplicate_with_keys(self.wf), [])
+
+    def test_other_jobs_same_named_keys_are_not_flagged(self):
+        # This reader scopes only freebsd-vm `with:` blocks: upload-artifact
+        # `name:`/`path:` keys and guest `run:` literals are outside its scope.
+        entries = freebsd_vm_with_entries(self.wf)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(duplicate_with_keys(self.wf), [])
+        self.assertGreater(self.wf.count("          name: release-"), 10)
+        self.assertGreater(self.wf.count("          path: dist/release/"), 10)
+        # A comment mentioning envs and a run literal with the key are harmless.
+        variant = self.wf.replace(
+            "            set -eu\n            export CARGO_BUILD_TARGET=aarch64-unknown-freebsd\n",
+            "            set -eu\n            echo envs: in a run literal\n"
+            "            export CARGO_BUILD_TARGET=aarch64-unknown-freebsd\n", 1)
+        self.assertEqual(duplicate_with_keys(variant), [])
+
+    def test_full_tree_contracts_and_digest(self):
+        tree = app_workflows()
+        self.assertEqual(trust_closure_problems(tree, fork_mode=True), [])
+        self.assertEqual(trust_closure_problems(tree), [])
+        self.assertEqual(fork_platforms_contract_problems(tree), [])
+        lf = tree["fork-platforms.yml"].encode("utf-8").replace(
+            bytes([13, 10]), bytes([10]))
+        self.assertEqual(hashlib.sha256(lf).hexdigest(),
+                         REVIEWED_FORK_PLATFORMS_SHA256)
+        self.assertNotIn(b"\r\n", lf)
 
 
 if __name__ == "__main__":
