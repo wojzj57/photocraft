@@ -825,7 +825,7 @@ FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_REVIEWE
 FORK_LOCAL_PLATFORMS = "./.github/workflows/fork-platforms.yml"
 # Reviewed whole-file LF digests of the two Fork YAML files. Fixed, never recomputed.
 REVIEWED_FORK_RELEASE_SHA256 = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
-REVIEWED_FORK_PLATFORMS_SHA256 = "7b43af8b730117641fa442f8701bf7efc87f753f37ed22feb4a6a177c4c3b478"
+REVIEWED_FORK_PLATFORMS_SHA256 = "833ad276992f1914f743c2e0c506d2bd33d6baf577fc0e054e113d6c1f4329ce"
 
 
 def app_workflows():
@@ -2100,7 +2100,9 @@ class ForkPlatformsSemantics(unittest.TestCase):
         # Exact full-name match only: a prefix grep also matched the official
         # .sbom.json row (N1), which made sha256sum -c fail on two lines.
         self.assertEqual(self.wf.count('awk -v want="nfpm_${NFPM_VERSION}_Linux_'), 3)
-        self.assertEqual(self.wf.count("'$2 == want { print $1"), 3)
+        self.assertEqual(self.wf.count("'$2 == want { n++;"), 3)
+        self.assertEqual(self.wf.count('END { if (n != 1 || bad) exit 1 }'), 3)
+        self.assertEqual(self.wf.count('if (length($1) != 64 || $1 !~ /^[0-9a-f]+$/) bad=1'), 3)
         self.assertNotIn("grep -F", self.wf)
         self.assertIn("NFPM_CHECKSUMS_SHA256", self.wf)
         self.assertIn("f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b", self.wf)
@@ -2492,7 +2494,7 @@ def n1_run(command, sample_path, workdir):
     c = command.replace("${NFPM_VERSION}", "2.47.0")
     c = c.replace("/tmp/nfpm-checksums.txt", "sample.txt")
     c = c.replace('print $1 "  /tmp/nfpm.tgz"', 'print $1 "  archive.bin"')
-    (workdir / "run.sh").write_text(c + "\n", encoding="utf-8", newline="\n")
+    (workdir / "run.sh").write_text("set -euo pipefail\n" + c + "\n", encoding="utf-8", newline="\n")
     (workdir / "sample.txt").write_bytes(sample_path.read_bytes())
     return subprocess.run(["bash", "run.sh"], cwd=workdir,
                           capture_output=True, timeout=20).returncode
@@ -2532,6 +2534,8 @@ class N1ExactNfpmChecksum(unittest.TestCase):
         self.assertNotIn("grep -F", self.wf)
         for cmd in self.cmds:
             self.assertIn("$2 == want", cmd)
+            self.assertIn("END { if (n != 1 || bad) exit 1 }", cmd)
+            self.assertIn("if (length($1) != 64 || $1 !~ /^[0-9a-f]+$/) bad=1", cmd)
             self.assertIn("sha256sum -c -", cmd)
         # A restored prefix grep must be refused by this reader.
         self.assertIn("grep -F", self.wf.replace("awk -v want=", "grep -F ", 1))
@@ -2557,6 +2561,9 @@ class N1ExactNfpmChecksum(unittest.TestCase):
             "wrong exact digest": [self.row("0" * 64, X), self.row("0" * 64, A)],
             "duplicate exact rows": [self.row(self.real, X), self.row("1" * 64, X),
                                      self.row(self.real, A), self.row("1" * 64, A)],
+            "same-value duplicate exact rows": [self.row(self.real, X), self.row(self.real, X),
+                                                self.row(self.real, A), self.row(self.real, A)],
+            "bad-shape digest": [self.row("xyz", X), self.row("xyz", A)],
         }
         for label, rows in cases.items():
             self.assertEqual(self.check(rows, False), [1, 1, 1], label)
