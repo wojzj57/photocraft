@@ -41,33 +41,24 @@ on:
         required: false
         type: string
         default: "15.1"
-      # Synthetic offline-verification digests: these stand for the reviewed
-      # per-archive pins and are fixed here, never read from vars/secrets.
-      base-txz-sha256:
-        description: Reviewed FreeBSD base.txz SHA-256
+      # Official asset digests from the nfpm v2.47.0 release (the release API
+      # digest field) cross-checked against its checksums.txt asset. Fixed
+      # 40-hex/64-hex pins only; never read from vars/secrets.
+      nfpm-checksums-sha256:
+        description: Official nfpm v2.47.0 checksums.txt SHA-256
         required: false
         type: string
-        default: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      manifest-sha256:
-        description: Reviewed FreeBSD MANIFEST SHA-256
-        required: false
-        type: string
-        default: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-      cross-sysroot-sha256:
-        description: Reviewed aarch64 / riscv64 sysroot SHA-256
-        required: false
-        type: string
-        default: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        default: "57145efa88e31a9b471755dad60b4d58a607ea4ef869a33fae902dceaf30b98b"
       nfpm-x86_64-sha256:
         description: Reviewed nfpm 2.47.0 x86_64 archive SHA-256
         required: false
         type: string
-        default: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        default: "0660ca602b2d2d2ae4781a06c692b3eeb9d437ffea05b831d76e41f4a3188783"
       nfpm-aarch64-sha256:
         description: Reviewed nfpm 2.47.0 arm64 archive SHA-256
         required: false
         type: string
-        default: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        default: "1c0f5f2999b9a974bfb04fdb0cc3306096de530ac5dbb25d739cc5f5219c919c"
 
 # No token scopes at workflow level. Jobs request only the read scopes they need.
 permissions: {}
@@ -83,12 +74,10 @@ env:
   WIX_VERSION: 5.0.2
   TRUNK_VERSION: 0.21.14
   FREEBSD_VERSION: 15.1
-  # Reviewed archive digests (same trunk pin as lite.yml). The nfpm and
-  # cross-sysroot digests are supplied by the reviewed caller inputs below.
+  # Reviewed archive digests (same trunk pin as lite.yml). The nfpm digests
+  # are the official per-asset SHA-256 from the v2.47.0 release.
   TRUNK_SHA256: f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b
-  BASE_TXZ_SHA256: ${{ inputs.base-txz-sha256 }}
-  MANIFEST_SHA256: ${{ inputs.manifest-sha256 }}
-  CROSS_SYSROOT_SHA256: ${{ inputs.cross-sysroot-sha256 }}
+  NFPM_CHECKSUMS_SHA256: ${{ inputs.nfpm-checksums-sha256 }}
   NFPM_SHA256: ${{ inputs.nfpm-x86_64-sha256 }}
   NFPM_SHA256_AARCH64: ${{ inputs.nfpm-aarch64-sha256 }}
 
@@ -150,14 +139,16 @@ jobs:
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
       - name: Install WiX at the reviewed pin
         shell: pwsh
-        run: dotnet tool install --global wix --version "$env:WIX_VERSION"
+        run: |
+          dotnet tool install --global wix --version "$env:WIX_VERSION"
+          wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
       - name: Package x64 (MSI, portable, symbols)
         shell: pwsh
         run: ./packaging/windows/package.ps1 -Arch x64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-x64
-          path: dist/photocraft-${{ inputs.version }}-windows-x64*
+          path: dist/release/photocraft-${{ inputs.version }}-windows-x64*
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -175,14 +166,16 @@ jobs:
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
       - name: Install WiX at the reviewed pin
         shell: pwsh
-        run: dotnet tool install --global wix --version "$env:WIX_VERSION"
+        run: |
+          dotnet tool install --global wix --version "$env:WIX_VERSION"
+          wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
       - name: Package arm64 (MSI, portable, symbols)
         shell: pwsh
         run: ./packaging/windows/package.ps1 -Arch arm64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-arm64
-          path: dist/photocraft-${{ inputs.version }}-windows-arm64*
+          path: dist/release/photocraft-${{ inputs.version }}-windows-arm64*
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -207,8 +200,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libfuse2 desktop-file-utils appstream zsync libgtk-3-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-common
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" -o /tmp/nfpm.tgz
-          echo "${NFPM_SHA256}  /tmp/nfpm.tgz" | sha256sum -c -
+          . packaging/env.sh
+          . packaging/linux/verified-download.sh
+          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+          download_verified "$base/checksums.txt" /tmp/nfpm-checksums.txt "$NFPM_CHECKSUMS_SHA256"
+          download_verified "$base/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" /tmp/nfpm.tgz "$NFPM_SHA256"
+          grep -F "  nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" /tmp/nfpm-checksums.txt | sed 's|  .*|  /tmp/nfpm.tgz|' | sha256sum -c -
           sudo tar -xzf /tmp/nfpm.tgz -C /usr/local/bin nfpm
       - name: Package x86_64 (AppImage, zsync, deb, rpm, tar.gz)
         shell: bash
@@ -216,7 +213,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-x86_64
-          path: dist/photocraft-${{ inputs.version }}-linux-x86_64*
+          path: dist/release/photocraft-${{ inputs.version }}-linux-x86_64*
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -240,8 +237,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libfuse2 desktop-file-utils appstream zsync libgtk-3-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-common
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz" -o /tmp/nfpm.tgz
-          echo "${NFPM_SHA256_AARCH64}  /tmp/nfpm.tgz" | sha256sum -c -
+          . packaging/env.sh
+          . packaging/linux/verified-download.sh
+          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+          download_verified "$base/checksums.txt" /tmp/nfpm-checksums.txt "$NFPM_CHECKSUMS_SHA256"
+          download_verified "$base/nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz" /tmp/nfpm.tgz "$NFPM_SHA256_AARCH64"
+          grep -F "  nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz" /tmp/nfpm-checksums.txt | sed 's|  .*|  /tmp/nfpm.tgz|' | sha256sum -c -
           sudo tar -xzf /tmp/nfpm.tgz -C /usr/local/bin nfpm
       - name: Package aarch64 (AppImage, zsync, deb, rpm, tar.gz)
         shell: bash
@@ -249,7 +250,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-aarch64
-          path: dist/photocraft-${{ inputs.version }}-linux-aarch64*
+          path: dist/release/photocraft-${{ inputs.version }}-linux-aarch64*
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -269,7 +270,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-linux-x86_64
-          path: dist
+          path: dist/release
       - name: Flatpak build prerequisites and user namespace check
         shell: bash
         run: |
@@ -279,11 +280,11 @@ jobs:
           [[ "$(cat /proc/sys/kernel/unprivileged_userns_clone)" == 1 ]] || { echo "user namespaces unavailable" >&2; exit 1; }
       - name: Bundle x86_64 Flatpak (installation smoke test, no OCI)
         shell: bash
-        run: ./packaging/linux/flatpak-bundle.sh "dist/photocraft-${VERSION}-linux-x86_64.tar.gz"
+        run: ./packaging/linux/flatpak-bundle.sh "dist/release/photocraft-${VERSION}-linux-x86_64.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-flatpak-x86_64
-          path: dist/photocraft-${{ inputs.version }}-linux-x86_64.flatpak
+          path: dist/release/photocraft-${{ inputs.version }}-linux-x86_64.flatpak
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -302,7 +303,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-linux-aarch64
-          path: dist
+          path: dist/release
       - name: Flatpak build prerequisites and user namespace check
         shell: bash
         run: |
@@ -312,11 +313,11 @@ jobs:
           [[ "$(cat /proc/sys/kernel/unprivileged_userns_clone)" == 1 ]] || { echo "user namespaces unavailable" >&2; exit 1; }
       - name: Bundle aarch64 Flatpak (installation smoke test, no OCI)
         shell: bash
-        run: ./packaging/linux/flatpak-bundle.sh "dist/photocraft-${VERSION}-linux-aarch64.tar.gz"
+        run: ./packaging/linux/flatpak-bundle.sh "dist/release/photocraft-${VERSION}-linux-aarch64.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-flatpak-aarch64
-          path: dist/photocraft-${{ inputs.version }}-linux-aarch64.flatpak
+          path: dist/release/photocraft-${{ inputs.version }}-linux-aarch64.flatpak
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -336,16 +337,16 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-linux-x86_64
-          path: dist
+          path: dist/release
       - name: Arch package from the reviewed tarball (pinned shared action)
         uses: storytold/craft-common-actions/actions/arch-package@88148a57ef09ef407d73c0f385e04cc7f4c2720a
         with:
-          tarball: dist/photocraft-${{ inputs.version }}-linux-x86_64.tar.gz
+          tarball: dist/release/photocraft-${{ inputs.version }}-linux-x86_64.tar.gz
           arch: x86_64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-arch-x86_64
-          path: dist/photocraft-${{ inputs.version }}-linux-x86_64.pkg.tar.zst
+          path: dist/release/photocraft-${{ inputs.version }}-linux-x86_64.pkg.tar.zst
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -364,16 +365,16 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-linux-aarch64
-          path: dist
+          path: dist/release
       - name: Arch package from the reviewed tarball (pinned shared action)
         uses: storytold/craft-common-actions/actions/arch-package@88148a57ef09ef407d73c0f385e04cc7f4c2720a
         with:
-          tarball: dist/photocraft-${{ inputs.version }}-linux-aarch64.tar.gz
+          tarball: dist/release/photocraft-${{ inputs.version }}-linux-aarch64.tar.gz
           arch: aarch64
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-arch-aarch64
-          path: dist/photocraft-${{ inputs.version }}-linux-aarch64.pkg.tar.zst
+          path: dist/release/photocraft-${{ inputs.version }}-linux-aarch64.pkg.tar.zst
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -397,14 +398,18 @@ jobs:
         with:
           release: ${{ inputs.freebsd-version }}
           arch: x86_64
-          prepare: ./packaging/freebsd/prepare-cross.sh
+          mem: 12288
+          cpu: 4
+          copyback: false
+          envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'
+          prepare: sh packaging/freebsd/prepare-cross.sh x86_64 "${{ inputs.freebsd-version }}"
       - name: Package FreeBSD x86_64 (architecture check, only matching tar.gz)
         shell: bash
         run: ./packaging/freebsd/package.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-freebsd-x86_64
-          path: dist/photocraft-${{ inputs.version }}-freebsd-x86_64.tar.gz
+          path: dist/release/photocraft-${{ inputs.version }}-freebsd-x86_64.tar.gz
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -423,7 +428,11 @@ jobs:
         with:
           release: ${{ inputs.freebsd-version }}
           arch: aarch64
-          prepare: ./packaging/freebsd/prepare-cross.sh
+          mem: 12288
+          cpu: 4
+          copyback: false
+          envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'
+          prepare: sh packaging/freebsd/prepare-cross.sh aarch64 "${{ inputs.freebsd-version }}"
       - name: Package FreeBSD aarch64 (CARGO_BUILD_TARGET cross build)
         shell: bash
         env:
@@ -432,7 +441,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-freebsd-aarch64
-          path: dist/photocraft-${{ inputs.version }}-freebsd-aarch64.tar.gz
+          path: dist/release/photocraft-${{ inputs.version }}-freebsd-aarch64.tar.gz
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -453,32 +462,34 @@ jobs:
           targets: riscv64gc-unknown-linux-gnu
       - name: Pinned riscv64 cross toolchain, sysroot and QEMU
         shell: bash
-        env:
-          CROSS_SYSROOT_SHA256: ${{ inputs.cross-sysroot-sha256 }}
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-riscv64-linux-gnu g++-riscv64-linux-gnu qemu-user-static \
             libfuse2 desktop-file-utils appstream
-          ./packaging/linux/verified-download.sh \
-            "https://github.com/photocraft-cross/riscv64-sysroot/releases/download/v1/riscv64-sysroot.tar.xz" \
-            /tmp/riscv64-sysroot.tar.xz "$CROSS_SYSROOT_SHA256"
-          sudo mkdir -p /opt/riscv64-sysroot
-          sudo tar -xJf /tmp/riscv64-sysroot.tar.xz -C /opt/riscv64-sysroot
+          . packaging/env.sh
+          . packaging/linux/verified-download.sh
+          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
+          download_verified "$base/checksums.txt" /tmp/nfpm-checksums.txt "$NFPM_CHECKSUMS_SHA256"
+          download_verified "$base/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" /tmp/nfpm.tgz "$NFPM_SHA256"
+          grep -F "  nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" /tmp/nfpm-checksums.txt | sed 's|  .*|  /tmp/nfpm.tgz|' | sha256sum -c -
+          sudo tar -xzf /tmp/nfpm.tgz -C /usr/local/bin nfpm
           echo "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_SYSROOT_DIR=/" >> "$GITHUB_ENV"
+          echo "QEMU_LD_PREFIX=/usr/riscv64-linux-gnu" >> "$GITHUB_ENV"
       - name: Cross-package riscv64 (deb, rpm, tar only)
         shell: bash
         env:
           CROSS_ARCH: riscv64
           CROSS_TARGET: riscv64gc-unknown-linux-gnu
           CROSS_COMPILE: riscv64-linux-gnu-
-          EMULATOR: qemu-riscv64-static
+          EMULATOR: qemu-riscv64
         run: ./packaging/linux/package.sh --formats "deb rpm tar"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-riscv64
-          path: dist/photocraft-${{ inputs.version }}-linux-riscv64*
+          path: dist/release/photocraft-${{ inputs.version }}-linux-riscv64*
           if-no-files-found: error
           overwrite: false
           retention-days: 14
@@ -510,7 +521,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-web
-          path: dist/photocraft-web-${{ inputs.version }}.zip
+          path: dist/release/photocraft-web-${{ inputs.version }}.zip
           if-no-files-found: error
           overwrite: false
           retention-days: 14

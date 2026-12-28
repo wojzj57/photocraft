@@ -1,55 +1,69 @@
-#!/usr/bin/env bash
-# Minimal reviewed FreeBSD cross-build preparation for the Fork's read-only
-# platforms workflow. This replaces the upstream shared workflow's inline
-# cross-preparation block (pinned release.yml lines 871-1013), for which no
-# single reusable action exists. Nothing here publishes or signs anything.
-#
-# Usage (inside the FreeBSD VM action's prepare hook):
-#   packaging/freebsd/prepare-cross.sh <x86_64|aarch64> <freebsd-version>
-#
-# It verifies the VM's base.txz/MANIFEST against a caller-supplied digest,
-# matches host and target Rust, installs the linker and pkg-config for the
-# requested target, and sets CARGO_BUILD_TARGET for the aarch64 cross build.
-# The exact pins come from the caller's reviewed environment; no floating
-# @main action or unpinned download is used here.
-set -euo pipefail
+#!/bin/sh
+# Minimal reviewed FreeBSD cross preparation, run by the pinned freebsd-vm
+# action's `prepare:` input. Official README: prepare/run are ALWAYS executed
+# with sh in the VM; the working dir and source tree match the host runner.
+# Called as: sh packaging/freebsd/prepare-cross.sh <x86_64|aarch64> <version>
+# `envs:` on the action carries VERSION / CARGO_INCREMENTAL / CARGO_TERM_COLOR;
+# GITHUB_* and CI=true are passed automatically. There is no VM_DIST_DIR,
+# MANIFEST, base.txz or sysroot input from the action, so none is used here.
+set -eu
 
 ARCH="${1:-}"
-VERSION="${2:-15.1}"
-case "$ARCH" in
-  x86_64) TARGET=x86_64-unknown-freebsd ;;
-  aarch64) TARGET=aarch64-unknown-freebsd ;;
-  *) echo "usage: $0 <x86_64|aarch64> [freebsd-version]" >&2; exit 2 ;;
+RELEASE="${2:-15.1}"
+if [ "$ARCH" = x86_64 ]; then
+  TARGET=x86_64-unknown-freebsd
+elif [ "$ARCH" = aarch64 ]; then
+  TARGET=aarch64-unknown-freebsd
+else
+  echo "usage: $0 <x86_64|aarch64> [freebsd-version]" >&2
+  exit 2
+fi
+case "$RELEASE" in
+  *[!0-9.]*|'') echo "unreviewed FreeBSD release: $RELEASE" >&2; exit 2 ;;
 esac
 
-# The VM action supplies the verified base.txz and MANIFEST; the caller pins
-# BASE_TXZ_SHA256 / MANIFEST_SHA256. Refuse to continue without both digests.
-: "${BASE_TXZ_SHA256:?a reviewed base.txz digest is required}"
-: "${MANIFEST_SHA256:?a reviewed MANIFEST digest is required}"
-: "${VM_DIST_DIR:?the VM action must name its dist directory}"
+# FreeBSD's own sh + sha256 (sha256sum is a GNU coreutils name, not base).
+[ "$(uname -s)" = FreeBSD ] || { echo "prepare must run inside the FreeBSD VM" >&2; exit 1; }
+command -v sha256 >/dev/null 2>&1 || { echo "sha256 is unavailable" >&2; exit 1; }
 
-echo "${BASE_TXZ_SHA256}  ${VM_DIST_DIR}/base.txz" | sha256sum -c -
-echo "${MANIFEST_SHA256}  ${VM_DIST_DIR}/MANIFEST" | sha256sum -c -
-
-# Host and target Rust must agree on the exact toolchain in rust-toolchain.toml.
-host_rust="$(rustc -Vv | sed -n 's/^release: //p')"
-target_rust="$(rustc +stable -Vv | sed -n 's/^release: //p')"
-[[ "$host_rust" == "$target_rust" ]] || {
-  echo "host/target Rust versions differ: $host_rust vs $target_rust" >&2; exit 1; }
-
-if [[ "$ARCH" == aarch64 ]]; then
-  # Cross sysroot, linker and pkg-config for aarch64 from the x86_64 guest.
-  : "${CROSS_SYSROOT_SHA256:?a reviewed aarch64 sysroot digest is required}"
-  : "${CROSS_SYSROOT_URL:?a reviewed aarch64 sysroot URL is required}"
-  curl -fsSL "$CROSS_SYSROOT_URL" -o /tmp/freebsd-aarch64-sysroot.tar.xz
-  echo "${CROSS_SYSROOT_SHA256}  /tmp/freebsd-aarch64-sysroot.tar.xz" | sha256sum -c -
-  mkdir -p /opt/freebsd-aarch64-sysroot
-  tar -xJf /tmp/freebsd-aarch64-sysroot.tar.xz -C /opt/freebsd-aarch64-sysroot
-  echo "CARGO_TARGET_AARCH64_UNKNOWN_FREEBSD_LINKER=aarch64-unknown-freebsd-ld" >> "$GITHUB_ENV"
-  echo "PKG_CONFIG_SYSROOT_DIR=/opt/freebsd-aarch64-sysroot" >> "$GITHUB_ENV"
-  echo "CARGO_BUILD_TARGET=$TARGET" >> "$GITHUB_ENV"
+# Cap ZFS ARC as the reviewed upstream prepare does, to avoid ThinLTO OOM.
+if sysctl -n vfs.zfs.arc_max >/dev/null 2>&1; then
+  sysctl vfs.zfs.arc_max=2147483648 || echo "::warning::could not cap the ZFS ARC"
 fi
 
-pkg install -y pkgconf llvm
-rustup target add "$TARGET"
-echo "FreeBSD $VERSION preparation complete for $TARGET"
+pkg install -y bash git curl pkgconf cmake-core python3 libxkbcommon wayland \
+  libX11 libXcursor libXrandr libXi libxcb mesa-libs vulkan-loader gtk3 \
+  webkit2-gtk_41 libsoup3 fontconfig freetype2 alsa-lib
+
+# aarch64-unknown-freebsd is a Rust tier-3 target: rustup publishes no std for
+# it, so use FreeBSD's lang/rust package instead for the cross compiler.
+if [ "$ARCH" = aarch64 ]; then
+  mkdir -p /usr/local/etc/pkg/repos
+  printf 'FreeBSD-ports: { url: "https://pkg.FreeBSD.org/${ABI}/quarterly" }\n' \
+    > /usr/local/etc/pkg/repos/FreeBSD.conf
+  pkg update -f -q
+  pkg install -y rust
+else
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
+    -y --profile minimal --default-toolchain stable
+fi
+
+# Verify the base system archive against its own MANIFEST using FreeBSD tools.
+# The reviewed upstream flow takes the digest from the official MANIFEST and
+# compares it with `sha256 -q`; no externally supplied digest is trusted here.
+if [ "$ARCH" = aarch64 ]; then
+  X=/var/tmp/craft-cross
+  mkdir -p "$X"
+  release=$(freebsd-version -u | sed 's/-p[0-9]*$//')
+  base="https://download.freebsd.org/releases/arm64/aarch64/$release"
+  curl -fL --proto '=https' --proto-redir '=https' --connect-timeout 20 \
+    --max-time 600 -o "$X/MANIFEST" "$base/MANIFEST"
+  curl -fL --proto '=https' --proto-redir '=https' --connect-timeout 20 \
+    --max-time 600 -o "$X/base.txz" "$base/base.txz"
+  want=$(awk '$1 == "base.txz" { print $2 }' "$X/MANIFEST")
+  [ -n "$want" ] || { echo "MANIFEST has no base.txz digest" >&2; exit 1; }
+  got=$(sha256 -q "$X/base.txz")
+  [ "$want" = "$got" ] || { echo "error: base.txz does not match its MANIFEST" >&2; exit 1; }
+fi
+
+echo "FreeBSD $RELEASE preparation complete for $TARGET"

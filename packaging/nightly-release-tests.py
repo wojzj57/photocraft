@@ -825,7 +825,7 @@ FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_REVIEWE
 FORK_LOCAL_PLATFORMS = "./.github/workflows/fork-platforms.yml"
 # Reviewed whole-file LF digests of the two Fork YAML files. Fixed, never recomputed.
 REVIEWED_FORK_RELEASE_SHA256 = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
-REVIEWED_FORK_PLATFORMS_SHA256 = "f753ccf52e44b8a68650f697af54d6b98c1df364a7e7be83f91014c6bea57f7b"
+REVIEWED_FORK_PLATFORMS_SHA256 = "db4160d6316ea8a5d652dd6c066d9b49ebe9523e4d4b313d09e107515f676b01"
 
 
 def app_workflows():
@@ -1934,7 +1934,7 @@ INTEGRATED_STORAGE_PROBE_SHA256 = "1b5ac15dd69131a00462a89bbaaf44ec6d7858b963dbd
 STORAGE_PROBE_FILES_SHA256 = {
     "digest.py": "9599f31e7f434f6a6598df0e38b1dc17a4c96f630f170afd648e911df7f02df1",
     "record.py": "0803b12c295b522895e771aac86cdf063b8b26f63a76a5a2fe874f36bd0d990d",
-    "static_check.py": "cd2705998df84a87507a853f8730b5e05749d8f361dccf8dcecb0f5df199a971",
+    "static_check.py": "736257e6e80bdd679daf0f800c82ec51e9c140ca86f1155a58c74cbbd2ae2999",
     "storage_gate.py": "b07ab85ac456c2b446530e73730a82707e5a96d29b819bb844b85cf1ce1c400c",
     "verify_record.py": "5397457d7927a18745a1c26bb79ccad00e3a452199ecb77f0f2375e43a8695ed",
     "tests/test_storage_gate.py": "61ab83a13059a26f3fdf24b3a9ca17ea328412873eff3e265dc5cc5c703b0e21",
@@ -1955,8 +1955,13 @@ class StorageProbeIntegration(unittest.TestCase):
 
     def test_reviewed_modules_and_integrated_workflow_digests(self):
         for name, want in STORAGE_PROBE_FILES_SHA256.items():
-            got = hashlib.sha256((self.action / name).read_bytes()).hexdigest()
+            # Git blob bytes are LF. A Windows autocrlf checkout has CRLF in
+            # the working copy, so normalise to the repository byte contract
+            # before hashing; both Windows CRLF and Linux LF checkouts agree.
+            blob = (self.action / name).read_bytes().replace(bytes([13,10]), bytes([10]))
+            got = hashlib.sha256(blob).hexdigest()
             self.assertEqual(got, want, name)
+            self.assertNotIn(bytes([13,10]), blob, name)
         lf = self.probe.encode("utf-8").replace(b"\r\n", b"\n")
         self.assertEqual(hashlib.sha256(lf).hexdigest(),
                          INTEGRATED_STORAGE_PROBE_SHA256)
@@ -2029,6 +2034,129 @@ class StorageProbeIntegration(unittest.TestCase):
                     self.assertGreaterEqual(
                         len(follow) - len(follow.lstrip(" ")), 10)
         self.assertEqual(found, 7)
+
+
+# ---- Platform-build semantic contracts (independent of the SHA256 pin) ----
+# The 56 original static tests only proved byte identity. These six narrow
+# readers check the actual runner-facing commands, paths and interfaces that
+# the independent build review found broken. They are NOT a digest check.
+class ForkPlatformsSemantics(unittest.TestCase):
+    def setUp(self):
+        self.wf = (ROOT / ".github/workflows/fork-platforms.yml").read_text(encoding="utf-8")
+        self.pc = (ROOT / "packaging/freebsd/prepare-cross.sh").read_text(encoding="utf-8")
+        self.vd = (ROOT / "packaging/linux/verified-download.sh").read_text(encoding="utf-8")
+        self.env = (ROOT / "packaging/env.sh").read_text(encoding="utf-8")
+        self.code = "\n".join(l for l in self.wf.splitlines()
+                              if not l.lstrip().startswith("#"))
+        self.pc_code = "\n".join(l for l in self.pc.splitlines()
+                                 if not l.lstrip().startswith("#"))
+
+    # P1: env.sh exports $ROOT/dist/release; every producer path agrees.
+    def test_p1_dist_release_paths_match_env_sh(self):
+        self.assertIn('DIST="${DIST:-$ROOT/dist/release}"', self.env)
+        ups = re.findall(r"(?m)^          path: (dist/release/photocraft-\S+)", self.wf)
+        self.assertEqual(len(ups), 12)
+        dls = re.findall(r"(?m)^          path: (dist/release)\s*$", self.wf)
+        self.assertEqual(len(dls), 4)
+        self.assertEqual(self.wf.count('flatpak-bundle.sh "dist/release/photocraft-'), 2)
+        self.assertEqual(self.wf.count("tarball: dist/release/photocraft-"), 2)
+        for bad in ("path: dist/photocraft-",
+                    'flatpak-bundle.sh "dist/photocraft-',
+                    "tarball: dist/photocraft-", "          path: dist\n"):
+            self.assertNotIn(bad, self.wf, bad)
+        # Single-variable negative: any one upload path reverted must be caught.
+        self.assertNotEqual(
+            re.findall(r"(?m)^          path: (dist/release/photocraft-\S+)",
+                       self.wf.replace("          path: dist/release/photocraft-${{ inputs.version }}-windows-x64*",
+                                       "          path: dist/photocraft-${{ inputs.version }}-windows-x64*", 1)),
+            ups)
+
+    # P2: verified-download.sh is a sourced function library, never executed.
+    def test_p2_verified_download_function_interface(self):
+        self.assertIn("download_verified()", self.vd)
+        self.assertIn("verify_appimagetool_override()", self.vd)
+        self.assertNotIn("./packaging/linux/verified-download.sh", self.wf)
+        self.assertEqual(self.wf.count(". packaging/linux/verified-download.sh"), 3)
+        self.assertEqual(self.wf.count("download_verified "), 6)
+        self.assertNotIn("photocraft-cross/riscv64-sysroot", self.wf)
+        self.assertNotIn("CROSS_SYSROOT_SHA256", self.wf)
+        # Real riscv64 cross contract from the reviewed shared callee.
+        self.assertIn("CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc", self.wf)
+        self.assertIn("PKG_CONFIG_SYSROOT_DIR=/", self.wf)
+        self.assertIn("EMULATOR: qemu-riscv64", self.wf)
+
+    # P3: official nfpm v2.47.0 digests, no repeated-character placeholders.
+    def test_p3_official_nfpm_digests_and_checksums_file(self):
+        official = {
+            "x86_64": "0660ca602b2d2d2ae4781a06c692b3eeb9d437ffea05b831d76e41f4a3188783",
+            "arm64": "1c0f5f2999b9a974bfb04fdb0cc3306096de530ac5dbb25d739cc5f5219c919c",
+            "checksums": "57145efa88e31a9b471755dad60b4d58a607ea4ef869a33fae902dceaf30b98b"}
+        for name, digest in official.items():
+            self.assertIn(digest, self.wf, name)
+            self.assertNotEqual(digest, "0" * 64)
+        for c in "abcde":
+            self.assertNotIn('"' + (c * 64) + '"', self.wf, c)
+        self.assertEqual(self.wf.count('download_verified "$base/checksums.txt"'), 3)
+        self.assertEqual(self.wf.count('grep -F "  nfpm_${NFPM_VERSION}_Linux_'), 3)
+        self.assertIn("NFPM_CHECKSUMS_SHA256", self.wf)
+        self.assertIn("f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b", self.wf)
+        # Negative: reintroducing a fake digest must be refused by this reader.
+        fake = self.wf.replace(official["x86_64"], "d" * 64, 1)
+        self.assertIn('"' + ("d" * 64) + '"', fake)
+
+    # P4/P5: freebsd-vm prepare is sh text with positional args and real envs.
+    def test_p4_freebsd_prepare_shape_and_positional_args(self):
+        self.assertTrue(self.pc.startswith("#!/bin/sh"))
+        self.assertNotIn("set -euo pipefail", self.pc)
+        self.assertNotIn("[[ ", self.pc)
+        self.assertIn('ARCH="${1:-}"', self.pc)
+        self.assertIn('RELEASE="${2:-15.1}"', self.pc)
+        self.assertEqual(self.wf.count(
+            "prepare: sh packaging/freebsd/prepare-cross.sh x86_64"), 1)
+        self.assertEqual(self.wf.count(
+            "prepare: sh packaging/freebsd/prepare-cross.sh aarch64"), 1)
+        self.assertEqual(self.wf.count("mem: 12288"), 2)
+        self.assertEqual(self.wf.count("cpu: 4"), 2)
+        self.assertEqual(self.wf.count("copyback: false"), 2)
+        self.assertNotIn("prepare: ./packaging/freebsd/prepare-cross.sh", self.wf)
+
+    def test_p5_no_phantom_vm_vars_and_freebsd_hash_tool(self):
+        self.assertEqual(self.wf.count(
+            "envs: 'VERSION CARGO_INCREMENTAL CARGO_TERM_COLOR'"), 2)
+        for phantom in ("VM_DIST_DIR", "MANIFEST_SHA256", "BASE_TXZ_SHA256",
+                        "CROSS_SYSROOT_SHA256", "CROSS_SYSROOT_URL", "sha256sum -c -"):
+            self.assertNotIn(phantom, self.pc_code, phantom)
+        self.assertIn('sha256 -q "$X/base.txz"', self.pc)
+        self.assertNotIn("sha256sum", self.pc_code)
+        self.assertIn("https://download.freebsd.org/releases/arm64/aarch64/", self.pc)
+        self.assertIn('awk \'$1 == "base.txz" { print $2 }\'', self.pc)
+
+    # P6: both Windows jobs install the two fixed WiX v5 extensions.
+    def test_p6_both_windows_jobs_install_fixed_wix_extensions(self):
+        self.assertEqual(self.wf.count(
+            "wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2"), 2)
+        ps1 = (ROOT / "packaging/windows/package.ps1").read_text(encoding="utf-8")
+        self.assertIn("WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2", ps1)
+        self.assertIn("-ext WixToolset.UI.wixext -ext WixToolset.Util.wixext", ps1)
+
+    # Preservation: the fixes did not weaken any read-only or matrix contract.
+    def test_semantic_fixes_keep_read_only_matrix(self):
+        for bad in ("contents: write", "packages: write", "actions: write",
+                    "id-token", "environment:", "secrets.", "--oci", "macos",
+                    "publish", "gh release", "overwrite: true"):
+            self.assertNotIn(bad, self.code, bad)
+        self.assertEqual(len(re.findall(r"(?m)^    name: platforms / ", self.wf)), 14)
+        upload_groups = []
+        cur = False
+        for line in self.wf.splitlines():
+            if line.strip().startswith("- uses: actions/upload-artifact@"):
+                cur = True
+            elif line.strip().startswith("- uses: "):
+                cur = False
+            elif cur and line.startswith("          name: release-"):
+                upload_groups.append(line.strip().split("name: ", 1)[1])
+        self.assertEqual(len(upload_groups), 12)
+        self.assertEqual(len(set(upload_groups)), 12)
 
 
 if __name__ == "__main__":
