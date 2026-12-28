@@ -118,14 +118,16 @@ jobs:
           if [[ "$(git rev-parse HEAD)" != "$GH_SHA" ]]; then
             echo "checkout does not match this event's SHA"; exit 1
           fi
-          echo "selected=yes" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "source_sha=$GH_SHA" >> "$GITHUB_OUTPUT"
           # SYNTHETIC, explicitly labelled, and NOT consumed by the callee
           # (build-review/REVIEW.md §2 C): never presented as a real credits
           # artifact. A real credits artifact would need the pinned shared
           # refresh-contributors action, which is NOT part of this rehearsal.
-          echo "contributors_artifact=synthetic-unused-contributor-snapshot" >> "$GITHUB_OUTPUT"
+          {
+            echo "selected=yes"
+            echo "version=$version"
+            echo "source_sha=$GH_SHA"
+            echo "contributors_artifact=synthetic-unused-contributor-snapshot"
+          } >> "$GITHUB_OUTPUT"
 
   # The ONE call to the same-version, existing workflow_call callee.
   # No pinned shared release.yml, no publish input, no tag, no environment.

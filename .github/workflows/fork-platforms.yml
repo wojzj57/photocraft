@@ -523,9 +523,11 @@ jobs:
           download_verified "$base/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" /tmp/nfpm.tgz "$NFPM_SHA256"
           awk -v want="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" '$2 == want { n++; if (length($1) != 64 || $1 !~ /^[0-9a-f]+$/) bad=1; print $1 "  /tmp/nfpm.tgz" } END { if (n != 1 || bad) exit 1 }' /tmp/nfpm-checksums.txt | sha256sum -c -
           sudo tar -xzf /tmp/nfpm.tgz -C /usr/local/bin nfpm
-          echo "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_SYSROOT_DIR=/" >> "$GITHUB_ENV"
-          echo "QEMU_LD_PREFIX=/usr/riscv64-linux-gnu" >> "$GITHUB_ENV"
+          {
+            echo "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc"
+            echo "PKG_CONFIG_SYSROOT_DIR=/"
+            echo "QEMU_LD_PREFIX=/usr/riscv64-linux-gnu"
+          } >> "$GITHUB_ENV"
       - name: Cross-package riscv64 (deb, rpm, tar only)
         shell: bash
         env:

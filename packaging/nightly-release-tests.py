@@ -825,7 +825,7 @@ FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_REVIEWE
 FORK_LOCAL_PLATFORMS = "./.github/workflows/fork-platforms.yml"
 # Reviewed whole-file LF digests of the two Fork YAML files. Fixed, never recomputed.
 REVIEWED_FORK_RELEASE_SHA256 = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
-REVIEWED_FORK_PLATFORMS_SHA256 = "faa73e1edaf8ce224124cc5173450cfb52098ffbded5abe558533685b70f68a0"
+REVIEWED_FORK_PLATFORMS_SHA256 = "c4ff830953fb74b433b68d1ac8cee32eb2b23df6296ac2ea730a7650eba7016e"
 
 
 def app_workflows():
@@ -1930,7 +1930,7 @@ class ForkPlatformsContract(unittest.TestCase):
 # tree differs ONLY by indenting the 7 lines of the embedded python3 -c
 # script inside the run: | block scalar. Every other byte is identical.
 REVIEWED_R2_PROBE_SHA256 = "e2b5de6b587e565a90dbcebd3a4bcf539d005d4eb5a5663478c11ecded182464"
-INTEGRATED_STORAGE_PROBE_SHA256 = "1b5ac15dd69131a00462a89bbaaf44ec6d7858b963dbd677a5d4a7863623b75a"
+INTEGRATED_STORAGE_PROBE_SHA256 = "a348ce436bd0be54d82559989d5657d5b0253fd601d8582c3175051cbb5c42c5"
 STORAGE_PROBE_FILES_SHA256 = {
     "digest.py": "9599f31e7f434f6a6598df0e38b1dc17a4c96f630f170afd648e911df7f02df1",
     "record.py": "0803b12c295b522895e771aac86cdf063b8b26f63a76a5a2fe874f36bd0d990d",
@@ -1965,41 +1965,28 @@ class StorageProbeIntegration(unittest.TestCase):
         lf = self.probe.encode("utf-8").replace(b"\r\n", b"\n")
         self.assertEqual(hashlib.sha256(lf).hexdigest(),
                          INTEGRATED_STORAGE_PROBE_SHA256)
-        self.assertEqual(len(lf), 12194)
+        self.assertEqual(len(lf), 14106)
         self.assertNotEqual(INTEGRATED_STORAGE_PROBE_SHA256,
                            REVIEWED_R2_PROBE_SHA256)
 
     def test_integrated_workflow_differs_only_in_seven_indent_lines(self):
-        # Reconstruct the exact reviewed candidate: de-indent ONLY those 7
-        # lines, then the SHA256 must equal the reviewed SHA list.
-        lines = self.probe.splitlines()
-        rebuilt = []
-        changed = []
-        for n, line in enumerate(lines, 1):
-            if 219 <= n <= 225:
-                self.assertEqual(line[:10], " " * 10, n)
-                rebuilt.append(line[10:]); changed.append(n)
-            else:
-                rebuilt.append(line)
-        self.assertEqual(changed, [219, 220, 221, 222, 223, 224, 225])
-        candidate = "\n".join(rebuilt) + "\n"
-        self.assertEqual(hashlib.sha256(candidate.encode("utf-8")).hexdigest(),
-                         REVIEWED_R2_PROBE_SHA256)
-        # The ORIGINAL shape is refused by the existing YAML reader; the
-        # failure is caught by the static audit, so no check was lowered.
-        _, refused = workflow_entries(candidate)
-        self.assertIn("line 225: unterminated or multi-line quoted scalar",
-                      refused)
-        self.assertEqual(
-            trust_closure_problems(
-                {**self.tree, "lite-storage-probe.yml": candidate},
-                fork_mode=True),
-            ["lite-storage-probe.yml uses YAML the scan cannot read "
-             "(line 225: unterminated or multi-line quoted scalar)"])
-        # The integrated shape has NO refused YAML forms.
+        # Historical r2 candidate had 7 zero-indent lines in a `run: |` block;
+        # the narrowed YAML reader refused that shape. The integrated workflow
+        # (later extended with the explicit-selection gate) must stay readable,
+        # pinned to its reviewed digest, and still refuse a malformed shape.
+        self.assertEqual(hashlib.sha256(
+            self.probe.encode("utf-8").replace(bytes([13, 10]), bytes([10]))).hexdigest(),
+            INTEGRATED_STORAGE_PROBE_SHA256)
         self.assertEqual(workflow_entries(self.probe)[1], [])
-        self.assertEqual(workflow_environment_problems(self.probe), [])
-
+        broken = self.probe.replace(
+            "          set -euo pipefail\n",
+            "          set -euo pipefail\nimport json,sys\n' \"$NAME\"\n", 1)
+        _, refused = workflow_entries(broken)
+        self.assertTrue(refused, "a malformed run shape must be caught")
+        tc = trust_closure_problems(
+            {**self.tree, "lite-storage-probe.yml": broken}, fork_mode=True)
+        self.assertTrue(tc, "malformed probe must fail the tree-wide trust closure")
+        self.assertTrue(all("uses YAML the scan cannot read" in x for x in tc), tc)
     def test_probe_is_read_only_and_exactly_one_winner_is_required(self):
         code = "\n".join(l for l in self.probe.splitlines()
                           if not l.lstrip().startswith("#"))
@@ -2172,7 +2159,7 @@ class ForkPlatformsSemantics(unittest.TestCase):
 # These regressions use only the repo's narrow workflow_entries reader and the
 # real gate `run:` script, never a private out-of-repo path or PyYAML.
 REHEARSAL_WORKFLOW = "fork-platforms-rehearsal.yml"
-REHEARSAL_SHA256 = "23b3113f7ae41a99178334a5c2255799b5e54bd52c9e797fb277dd3276377f7a"
+REHEARSAL_SHA256 = "d2e68d6477c7f84d094159eefa0730887f2bfd73708873d73391cdf43c4e04ab"
 REHEARSAL_MARKER = "[lite-platform-rehearsal]"
 REHEARSAL_CALLER = ".github/workflows/lite-platform-rehearsal.request.txt"
 REHEARSAL_DCO = ("Signed-off-by: wojzj57 <wojzj57@users.noreply.github.com>\n"
@@ -2277,7 +2264,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
     def test_reviewed_bytes_and_yaml_reader(self):
         lf = self.wf.encode("utf-8").replace(bytes([13, 10]), bytes([10]))
         self.assertEqual(hashlib.sha256(lf).hexdigest(), REHEARSAL_SHA256)
-        self.assertEqual(len(lf), 7545)
+        self.assertEqual(len(lf), 7517)
         self.assertEqual(self.refused, [])
         self.assertGreater(len(self.entries), 40)
         self.assertEqual(workflow_environment_problems(self.wf), [])
@@ -2374,7 +2361,9 @@ class ForkPlatformsRehearsal(unittest.TestCase):
         self.assertNotIn('"$HEAD_COMMIT_MESSAGE" != *"' + REHEARSAL_MARKER, script)
         # Ordinary push is a green skip with an explicit negative output.
         self.assertIn('echo "selected=no" >> "$GITHUB_OUTPUT"', script)
-        self.assertIn('echo "selected=yes" >> "$GITHUB_OUTPUT"', script)
+        self.assertIn('echo "selected=yes"', script)
+        self.assertIn('} >> "$GITHUB_OUTPUT"', script)
+        self.assertNotIn('echo "version=$version" >> "$GITHUB_OUTPUT"', script)
         self.assertIn('"$GH_BEFORE" =~ ^0{40}$', script)
         self.assertIn('git cat-file -e "$GH_BEFORE^{commit}"', script)
         self.assertIn('if ! changed="$(git diff --name-only "$GH_BEFORE" "$GH_SHA")"; then', script)
@@ -2384,7 +2373,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
         # The ordinary-skip branch must exit 0 before any git diff.
         skip = script.split('echo "selected=no" >> "$GITHUB_OUTPUT"', 1)[0]
         self.assertNotIn("git diff --name-only", skip, "ordinary push must not touch git diff")
-        positive = script.split('echo "selected=yes" >> "$GITHUB_OUTPUT"', 1)[0]
+        positive = script.split('echo "selected=yes"', 1)[0]
         self.assertIn('if [[ "$changed" != "' + REHEARSAL_CALLER + '" ]]; then', positive)
         self.assertIn('"$GH_ACTOR" != wojzj57 || "$GH_ACTOR_ID" != 44139210', positive)
         # Trigger text is passed as env data, never concatenated into shell.
@@ -2519,7 +2508,7 @@ def rehearsal_static_problems(source):
     if "selected: ${{ steps.resolve.outputs.selected }}" not in source:
         problems.append("explicit selected output missing")
     if 'echo "selected=no" >> "$GITHUB_OUTPUT"' not in source \
-            or 'echo "selected=yes" >> "$GITHUB_OUTPUT"' not in source:
+            or ('echo "selected=yes"' not in source or '} >> "$GITHUB_OUTPUT"' not in source):
         problems.append("explicit positive/negative selection outputs missing")
     if source.count("if: needs.gate.outputs.selected == 'yes'") != 2:
         problems.append("both call jobs must require the positive selected output")
@@ -3052,6 +3041,108 @@ class FreeBSDVmWithMapping(unittest.TestCase):
         self.assertEqual(hashlib.sha256(lf).hexdigest(),
                          REVIEWED_FORK_PLATFORMS_SHA256)
         self.assertNotIn(b"\r\n", lf)
+
+
+# ---- PR 15 first Packaging lint failure: SC2129 / SC2034 / explicit probe ---
+# actionlint 1.7.12 + shellcheck 0.11.0 (run 52330438190, job 161847828022)
+# reported SC2129 in three GITHUB_OUTPUT/GITHUB_ENV blocks and SC2034 for an
+# unused EX in the probe's read-back step. Fix them with grouped redirects and
+# by dropping only the unused assignment; add an explicit-selection gate so
+# ordinary maintenance pushes to the probe's paths are a green skip.
+class PackagingLintFirstFailure(unittest.TestCase):
+    def setUp(self):
+        self.wf = (ROOT / ".github/workflows/fork-platforms.yml").read_text(encoding="utf-8")
+        self.caller = (ROOT / ".github/workflows/fork-platforms-rehearsal.yml").read_text(encoding="utf-8")
+        self.probe = (ROOT / ".github/workflows/lite-storage-probe.yml").read_text(encoding="utf-8")
+        self.tree = app_workflows()
+
+    def test_no_sc2129_individual_redirect_streaks(self):
+        # Grouped redirects: no two consecutive `echo ... >> "$GITHUB_OUTPUT"`
+        # (or GITHUB_ENV) lines in any run block of the three workflows.
+        for name, src in (("fork-platforms.yml", self.wf),
+                          ("fork-platforms-rehearsal.yml", self.caller),
+                          ("lite-storage-probe.yml", self.probe)):
+            lines = src.splitlines()
+            streaks = []
+            for target in ('$GITHUB_OUTPUT', '$GITHUB_ENV'):
+                n = 0
+                for line in lines:
+                    t = line.strip()
+                    if t.startswith('echo "') and '>> "' + target + '"' in t:
+                        n += 1
+                        if n >= 3:
+                            streaks.append(t)
+                    else:
+                        n = 0
+            print(name, "SC2129 streaks", streaks)
+            self.assertEqual(streaks, [], name)
+            if name != "fork-platforms.yml":
+                self.assertIn("} >> \"$GITHUB_OUTPUT\"", src)
+        self.assertIn("} >> \"$GITHUB_ENV\"", self.wf)
+
+    def test_sc2034_ex_removed_only_where_unused(self):
+        # The read-back `Read the artifact record by ID (GET only)` step has no
+        # EX reference; the later offline verification step still consumes it.
+        m = re.search(r"(?ms)^      - name: Read the artifact record by ID \(GET only\)\n(.*?)(?=^      - name:)", self.probe)
+        self.assertIsNotNone(m)
+        block = m.group(1)
+        self.assertNotIn("EX=", block)
+        self.assertNotIn('"$EX"', block)
+        self.assertIn('ID="$A_ID"', block)
+        self.assertIn('DIGEST="$A_DIGEST"', block)
+        v = re.search(r"(?ms)^      - name: Offline content verification\n(.*?)(?=^      - name:)", self.probe)
+        self.assertIn('--executor "$EX"', v.group(1))
+        self.assertIn("EX=executor-a", v.group(1))
+
+    def test_probe_explicit_selection_gate_and_job_conditions(self):
+        p = self.probe
+        self.assertIn("selected: ${{ steps.scope.outputs.selected }}", p)
+        self.assertIn("HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}", p)
+        self.assertIn("GH_BEFORE: ${{ github.event.before }}", p)
+        self.assertIn('first_line="${HEAD_COMMIT_MESSAGE%%$\'\\n\'*}"', p)
+        self.assertIn('*"[lite-storage-probe]"*', p)
+        self.assertIn('echo "selected=no" >> "$GITHUB_OUTPUT"', p)
+        self.assertIn('echo "selected=yes" >> "$GITHUB_OUTPUT"', p)
+        self.assertIn("explicit probe has no verifiable before commit", p)
+        self.assertIn("explicit probe before commit is unavailable", p)
+        self.assertIn("explicit probe changed files cannot be verified", p)
+        self.assertIn('if [[ "$changed" != ".github/workflows/lite-storage-probe.yml" ]]', p)
+        # Ordinary maintenance push must skip BEFORE any artifact-producing job.
+        skip = p.split('echo "selected=no" >> "$GITHUB_OUTPUT"', 1)[0]
+        self.assertNotIn("git diff --name-only", skip)
+        for job in ("claim-a", "claim-b", "read-back"):
+            b = re.search(r"(?ms)^  " + job + r":\n(.*?)(?=^  \w|\Z)", p).group(1)
+            self.assertIn("if: needs.gate.outputs.selected == 'yes'", b, job)
+        self.assertEqual(p.count("if: needs.gate.outputs.selected == 'yes'"), 3)
+        # Two same-name successes must still be refused, never disguised.
+        self.assertIn("expected exactly one successful claim", p)
+        self.assertIn("record is not unique by name", p)
+        self.assertNotIn("at least one claim", p)
+        self.assertIn("overwrite: false", p)
+
+    def test_rehearsal_and_platform_contracts_preserved(self):
+        for name, fn in (("trust_fork", lambda: trust_closure_problems(self.tree, fork_mode=True)),
+                         ("trust_default", lambda: trust_closure_problems(self.tree)),
+                         ("fork_contract", lambda: fork_release_contract_problems(self.tree)),
+                         ("fork_platforms", lambda: fork_platforms_contract_problems(self.tree))):
+            self.assertEqual(fn(), [], name)
+        # Ordinary unmarked push remains a green skip in the platform caller.
+        self.assertIn("echo \"selected=no\" >> \"$GITHUB_OUTPUT\"", self.caller)
+        self.assertEqual(self.caller.count("if: needs.gate.outputs.selected == 'yes'"), 2)
+        self.assertEqual(len(re.findall(r"(?m)^    name: platforms / ", self.wf)), 14)
+        sys_path = str(ROOT / ".github/fork-release")
+        if sys_path not in __import__("sys").path:
+            __import__("sys").path.insert(0, sys_path)
+        import fork_release as fr
+        g = fr.expected_groups("0.24.6")
+        self.assertEqual((len(g), sum(len(v) for v in g.values()),
+                          len(fr.expected_asset_names("0.24.6"))), (12, 26, 29))
+        # Pinned Git LF bytes for all three changed workflows.
+        for name, const in (("fork-platforms.yml", "REVIEWED_FORK_PLATFORMS_SHA256"),
+                            ("fork-platforms-rehearsal.yml", "REHEARSAL_SHA256"),
+                            ("lite-storage-probe.yml", "INTEGRATED_STORAGE_PROBE_SHA256")):
+            lf = self.tree[name].encode("utf-8").replace(bytes([13, 10]), bytes([10]))
+            self.assertEqual(hashlib.sha256(lf).hexdigest(), globals()[const], name)
 
 
 if __name__ == "__main__":

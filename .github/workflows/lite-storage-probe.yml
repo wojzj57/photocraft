@@ -10,6 +10,10 @@
 # calls a release/draft/upload API, uses no secret, no environment and no
 # writable token scope beyond upload-artifact itself (see r2/REPORT.md).
 # All inputs and records are synthetic. No cloud result is claimed here.
+# An ordinary push is a normal green skip (selected=no). Only a push whose
+# commit SUBJECT carries the exact [lite-storage-probe] marker, from this
+# actor/branch with a verifiable before and ONLY this file changed, runs the
+# independent diagnostic; the exactly-one-winner read-back is unchanged.
 name: Lite storage only probe
 
 on:
@@ -37,6 +41,7 @@ jobs:
       batch: ${{ steps.scope.outputs.batch }}
       attempt: ${{ steps.scope.outputs.attempt }}
       name: ${{ steps.scope.outputs.name }}
+      selected: ${{ steps.scope.outputs.selected }}
     steps:
       - id: scope
         name: Derive synthetic identifiers from the real event
@@ -50,6 +55,8 @@ jobs:
           GH_RUN_ID: ${{ github.run_id }}
           GH_RUN_ATTEMPT: ${{ github.run_attempt }}
           GH_SHA: ${{ github.sha }}
+          GH_BEFORE: ${{ github.event.before }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           set -euo pipefail
           [[ "$GH_REPO" == wojzj57/photocraft ]] || { echo "wrong repository"; exit 1; }
@@ -61,11 +68,37 @@ jobs:
           [[ "$GH_RUN_ID" =~ ^[0-9]+$ && "$GH_RUN_ATTEMPT" =~ ^[0-9]+$ ]] || {
             echo "non-decimal run identity"; exit 1; }
           [[ "$GH_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "non-sha source"; exit 1; }
+          # EXPLICIT human selection on the FIRST line (subject). Ordinary
+          # maintenance pushes (including changes to this very file) are a
+          # normal green skip: no artifact is created and no claim jobs run.
+          first_line="${HEAD_COMMIT_MESSAGE%%$'\n'*}"
+          if [[ "$first_line" != *"[lite-storage-probe]"* ]]; then
+            echo "no explicit storage probe selection on the subject: diagnostic not started"
+            echo "selected=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # From here the diagnostic IS explicitly selected: the source must
+          # be verifiable, and every binding is a hard, fail-closed refusal.
+          if [[ "$GH_BEFORE" =~ ^0{40}$ ]]; then
+            echo "explicit probe has no verifiable before commit"; exit 1
+          fi
+          if ! git cat-file -e "$GH_BEFORE^{commit}" 2>/dev/null; then
+            echo "explicit probe before commit is unavailable"; exit 1
+          fi
+          if ! changed="$(git diff --name-only "$GH_BEFORE" "$GH_SHA")"; then
+            echo "explicit probe changed files cannot be verified"; exit 1
+          fi
+          if [[ "$changed" != ".github/workflows/lite-storage-probe.yml" ]]; then
+            echo "selected push changed unexpected files"; exit 1
+          fi
+          echo "selected=yes" >> "$GITHUB_OUTPUT"
           # Synthetic batch/attempt are derived only from the real run identity.
           # They are NOT release, tag, draft or asset IDs.
-          echo "batch=$GH_RUN_ID" >> "$GITHUB_OUTPUT"
-          echo "attempt=$GH_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          echo "name=fork-intent-$GH_RUN_ID-$GH_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          {
+            echo "batch=$GH_RUN_ID"
+            echo "attempt=$GH_RUN_ATTEMPT"
+            echo "name=fork-intent-$GH_RUN_ID-$GH_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
 
   # Two independent executors try to claim the SAME fixed artifact name for
   # one (batch, attempt). A v4+ artifact is immutable and overwrite: false
@@ -74,6 +107,7 @@ jobs:
   claim-a:
     name: Claim attempt (executor A)
     needs: gate
+    if: needs.gate.outputs.selected == 'yes'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -116,6 +150,7 @@ jobs:
   claim-b:
     name: Claim attempt (executor B)
     needs: gate
+    if: needs.gate.outputs.selected == 'yes'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -162,6 +197,7 @@ jobs:
   read-back:
     name: Read back by ID (independent)
     needs: [gate, claim-a, claim-b]
+    if: needs.gate.outputs.selected == 'yes'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -195,8 +231,8 @@ jobs:
           NAME: ${{ needs.gate.outputs.name }}
         run: |
           set -euo pipefail
-          if [[ "$winner" == A ]]; then ID="$A_ID"; DIGEST="$A_DIGEST"; EX=executor-a
-          else ID="$B_ID"; DIGEST="$B_DIGEST"; EX=executor-b; fi
+          if [[ "$winner" == A ]]; then ID="$A_ID"; DIGEST="$A_DIGEST"
+          else ID="$B_ID"; DIGEST="$B_DIGEST"; fi
           [[ "$ID" =~ ^[0-9]+$ ]] || { echo "no numeric artifact ID"; exit 1; }
           [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "no artifact digest"; exit 1; }
           # Stable full-paged lookup by name; a duplicate name is a refusal.
