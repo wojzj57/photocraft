@@ -11,9 +11,12 @@
 # writable token scope beyond upload-artifact itself (see r2/REPORT.md).
 # All inputs and records are synthetic. No cloud result is claimed here.
 # An ordinary push is a normal green skip (selected=no). Only a push whose
-# commit SUBJECT carries the exact [lite-storage-probe] marker, from this
-# actor/branch with a verifiable before and ONLY this file changed, runs the
-# independent diagnostic; the exactly-one-winner read-back is unchanged.
+# commit SUBJECT carries the exact [lite-storage-probe-request] marker, from
+# this actor/branch with a verifiable before and ONLY the dedicated
+# lite-storage-probe.request.txt data file changed, runs the independent
+# diagnostic. That file is non-executing data; editing the pinned workflow
+# itself is an ordinary maintenance push, never a request. The
+# exactly-one-winner read-back is unchanged.
 name: Lite storage only probe
 
 on:
@@ -21,6 +24,7 @@ on:
     branches:
       - wojzj57/photocraft-lite-distribution
     paths:
+      - .github/workflows/lite-storage-probe.request.txt
       - .github/workflows/lite-storage-probe.yml
       - .github/actions/lite-storage-probe/**
 
@@ -75,11 +79,14 @@ jobs:
           [[ "$GH_RUN_ID" =~ ^[0-9]+$ && "$GH_RUN_ATTEMPT" =~ ^[0-9]+$ ]] || {
             echo "non-decimal run identity"; exit 1; }
           [[ "$GH_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "non-sha source"; exit 1; }
-          # EXPLICIT human selection on the FIRST line (subject). Ordinary
-          # maintenance pushes (including changes to this very file) are a
-          # normal green skip: no artifact is created and no claim jobs run.
+          # EXPLICIT human selection on the FIRST line (subject), with the
+          # dedicated request-file path. Ordinary maintenance pushes (even
+          # changes to this pinned workflow or its paths) are a normal green
+          # skip: no artifact is created and no claim jobs run. This keeps
+          # the reviewed workflow digest and its pin consistent without
+          # requiring the request to edit the pinned YAML.
           first_line="${HEAD_COMMIT_MESSAGE%%$'\n'*}"
-          if [[ "$first_line" != *"[lite-storage-probe]"* ]]; then
+          if [[ "$first_line" != *"[lite-storage-probe-request]"* ]]; then
             echo "no explicit storage probe selection on the subject: diagnostic not started"
             echo "selected=no" >> "$GITHUB_OUTPUT"
             exit 0
@@ -98,7 +105,7 @@ jobs:
           if [[ "$(git rev-parse HEAD)" != "$GH_SHA" ]]; then
             echo "checkout does not match this event's SHA"; exit 1
           fi
-          if [[ "$changed" != ".github/workflows/lite-storage-probe.yml" ]]; then
+          if [[ "$changed" != ".github/workflows/lite-storage-probe.request.txt" ]]; then
             echo "selected push changed unexpected files"; exit 1
           fi
           echo "selected=yes" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,6 @@
+# Dedicated no-publish storage probe request identifier (data only).
+# Changing ONLY this file, with '[lite-storage-probe-request]' on the commit
+# subject line, requests one explicitly selected independent artifact-
+# exclusivity diagnostic. It is not a workflow, script, action, input or
+# executable surface; the platform rehearsal's request file is separate.
+request-identifier: lite-storage-probe
