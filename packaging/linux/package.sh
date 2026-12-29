@@ -15,8 +15,11 @@
 # zsyncmake (the zsync package) for the AppImage's .zsync.
 #
 # Cross builds (CI: riscv64, tar.gz only): set CROSS_ARCH (riscv64), CROSS_TARGET (the Rust
-# triple), CROSS_COMPILE (binutils prefix, for strip) and optionally EMULATOR (e.g. qemu-riscv64)
-# to smoke-test the CLI and run the example that writes its man pages and completions.
+# triple), CROSS_COMPILE (binutils prefix, for strip) and optionally EMULATOR (e.g.
+# qemu-riscv64-static from Ubuntu's qemu-user-static package, which provides the -static
+# names; qemu-user provides the unsuffixed ones) to smoke-test the CLI and run the example
+# that writes its man pages and completions. QEMU_LD_PREFIX names the cross dynamic-library
+# root and is passed as -L so the guest loader cannot resolve host libraries.
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
@@ -24,6 +27,20 @@ HERE="$ROOT/packaging/linux"
 # shellcheck source=verified-download.sh
 . "$HERE/verified-download.sh"
 APP_ID=ai.storyteller.photocraft
+
+# Run a cross-built binary with the exact emulator and guest library root.
+# qemu-user(-static) resolves the target's shared libraries from -L / QEMU_LD_PREFIX;
+# passing -L explicitly keeps the two emulator call sites identical and refuses
+# a cross run whose dynamic-library root was not declared.
+run_emulator() {
+  local emu="${EMULATOR:?run_emulator needs EMULATOR}" root="${QEMU_LD_PREFIX:-}"
+  if [[ -z "$root" ]]; then
+    echo "error: QEMU_LD_PREFIX is not set for the ${CROSS_TARGET:-} cross run" >&2
+    return 1
+  fi
+  [[ -d "$root" ]] || { echo "error: QEMU_LD_PREFIX $root is not a directory" >&2; return 1; }
+  "$emu" -L "$root" "$@"
+}
 
 SKIP_BUILD=0
 FORMATS="appimage deb rpm tar"
@@ -115,7 +132,7 @@ elif [[ ! -x "$CLI_DOCS" ]]; then
   warn "$CLI_DOCS is not built, so photocraft-cli's man pages and completions are left out"
 else
   if [[ -n "${CROSS_TARGET:-}" ]]; then
-    "$EMULATOR" "$CLI_DOCS" "$WORK/cli-docs"
+    run_emulator "$CLI_DOCS" "$WORK/cli-docs"
   else
     "$CLI_DOCS" "$WORK/cli-docs"
   fi
@@ -374,7 +391,7 @@ if [[ -z "${CROSS_TARGET:-}" ]]; then
 elif [[ -n "${EMULATOR:-}" ]]; then
   # Set, so malloc_tuning::apply doesn't re-execute the CLI (#8743): under qemu-user that exec goes
   # to the host kernel, which can't run a $CROSS_ARCH binary, and glibc then hands it to /bin/sh.
-  MALLOC_TRIM_THRESHOLD_=131072 "$EMULATOR" "$STAGE/usr/bin/photocraft-cli" --version
+  MALLOC_TRIM_THRESHOLD_=131072 run_emulator "$STAGE/usr/bin/photocraft-cli" --version
 fi
 echo "==> done"
 ls -lh "$DIST"

@@ -8,7 +8,8 @@
 # Install by copying the tree's contents into /usr/local:
 #   tar -xzf photocraft-<version>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
 #
-# Usage: packaging/freebsd/package.sh [--skip-build] [--dry-run]
+# Usage: packaging/freebsd/package.sh [--skip-build] [--dry-run] [--cross-docs]
+#   --cross-docs   also build the CLI example for this guest to generate docs for the ARM package
 #   --dry-run   stage the tree from stub binaries and list it, without building (works on any OS)
 #
 # Needs: bash, cargo, and the packages installed in .github/workflows/freebsd.yml.
@@ -18,10 +19,12 @@ set -euo pipefail
 LINUX="$ROOT/packaging/linux"
 APP_ID=ai.storyteller.photocraft
 
+CROSS_DOCS=0
 SKIP_BUILD=0
 DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --cross-docs) CROSS_DOCS=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --dry-run) DRY_RUN=1; SKIP_BUILD=1; shift ;;
     -h | --help) sed -n '2,15p' "$0"; exit 0 ;;
@@ -53,11 +56,15 @@ if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
       ;;
   esac
 fi
-# A cross-built binary cannot run on this host, so the --version check and the man-page example are skipped.
+# A cross-built binary cannot run on this host. Only run a native documentation generator.
 CROSS=0
 if [[ "$ARCH" != "$HOST_ARCH" ]]; then CROSS=1; fi
 if [[ "$DRY_RUN" = 0 ]] && [[ "$(uname -s)" != FreeBSD ]]; then
   echo "error: build on FreeBSD (or pass --dry-run to check the tree layout)" >&2
+  exit 2
+fi
+if [[ "$CROSS_DOCS" = 1 && ( "$HOST_ARCH" != x86_64 || "$ARCH" != aarch64 || "$SKIP_BUILD" = 1 ) ]]; then
+  echo "error: --cross-docs requires an amd64 to aarch64 FreeBSD build" >&2
   exit 2
 fi
 BASENAME="photocraft-$VERSION-freebsd-$ARCH"
@@ -68,10 +75,14 @@ echo "==> PhotoCraft $VERSION for FreeBSD $ARCH"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 # The man-and-completions example writes photocraft-cli's man pages and shell completions below. It
 # is built in its own cargo run: built with the binaries, its dev-dependencies' features would be
-# unified into them. cargo reads CARGO_BUILD_TARGET itself, so cross builds need no --target flag.
+# unified into them. Cargo reads CARGO_BUILD_TARGET for the binaries.
 if [[ "$SKIP_BUILD" = 0 ]]; then
   (cd "$ROOT" && cargo build --release --locked -p photocraft -p photocraft-cli --features heif --bins)
-  if [[ "$CROSS" = 0 ]]; then
+  if [[ "$CROSS_DOCS" = 1 ]]; then
+    # Keep the ARM example build. Only the native copy runs, and neither example ships.
+    (cd "$ROOT" && cargo build --release --locked -p photocraft-cli --features heif --example man-and-completions \
+      --target "$CARGO_BUILD_TARGET" --target x86_64-unknown-freebsd)
+  elif [[ "$CROSS" = 0 ]]; then
     (cd "$ROOT" && cargo build --release --locked -p photocraft-cli --features heif --example man-and-completions)
   fi
 fi
@@ -114,7 +125,11 @@ done
 # example built above. A dry run builds nothing, so it leaves them out, as a --skip-build run whose
 # prebuilt binaries came without the example does.
 CLI_DOCS="$BIN/examples/man-and-completions"
-if [[ "$DRY_RUN" = 0 ]] && [[ "$CROSS" = 1 ]]; then
+if [[ "$CROSS_DOCS" = 1 ]]; then
+  CLI_DOCS="$CARGO_TARGET_DIR/x86_64-unknown-freebsd/release/examples/man-and-completions"
+  [[ -x "$CLI_DOCS" ]] || { echo "error: native documentation generator is missing" >&2; exit 1; }
+fi
+if [[ "$DRY_RUN" = 0 && "$CROSS" = 1 && "$CROSS_DOCS" = 0 ]]; then
   warn "cross-building $ARCH, so photocraft-cli's man pages and completions are left out"
 elif [[ "$DRY_RUN" = 0 ]] && [[ ! -x "$CLI_DOCS" ]]; then
   warn "$CLI_DOCS is not built, so photocraft-cli's man pages and completions are left out"

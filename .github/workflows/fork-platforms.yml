@@ -362,7 +362,12 @@ jobs:
   arch-aarch64:
     name: platforms / Arch Linux aarch64
     needs: [version, linux-aarch64]
-    runs-on: ubuntu-24.04-arm
+    # The pinned shared action's fixed archlinux:base-devel digest has no
+    # linux/arm64/v8 manifest entry (Docker error on the ARM host). Package
+    # the VERIFIED aarch64 tarball on the same x86_64 host as arch-x86_64,
+    # where that exact image digest is already proven to work; the step below
+    # refuses an x86_64 payload so no package is mislabeled by host change.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: read
@@ -374,6 +379,22 @@ jobs:
         with:
           name: release-linux-aarch64
           path: dist/release
+      - name: Verify the ARM tarball carries aarch64 binaries (no host execution)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tarfile="dist/release/photocraft-${{ inputs.version }}-linux-aarch64.tar.gz"
+          work="$(mktemp -d)"
+          tar -xzf "$tarfile" -C "$work"
+          bin="$(find "$work" -type f -name photocraft -path '*/bin/*' -print -quit)"
+          [ -n "$bin" ] || { echo "error: no photocraft binary in the aarch64 tarball" >&2; exit 1; }
+          # ELF e_machine 183 = EM_AARCH64; never run a foreign binary here.
+          readelf -h "$bin" | grep -q 'Machine:.*AArch64' || {
+            echo "error: tarball binary is not an aarch64 ELF" >&2; exit 1; }
+          case "$(uname -m)" in
+            x86_64 | amd64) ;;
+            *) echo "error: unexpected Arch packaging host $(uname -m)" >&2; exit 1 ;;
+          esac
       - name: Arch package from the reviewed tarball (pinned shared action)
         uses: storytold/craft-common-actions/actions/arch-package@88148a57ef09ef407d73c0f385e04cc7f4c2720a
         with:
@@ -416,6 +437,13 @@ jobs:
           run: |
             set -eu
             [ "$(uname -s)" = FreeBSD ] || { echo "packaging must run inside the FreeBSD VM" >&2; exit 1; }
+            # cargo/rustc come from FreeBSD's lang/rust, installed by prepare
+            # into /usr/local/bin: execSSH does not source a login profile, so
+            # verify the exact tools packaging invokes IN this environment.
+            command -v cargo >/dev/null 2>&1 || { echo "error: cargo is unavailable in the FreeBSD VM" >&2; exit 1; }
+            command -v rustc >/dev/null 2>&1 || { echo "error: rustc is unavailable in the FreeBSD VM" >&2; exit 1; }
+            cargo --version
+            rustc --version
             bash packaging/freebsd/package.sh
             found=
             for archive in dist/release/*-freebsd-*.tar.gz; do
@@ -455,7 +483,8 @@ jobs:
       - uses: step-security/freebsd-vm@a2f5754275f7b0d5cea7f2762c9960727950f128 # reviewed pin
         with:
           release: ${{ inputs.freebsd-version }}
-          arch: aarch64
+          # Keep rustc and build scripts off full-system ARM emulation on the x64 runner.
+          arch: x86_64
           mem: 12288
           cpu: 4
           copyback: false
@@ -467,12 +496,33 @@ jobs:
             set -eu
             export CARGO_BUILD_TARGET=aarch64-unknown-freebsd
             [ "$(uname -s)" = FreeBSD ] || { echo "packaging must run inside the FreeBSD VM" >&2; exit 1; }
-            bash packaging/freebsd/package.sh
+            [ "$(uname -m)" = amd64 ] || { echo "error: expected an amd64 FreeBSD cross builder" >&2; exit 1; }
+            # Separate SSH session after prepare. Keep host tools and the documentation
+            # generator native. Match the shared FreeBSD ThinLTO memory budget (12 GiB).
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            X=$PWD/target/freebsd-cross
+            S=$X/sysroot
+            export CARGO_TARGET_AARCH64_UNKNOWN_FREEBSD_LINKER="$X/aarch64-cc"
+            export CARGO_TARGET_AARCH64_UNKNOWN_FREEBSD_RUSTFLAGS="--sysroot=$X/usr/local"
+            export CC_aarch64_unknown_freebsd="$X/cc" CXX_aarch64_unknown_freebsd="$X/c++"
+            export AR_aarch64_unknown_freebsd=/usr/bin/ar
+            pc="$S/usr/local/libdata/pkgconfig:$S/usr/local/lib/pkgconfig:$S/usr/local/share/pkgconfig:$S/usr/share/pkgconfig:$S/usr/libdata/pkgconfig"
+            export PKG_CONFIG_ALLOW_CROSS_aarch64_unknown_freebsd=1
+            export PKG_CONFIG_SYSROOT_DIR_aarch64_unknown_freebsd="$S"
+            export PKG_CONFIG_PATH_aarch64_unknown_freebsd="$pc" PKG_CONFIG_LIBDIR_aarch64_unknown_freebsd="$pc"
+            PKG_CONFIG_SYSROOT_DIR="$S" PKG_CONFIG_PATH="$pc" PKG_CONFIG_LIBDIR="$pc" \
+              pkg-config --print-errors --exists gdk-3.0
+            # Exercise rustc, std, the linker and the base sysroot before compiling dependencies.
+            echo 'fn main() {}' | rustc --target "$CARGO_BUILD_TARGET" --sysroot "$X/usr/local" \
+              -C linker="$CARGO_TARGET_AARCH64_UNKNOWN_FREEBSD_LINKER" -o "$X/probe" -
+            bash packaging/freebsd/package.sh --cross-docs
             found=
             for archive in dist/release/*-freebsd-*.tar.gz; do
               [ -f "$archive" ] || continue
               case "$archive" in
-                *-freebsd-aarch64.tar.gz) found=1 ;;
+                *-freebsd-aarch64.tar.gz)
+                  python3 packaging/freebsd/verify-aarch64.py "$archive" "$VERSION"
+                  found=1 ;;
                 *) echo "error: $archive is not a FreeBSD aarch64 archive; package.sh must honor CARGO_BUILD_TARGET" >&2; exit 1 ;;
               esac
             done
@@ -516,6 +566,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gcc-riscv64-linux-gnu g++-riscv64-linux-gnu qemu-user-static \
             libfuse2 desktop-file-utils appstream
+          # qemu-user-static installs /usr/bin/qemu-riscv64-static (the -static
+          # names); qemu-user would provide the unsuffixed qemu-riscv64. Verify
+          # the exact command EMULATOR invokes before any cross run.
+          command -v qemu-riscv64-static
+          [ -d /usr/riscv64-linux-gnu ] || { echo "riscv64 sysroot is missing" >&2; exit 1; }
           . packaging/env.sh
           . packaging/linux/verified-download.sh
           base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
@@ -534,7 +589,7 @@ jobs:
           CROSS_ARCH: riscv64
           CROSS_TARGET: riscv64gc-unknown-linux-gnu
           CROSS_COMPILE: riscv64-linux-gnu-
-          EMULATOR: qemu-riscv64
+          EMULATOR: qemu-riscv64-static
         run: ./packaging/linux/package.sh --formats "deb rpm tar"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

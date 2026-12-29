@@ -825,7 +825,7 @@ FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_REVIEWE
 FORK_LOCAL_PLATFORMS = "./.github/workflows/fork-platforms.yml"
 # Reviewed whole-file LF digests of the two Fork YAML files. Fixed, never recomputed.
 REVIEWED_FORK_RELEASE_SHA256 = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
-REVIEWED_FORK_PLATFORMS_SHA256 = "c4ff830953fb74b433b68d1ac8cee32eb2b23df6296ac2ea730a7650eba7016e"
+REVIEWED_FORK_PLATFORMS_SHA256 = "44ba95f078adade410eafbe6b000b27a30693495d24106496118ee24f32c0857"
 
 
 def app_workflows():
@@ -2847,6 +2847,89 @@ class FreeBSDGuestPackaging(unittest.TestCase):
     def setUp(self):
         self.wf = (ROOT / ".github/workflows/fork-platforms.yml").read_text(encoding="utf-8")
         self.tree = app_workflows()
+
+    def test_aarch64_cross_job_rejects_host_binaries_and_missing_docs(self):
+        import gzip
+        import runpy
+        import struct
+        import tarfile
+
+        block = re.search(r"(?ms)^  freebsd-aarch64:\n(.*?)(?=^  \w|\Z)", self.wf)
+        self.assertIsNotNone(block)
+        job = block.group(1)
+        self.assertIn("\n          arch: x86_64\n", job)
+        self.assertIn('python3 packaging/freebsd/verify-aarch64.py "$archive" "$VERSION"', job)
+        verify = runpy.run_path(str(ROOT / "packaging/freebsd/verify-aarch64.py"))["verify"]
+
+        # Our own ELF64 samples: one file-backed executable mapping, a small
+        # zero-fill tail and, for ET_DYN, a dynamic table. No code is run.
+        def image(machine=183, abi=9, kind=2, flags_1=0):
+            base = 0x10000
+            dynamic = struct.pack("<QQQQ", 0x6ffffffb, flags_1, 0, 0) if kind == 3 else b""
+            count = 2 if dynamic else 1
+            data = 64 + 56 * count
+            entry = data + len(dynamic)
+            ident = b"\x7fELF\x02\x01\x01" + bytes([abi])
+            header = struct.pack("<16sHHIQQQIHHHHHH", ident, kind, machine, 1, base + entry,
+                                 64, 0, 0, 64, 56, count, 0, 0, 0)
+            load = struct.pack("<IIQQQQQQ", 1, 5, 0, base, 0, entry + 4, entry + 8, 4096)
+            table = struct.pack("<IIQQQQQQ", 2, 4, data, base + data, 0, 32, 32, 8) if dynamic else b""
+            return header + load + table + dynamic + b"\x1f\x20\x03\xd5"
+
+        executable = image()
+        pie = image(kind=3, flags_1=0x08000000)
+        shared = image(kind=3)  # Even this shared object has a nonzero entry in executable bytes.
+
+        root = "photocraft-1.2.3-freebsd-aarch64"
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / (root + ".tar.gz")
+
+            def package(app=executable, cli=pie, man=True):
+                files = {"bin/photocraft": app, "bin/photocraft-cli": cli,
+                         "share/bash-completion/completions/photocraft-cli": b"bash",
+                         "share/zsh/site-functions/_photocraft-cli": b"zsh",
+                         "share/fish/vendor_completions.d/photocraft-cli.fish": b"fish"}
+                if man:
+                    files["man/man1/photocraft-cli.1"] = b"manual"
+                with tarfile.open(archive, "w:gz") as tar:
+                    for path, data in files.items():
+                        info = tarfile.TarInfo(root + "/" + path)
+                        info.size = len(data)
+                        info.mode = 0o755
+                        tar.addfile(info, io.BytesIO(data))
+                verify(archive, "1.2.3")
+
+            package()
+            package(app=pie, cli=executable)
+            for change in ({"app": image(62)}, {"cli": image(62)}, {"cli": image(abi=0)},
+                           {"app": b"truncated"}, {"man": False}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    package(**change)
+
+            for name, bad in (("shared", shared), ("header", pie[:64]), ("short load", executable[:-1])):
+                for role in ("app", "cli"):
+                    with self.subTest(name=name, role=role), self.assertRaises(ValueError):
+                        package(**{role: bad})
+
+            for field, offset, fmt, value in (
+                ("e_version", 20, "<I", 0), ("zero entry", 24, "<Q", 0),
+                ("entry in zero-fill", 24, "<Q", 0x10000 + len(executable)),
+                ("program table outside file", 32, "<Q", len(executable)),
+                ("bad program header size", 54, "<H", 8), ("no program headers", 56, "<H", 0),
+                ("non-executable load", 64 + 4, "<I", 4), ("bad load offset", 64 + 8, "<Q", 8),
+                ("filesz exceeds memsz", 64 + 40, "<Q", 1),
+            ):
+                broken = bytearray(executable)
+                struct.pack_into(fmt, broken, offset, value)
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    package(cli=broken)
+
+            package()
+            good = archive.read_bytes()
+            for tail in (b"", bytes(8)):
+                archive.write_bytes(good[:-8] + tail)
+                with self.subTest(gzip_tail=tail), self.assertRaises((EOFError, gzip.BadGzipFile)):
+                    verify(archive, "1.2.3")
 
     def test_packaging_runs_in_the_guest_for_both_architectures(self):
         for job, arch in (("freebsd-x86_64", "x86_64"),
