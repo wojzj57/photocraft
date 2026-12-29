@@ -825,7 +825,7 @@ FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_REVIEWE
 FORK_LOCAL_PLATFORMS = "./.github/workflows/fork-platforms.yml"
 # Reviewed whole-file LF digests of the two Fork YAML files. Fixed, never recomputed.
 REVIEWED_FORK_RELEASE_SHA256 = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
-REVIEWED_FORK_PLATFORMS_SHA256 = "44ba95f078adade410eafbe6b000b27a30693495d24106496118ee24f32c0857"
+REVIEWED_FORK_PLATFORMS_SHA256 = "14dd91f228ad1cac6f7e1c5cd40d38bfc12be8a285eb63aec31d95011afb0554"
 
 
 def app_workflows():
@@ -2847,6 +2847,48 @@ class FreeBSDGuestPackaging(unittest.TestCase):
     def setUp(self):
         self.wf = (ROOT / ".github/workflows/fork-platforms.yml").read_text(encoding="utf-8")
         self.tree = app_workflows()
+
+    def test_native_freebsd_release_profile_reaches_both_builds_and_preserves_failure(self):
+        import subprocess
+
+        # Exercise the VM's sh run block and the real nested bash package script.
+        # Fail before staging, once at the binaries and once at the CLI docs.
+        job = self.wf.split("\n  freebsd-x86_64:\n", 1)[1].split("\n  freebsd-aarch64:", 1)[0]
+        block = re.search(r"(?m)^          run: \|\n((?:            .*\n)+)", job)
+        self.assertIsNotNone(block)
+        run = textwrap.dedent(block.group(1))
+        other = re.sub(r"(?ms)^  freebsd-(?:x86_64|aarch64):\n.*?(?=^  \w|\Z)", "", self.wf)
+        self.assertNotIn("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", other)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "packaging/freebsd").mkdir(parents=True)
+            for name in ("packaging/env.sh", "packaging/freebsd/package.sh"):
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            tools = {
+                "uname": 'case "$1" in -s) echo FreeBSD ;; -m) echo amd64 ;; esac',
+                "rustc": 'test "$1" = --version',
+                "cargo": (
+                    'if [ "$1" = --version ]; then exit 0; fi\n'
+                    'printf "units=%s %s\\n" "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-unset}" "$*"\n'
+                    'case "$*" in *"$FAIL_AT"*) exit 101 ;; esac'
+                ),
+            }
+            for name, body in tools.items():
+                tool = root / name
+                tool.write_text("#!/bin/sh\nset -eu\n" + body + "\n", encoding="utf-8", newline="\n")
+                tool.chmod(0o755)
+            env = {k: os.environ[k] for k in ("HOME", "TEMP", "TMP", "TMPDIR") if k in os.environ}
+            env.update(PATH=str(root) + os.pathsep + os.environ["PATH"],
+                       PHOTOCRAFT_VERSION="1.2.3", PHOTOCRAFT_BUILD_SHA="a" * 40)
+            bins = "units=16 build --release --locked -p photocraft -p photocraft-cli --features heif --bins"
+            docs = "units=16 build --release --locked -p photocraft-cli --features heif --example man-and-completions"
+            for fail_at, expected in (("--bins", [bins]), ("--example", [bins, docs])):
+                with self.subTest(fail_at=fail_at):
+                    result = subprocess.run(["sh", "-s"], input=run, cwd=root, text=True, capture_output=True,
+                                            env=dict(env, FAIL_AT=fail_at), timeout=30)
+                    self.assertEqual(result.returncode, 101, result.stderr)
+                    self.assertEqual([s for s in result.stdout.splitlines() if s.startswith("units=")], expected)
 
     def test_aarch64_cross_job_rejects_host_binaries_and_missing_docs(self):
         import gzip

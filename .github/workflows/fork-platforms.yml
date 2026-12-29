@@ -444,7 +444,8 @@ jobs:
             command -v rustc >/dev/null 2>&1 || { echo "error: rustc is unavailable in the FreeBSD VM" >&2; exit 1; }
             cargo --version
             rustc --version
-            bash packaging/freebsd/package.sh
+            # Use the shared FreeBSD ThinLTO setting to limit peak link memory in this 12 GiB guest.
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 bash packaging/freebsd/package.sh
             found=
             for archive in dist/release/*-freebsd-*.tar.gz; do
               [ -f "$archive" ] || continue
