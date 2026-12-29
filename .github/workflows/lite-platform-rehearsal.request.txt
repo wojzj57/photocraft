@@ -3,4 +3,4 @@
 # subject line, requests one explicitly selected read-only platform build.
 # It is not a workflow, script, action, input or executable surface.
 request-identifier: lite-platform-rehearsal
-explicit-rehearsal-source: 40e810daa92425e093f12baefbf3a539436ffea6
+explicit-rehearsal-source: request-once-20261229
