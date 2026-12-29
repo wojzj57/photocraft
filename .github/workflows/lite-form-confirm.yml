@@ -1,0 +1,220 @@
+# Independent Actions confirmation form for Lite #26, r5 (NO RELEASE).
+# Candidate for the sole PR-15 author to integrate in the same PR.
+#
+# r5 fixes form-review/r4 §1's confirmed blocker: the r4 `evidence` job
+# wrote its bundle into its OWN RUNNER_TEMP and passed only `bundle_path`
+# to `verify`, which runs on ANOTHER runner (file disappears). Here the
+# read-only evidence collection and the verification are steps of the SAME
+# `confirm` job; data moves through that job's own explicit temp directory,
+# never through a cross-job absolute path or undeclared file copy.
+#
+# Only SHORT fields cross jobs: `needs.preview.outputs.*` (digests / ids /
+# sha). The confirm job re-reads and re-seals the SAME build R in its own
+# process and compares with the preview job's outputs.
+#
+# T0 preview mode: read-only display of the sealed checklist/confirmation
+# values before any confirmation exists. T1 confirm mode: a separate
+# dispatch with a NEW run id and real UTC. No form input may supply a
+# credibility declaration, a file path, or a history record set.
+#
+# No environment key, no secret, no write scope, no publish path. ZERO writes
+# outside GITHUB_STEP_SUMMARY / RUNNER_TEMP / GITHUB_OUTPUT.
+name: Lite batch confirmation form r6 (no release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: preview (read-only display) or confirm (explicit approval)
+        required: true
+        type: choice
+        options:
+          - preview
+          - confirm
+      build_run_id:
+        description: Trusted caller's ORIGINAL build run id (R), never this run
+        required: true
+        type: string
+      preview_digest:
+        description: H(preview) displayed by the read-only preview mode
+        required: false
+        type: string
+        default: ''
+      note:
+        description: Exact short note displayed by the read-only preview mode
+        required: false
+        type: string
+        default: ''
+      confirm_phrase:
+        description: Type the exact phrase shown in the run summary
+        required: false
+        type: string
+        default: ''
+      confirmation_id:
+        description: Fresh unique id for THIS confirmation (new each retry)
+        required: false
+        type: string
+        default: ''
+      known_draft_id:
+        description: Optional exact draft number to fill ONLY (never to create)
+        required: false
+        type: string
+        default: ''
+      known_missing:
+        description: Optional comma-separated missing names of THAT known draft
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: lite-form-confirm-r6-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # READ-ONLY: seal the reviewed checklist from the trusted ORIGINAL build R.
+  preview:
+    name: Seal reviewed checklist (read-only)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      ready: ${{ steps.seal.outputs.ready }}
+      preview_digest: ${{ steps.seal.outputs.preview_digest }}
+      note: ${{ steps.seal.outputs.note }}
+      build_run_id: ${{ steps.seal.outputs.build_run_id }}
+      evidence_digest: ${{ steps.seal.outputs.evidence_digest }}
+      receipt_digest: ${{ steps.seal.outputs.receipt_digest }}
+      source_sha: ${{ steps.seal.outputs.source_sha }}
+      tree_sha: ${{ steps.seal.outputs.tree_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: seal
+        name: Seal and display the independently reviewed preview
+        shell: bash
+        env:
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          MODE: ${{ inputs.mode }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_REPOSITORY_ID: ${{ github.repository_id }}
+          GH_RUN_ID: ${{ inputs.build_run_id }}
+          GH_RUN_ATTEMPT: 1
+          GH_ACTOR: ${{ github.actor }}
+          GH_ACTOR_ID: ${{ github.actor_id }}
+        run: |
+          set -euo pipefail
+          # The reviewed read-only caller produces originals.json/history.json
+          # in THIS job's explicit directory before any preview is shown.
+          mkdir -p "$RUNNER_TEMP/lite-form-originals"
+          python3 -I -S -B .github/actions/lite-form-probe/tests/read_originals.py \
+            --build-id "$BUILD_RUN_ID" --build-attempt 1 \
+            --dir "$RUNNER_TEMP/lite-form-originals" \
+            --output "$GITHUB_OUTPUT"
+          python3 -I -S -B .github/actions/lite-form-probe/tests/show_preview.py \
+            --build-id "$BUILD_RUN_ID" --build-attempt 1 \
+            --mode "$MODE" --originals-dir "$RUNNER_TEMP/lite-form-originals" \
+            --out "$RUNNER_TEMP/lite-form-preview.txt" \
+            --output "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/lite-form-preview.txt" >> "$GITHUB_STEP_SUMMARY"
+
+  # SAME job: independent read-only evidence collection -> local files ->
+  # verification. No cross-job file path, no artifact handoff, no service.
+  confirm:
+    name: Collect evidence and verify explicit confirmation (read-only)
+    needs: preview
+    if: inputs.mode == 'confirm' && needs.preview.outputs.ready == 'yes'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      approved: ${{ steps.verify.outputs.approved }}
+      verdict: ${{ steps.verify.outputs.verdict }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # STEP 1 (independent read-only caller): the reviewed GET adapters
+      # produce the source/originals and the structured history record set
+      # into THIS job's own explicit temp directory. If the reviewed caller
+      # interface is not wired, no source file exists -> hard refusal.
+      - id: evidence
+        name: Reviewed read-only caller produces source evidence
+        shell: bash
+        env:
+          SEALED_BUILD: ${{ needs.preview.outputs.build_run_id }}
+          SEALED_PREVIEW: ${{ needs.preview.outputs.preview_digest }}
+          GH_RUN: ${{ github.run_id }}
+          GH_ATTEMPT: ${{ github.run_attempt }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_REPOSITORY_ID: ${{ github.repository_id }}
+          GH_RUN_ID: ${{ needs.preview.outputs.build_run_id }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_ACTOR_ID: ${{ github.actor_id }}
+          GH_RUN_ATTEMPT: 1
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lite-form-evidence"
+          python3 -I -S -B .github/actions/lite-form-probe/tests/read_originals.py \
+            --build-id "$SEALED_BUILD" --build-attempt 1 \
+            --dir "$RUNNER_TEMP/lite-form-evidence" \
+            --output "$GITHUB_OUTPUT"
+      - id: verify
+        name: Cross-check evidence and verify the explicit confirmation
+        shell: bash
+        env:
+          SEALED_PREVIEW: ${{ needs.preview.outputs.preview_digest }}
+          SEALED_NOTE: ${{ needs.preview.outputs.note }}
+          SEALED_BUILD: ${{ needs.preview.outputs.build_run_id }}
+          EVIDENCE_DIR: ${{ steps.evidence.outputs.evidence_dir }}
+          PREVIEW: ${{ inputs.preview_digest }}
+          NOTE: ${{ inputs.note }}
+          PHRASE: ${{ inputs.confirm_phrase }}
+          CID: ${{ inputs.confirmation_id }}
+          KNOWN: ${{ inputs.known_draft_id }}
+          MISSING: ${{ inputs.known_missing }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_REPOSITORY_ID: ${{ github.repository_id }}
+          GH_WORKFLOW: ${{ github.workflow }}
+          GH_REF: ${{ github.ref }}
+          GH_RUN: ${{ github.run_id }}
+          GH_ATTEMPT: ${{ github.run_attempt }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_ACTOR_ID: ${{ github.actor_id }}
+          GH_EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lite-form-lease"
+          utc="$(date -u +%Y%m%dT%H%M%SZ)"
+          python3 -I -S -B .github/actions/lite-form-probe/tests/run_form.py \
+            --sealed-preview "$SEALED_PREVIEW" --sealed-note "$SEALED_NOTE" \
+            --build-id "$SEALED_BUILD" --evidence-dir "$EVIDENCE_DIR" \
+            --lease-dir "$RUNNER_TEMP/lite-form-lease" \
+            --repository "$GH_REPOSITORY" --repository-id "$GH_REPOSITORY_ID" \
+            --workflow "$GH_WORKFLOW" --ref "$GH_REF" \
+            --preview-digest "$PREVIEW" --note "$NOTE" --phrase "$PHRASE" \
+            --confirmation-id "$CID" --known-draft-id "$KNOWN" \
+            --known-missing "$MISSING" --run-id "$GH_RUN" \
+            --run-attempt "$GH_ATTEMPT" --actor "$GH_ACTOR" \
+            --actor-id "$GH_ACTOR_ID" --event-name "$GH_EVENT" \
+            --approved-at "$utc"
+          echo "approved=yes" >> "$GITHUB_OUTPUT"
+
+  # Downstream NO-WRITE rehearsal step: real needs + explicit positive if.
+  rehearsal:
+    name: No-release rehearsal step (zero writes)
+    needs: [preview, confirm]
+    if: inputs.mode == 'confirm' && needs.confirm.outputs.approved == 'yes'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Report the read-only decision
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "pc26-lite-form-v5 no-release rehearsal: verification passed" >> "$GITHUB_STEP_SUMMARY"
+          echo "No draft, asset, tag or release is created by this form." >> "$GITHUB_STEP_SUMMARY"

@@ -827,7 +827,7 @@ def build_snapshot(client, s, *, lite_outputs: dict, write_attempts: int = 1,
         rows = client.pages(f"{REPO}/actions/runs/{s.run_id}/attempts/{a}/jobs",
                             "attempt-jobs")
         for j in rows:
-            # WIRING-26 ¡ì2: REST has check_run_url, not job.check_run_id.
+            # WIRING-26 section 2: REST has check_run_url, not job.check_run_id.
             # Derive the check ID STRICTLY from the fixed repository's exact
             # HTTPS api.github.com path; a candidate-supplied check_run_id is
             # a conflict, never a fallback. Keep real runner evidence.
@@ -1302,7 +1302,8 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
                 pass
 
 
-def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
+def build_handles(client, snapshot, s, *, workdir: Path,
+                  task: fr.TaskContext = fr.COMPLETED_RUN_TASK) -> dict:
     """The ONE production inventory path: 29 disk handles, never 4 GB in RAM.
 
     Each carrier is downloaded once by immutable ID, verified by REST digest
@@ -1392,7 +1393,7 @@ def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
                             raise ApiRefuse("semantic member differs from its hash")
                         got[info.filename] = dest.read_bytes()
                 fr.verify_lite_report(s, got, snapshot["lite_outputs"], snapshot,
-                                      task=fr.COMPLETED_RUN_TASK,
+                                      task=task,
                                       declared_sizes=declared)
                 # Adopt publishable members by rename into the workdir, with
                 # exclusive-create ("x") destinations: no overwrite of a
@@ -2126,7 +2127,7 @@ class WriteTransport(ReadTransport):
                     or (a.get("digest") is not None
                         and a.get("digest") != "sha256:" + want["sha256"]):
                 raise ApiRefuse("upload response does not match the asset intent")
-            # WIRING-26 Â§4: a single asset is GET /releases/assets/{A}; the
+            # WIRING-26 section 4: a single asset is GET /releases/assets/{A}; the
             # /releases/{D}/assets/{A} shape is a real 404. Ownership of A by
             # D must first be proven from D's own fully paged asset list.
             owned = [x for x in self.read_client.pages(

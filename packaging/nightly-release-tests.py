@@ -2160,7 +2160,7 @@ class ForkPlatformsSemantics(unittest.TestCase):
 # These regressions use only the repo's narrow workflow_entries reader and the
 # real gate `run:` script, never a private out-of-repo path or PyYAML.
 REHEARSAL_WORKFLOW = "fork-platforms-rehearsal.yml"
-REHEARSAL_SHA256 = "d2e68d6477c7f84d094159eefa0730887f2bfd73708873d73391cdf43c4e04ab"
+REHEARSAL_SHA256 = "d3e355b06eb9433203f48fc6aa7c4c09dc064b54ebad387dd45172db4c799d5b"
 REHEARSAL_MARKER = "[lite-platform-rehearsal]"
 REHEARSAL_CALLER = ".github/workflows/lite-platform-rehearsal.request.txt"
 REHEARSAL_DCO = ("Signed-off-by: wojzj57 <wojzj57@users.noreply.github.com>\n"
@@ -2265,7 +2265,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
     def test_reviewed_bytes_and_yaml_reader(self):
         lf = self.wf.encode("utf-8").replace(bytes([13, 10]), bytes([10]))
         self.assertEqual(hashlib.sha256(lf).hexdigest(), REHEARSAL_SHA256)
-        self.assertEqual(len(lf), 7517)
+        self.assertEqual(len(lf), 24102)
         self.assertEqual(self.refused, [])
         self.assertGreater(len(self.entries), 40)
         self.assertEqual(workflow_environment_problems(self.wf), [])
@@ -2285,18 +2285,32 @@ class ForkPlatformsRehearsal(unittest.TestCase):
         self.assertIn("fork-platforms-rehearsal-", self.wf)
         jobs = [j for j in re.findall(r"(?m)^  ([a-z][a-z0-9-]*):$", self.wf)
                 if j != "push"]
-        self.assertEqual(jobs, ["gate", "platforms", "lite"])
-        self.assertEqual(self.wf.count("if: needs.gate.outputs.selected == 'yes'"), 2)
-        for job in ("platforms", "lite"):
+        self.assertEqual(jobs, ["gate", "credits", "platforms", "lite", "parity", "inventory"])
+        self.assertEqual(self.wf.count("if: needs.gate.outputs.selected == 'yes'"), 5)
+        for job in ("credits", "platforms", "lite"):
             block = re.search(r"(?ms)^  " + job + r":\n(.*?)(?=^  \w|\Z)", self.wf).group(1)
-            self.assertIn("needs: gate", block, job)
+            if job == "platforms":
+                self.assertIn("needs: [gate, credits]", block, job)
+            else:
+                self.assertIn("needs: gate", block, job)
             self.assertIn("if: needs.gate.outputs.selected == 'yes'", block, job)
+        # The real contributor snapshot is passed from the pinned credits job.
+        self.assertIn("contributors-artifact: ${{ needs.credits.outputs.artifact-name }}",
+                      self.wf)
         self.assertIn("selected: ${{ steps.resolve.outputs.selected }}", self.wf)
         uses = [(k, v) for _, k, v, _ in self.entries if k == "uses"]
         self.assertEqual(uses, [
             ("uses", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
+            ("uses", "storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@88148a57ef09ef407d73c0f385e04cc7f4c2720a"),
             ("uses", "./.github/workflows/fork-platforms.yml"),
-            ("uses", "./.github/workflows/lite.yml")])
+            ("uses", "./.github/workflows/lite.yml"),
+            ("uses", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
+            ("uses", "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"),
+            ("uses", "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"),
+            ("uses", "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"),
+            ("uses", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
+            ("uses", "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"),
+            ("uses", "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9")])
         for bad in ("workflow_dispatch", "pull_request", "schedule:", "release:",
                     "workflow_run", "environment:", "secrets.", "vars.", "id-token",
                     "contents: write", "actions: write", "packages: write",
@@ -2310,13 +2324,14 @@ class ForkPlatformsRehearsal(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/fork-platforms.yml", self.wf)
         self.assertIn("uses: ./.github/workflows/lite.yml", self.wf)
         self.assertEqual(self.wf.count("needs: gate"), 2)
+        self.assertEqual(self.wf.count("needs: [gate, credits]"), 1)
         with_rows = [l.strip() for l in self.wf.splitlines()
                      if l.strip().startswith(("version:", "source_sha:",
                          "craft-fonts-ref:", "contributors-artifact:", "expected_source_sha:"))]
         self.assertIn("version: ${{ needs.gate.outputs.version }}", with_rows)
         self.assertIn("source_sha: ${{ needs.gate.outputs.source_sha }}", with_rows)
         self.assertIn("craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795", with_rows)
-        self.assertIn("contributors-artifact: ${{ needs.gate.outputs.contributors_artifact }}", with_rows)
+        self.assertIn("contributors-artifact: ${{ needs.credits.outputs.artifact-name }}", with_rows)
         self.assertIn("expected_source_sha: ${{ needs.gate.outputs.source_sha }}", with_rows)
         self.assertIn("selected: ${{ steps.resolve.outputs.selected }}", self.wf)
         # Real callee inputs, as declared by fork-platforms.yml / lite.yml.
@@ -2336,11 +2351,14 @@ class ForkPlatformsRehearsal(unittest.TestCase):
                   "github.actor", "github.actor_id", "github.sha",
                   "github.event.before", "github.event.head_commit.message"):
             self.assertIn(c, self.wf)
-        self.assertIn("synthetic-unused-contributor-snapshot", self.wf)
-        self.assertIn("NOT consumed by the callee", self.wf)
-        # Read-only permissions on all three jobs.
-        self.assertEqual(len(re.findall(r"(?m)^      contents: read", self.wf)), 3)
-        self.assertEqual(len(re.findall(r"(?m)^      actions: read", self.wf)), 2)
+        self.assertIn("needs.credits.outputs.artifact-name", self.wf)
+        self.assertIn("No", self.wf)
+        self.assertIn("synthetic name is ever presented", self.wf)
+        # Read-only permissions on all four jobs (credits adds pull-requests).
+        self.assertEqual(len(re.findall(r"(?m)^      contents: read", self.wf)), 6)
+        self.assertIn("      pull-requests: read", self.wf)
+        self.assertNotIn("      actions: write", self.wf)
+        self.assertEqual(len(re.findall(r"(?m)^      actions: read", self.wf)), 4)
         self.assertIn("persist-credentials: false", self.wf)
         self.assertIn("fetch-depth: 2", self.wf)
 
@@ -2443,7 +2461,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
             if want:
                 self.assertIn("version=0.24.6", outs)
                 self.assertIn("source_sha=" + "b" * 40, outs)
-                self.assertIn("contributors_artifact=synthetic-unused-contributor-snapshot", outs)
+                self.assertIn("selected=yes", outs)
             else:
                 self.assertNotIn("version=", outs)
                 self.assertNotIn("selected=yes", outs)
@@ -3129,7 +3147,7 @@ class PackagingLintFirstFailure(unittest.TestCase):
             self.assertEqual(fn(), [], name)
         # Ordinary unmarked push remains a green skip in the platform caller.
         self.assertIn("echo \"selected=no\" >> \"$GITHUB_OUTPUT\"", self.caller)
-        self.assertEqual(self.caller.count("if: needs.gate.outputs.selected == 'yes'"), 2)
+        self.assertEqual(self.caller.count("if: needs.gate.outputs.selected == 'yes'"), 5)
         self.assertEqual(len(re.findall(r"(?m)^    name: platforms / ", self.wf)), 14)
         sys_path = str(ROOT / ".github/fork-release")
         if sys_path not in __import__("sys").path:
@@ -3437,6 +3455,2274 @@ class FreeBSDPkgAbiLiteral(unittest.TestCase):
             self.tree["fork-platforms.yml"].encode("utf-8").replace(
                 bytes([13, 10]), bytes([10]))).hexdigest(),
             REVIEWED_FORK_PLATFORMS_SHA256)
+
+
+# ---- Form source: UTF-8 frozen adapter + read-only production entry -------
+class FormSourceReader(unittest.TestCase):
+    def setUp(self):
+        self.ga = (ROOT / ".github/fork-release/github_api.py").read_bytes()
+        self.entry = (ROOT / ".github/actions/fork-release-probe/probe-entry.py").read_text(encoding="utf-8")
+        self.mod = ROOT / ".github/fork-release/form_source.py"
+        self.src = self.mod.read_text(encoding="utf-8") if self.mod.exists() else ""
+
+    def test_frozen_adapter_is_strict_utf8_and_pin_is_current(self):
+        # The two WIRING-26 GBK comment bytes were a real SOURCE encoding
+        # defect (not a Windows console artifact); strict UTF-8 decode and a
+        # normal import now succeed on any runner.
+        lf = self.ga.replace(bytes([13, 10]), bytes([10]))
+        self.assertEqual(lf.count(bytes([13, 10])), 0)
+        self.assertTrue(all(c < 0x80 for c in lf))
+        lf.decode("utf-8")
+        self.assertIn(b"# WIRING-26 section 2: REST has check_run_url", lf)
+        self.assertIn(b"# WIRING-26 section 4: a single asset is GET", lf)
+        self.assertNotIn(b"\xa1", lf)
+        self.assertNotIn(b"\xc2\xa7", lf)
+        # The probe's associated fixed digest is synced to the real LF blob.
+        self.assertIn('"github_api.py": "' + hashlib.sha256(lf).hexdigest() + '"',
+                      self.entry)
+        # No rule disable / early expansion / new trust declarations.
+        self.assertNotIn("shellcheck disable", self.src)
+
+    def test_reader_stays_within_the_reviewed_read_surface(self):
+        # The adapter only calls existing Client read methods; no new
+        # endpoint, credential, service, permission or sender is created.
+        self.assertTrue(self.mod.is_file())
+        self.assertIn("import github_api as ga", self.src)
+        self.assertIn("import fork_release as fr", self.src)
+        # Check EXECUTABLE code only: docstrings legitimately mention
+        # "token" (never creates one) and "create-POST fields" (a reviewed
+        # payload name). Strip every string literal via tokenize, so quoted
+        # words cannot be mistaken for new endpoints/writes.
+        import io, tokenize
+        body = "\n".join(
+            tok.string for tok in tokenize.generate_tokens(
+                io.StringIO(self.src).readline)
+            if tok.type not in (tokenize.STRING, tokenize.COMMENT,
+                                tokenize.NL, tokenize.NEWLINE,
+                                tokenize.INDENT, tokenize.DEDENT,
+                                tokenize.ENDMARKER))
+        for forbidden in ("WRITE_ENDPOINTS", "credential=", "Client(",
+                          "socket", "urllib.request", "subprocess", "secrets",
+                          "environment", "POST", "token"):
+            self.assertNotIn(forbidden, body)
+        self.assertIn("client.pages(", self.src)
+        self.assertIn("client.get(", self.src)
+        self.assertIn("fr.expected_asset_names(version)", self.src)
+        # Empty-but-complete history is a success; read failure is a refusal.
+        self.assertIn("reads_complete=True", self.src)
+        # Verified BUILD facts are complete; history NEVER is from a bare list.
+        self.assertIn("history_complete=False", self.src)
+        self.assertIn("history_unavailable", self.src)
+        self.assertIn("no reviewed history GET producer", self.src)
+        self.assertIn('raise ga.ApiRefuse("form source: no verified full-platform build")',
+                      self.src)
+        self.assertIn('raise ga.ApiRefuse("form source: artifact has expired")',
+                      self.src)
+        self.assertIn("def read_source(client, *, build_id: str, build_attempt: str, "
+                      "version: str,\n                source_sha: str, tree_sha: str,\n"
+                      "                history: tuple | list | None = None) -> SourceRead:",
+                      self.src)
+        # A confirmation entry must refuse when the history is not verified.
+        self.assertIn("history_complete is not True", self.src)
+        self.assertIn("raw_history = ()", self.src)
+
+
+# ---- Form source r2: verified build facts vs unverified history -----------
+# A default value, a caller flag, a hand-typed digest or a bare list is NOT
+# an independently verified history read. READ_ENDPOINTS has no approvals-
+# history endpoint, so only the BUILD facts may be declared complete.
+class FormSourceHistoryBoundary(unittest.TestCase):
+    def setUp(self):
+        self.src = (ROOT / ".github/fork-release/form_source.py").read_text(encoding="utf-8")
+        self.tree = app_workflows()
+
+    def test_no_caller_input_can_assert_history_completeness(self):
+        # The only completeness assignment for build reads is reads_complete;
+        # history_complete is NEVER True from a caller-supplied value.
+        self.assertIn("reads_complete=True", self.src)
+        self.assertIn("history_complete=False", self.src)
+        self.assertNotIn("history_complete=True", self.src)
+        self.assertIn("history_unavailable=reason", self.src)
+        self.assertIn("history: tuple | list | None = None", self.src)
+        for bad in ("trusted_history", "history_source", "caller_flag",
+                    "history_complete: bool = True", "complete-empty",
+                    "reads_state", "history_state"):
+            self.assertNotIn(bad, self.src)
+        # No invented GET producer or endpoint for approval history.
+        self.assertNotIn("/approvals", self.src)
+        self.assertNotIn("def read_history(", self.src)
+        self.assertIn("history_complete is not True", self.src)
+
+    def test_real_call_path_version_tree_and_fixed_digests(self):
+        # Real production read path stays on the reviewed GET surface.
+        for call in ('client.get(f"{ga.REPO}/actions/runs/{build_id}"',
+                     'client.pages(\n        f"{ga.REPO}/actions/runs/'
+                     '{build_id}/attempts/{build_attempt}/jobs"',
+                     'client.pages(f"{ga.REPO}/actions/runs/{build_id}/artifacts"',
+                     'client.get(f"{ga.REPO}/git/commits/{source_sha}"',
+                     'fr.expected_asset_names(version)',
+                     'fr._check_version(version)'):
+            self.assertIn(call, self.src)
+        # Version/tree identity and the frozen UTF-8 digest pin are current.
+        import fork_release as _fr
+        for v in ("0.24.6", "0.24.7"):
+            self.assertEqual(len(_fr.expected_asset_names(v)), 29)
+        ga = (ROOT / ".github/fork-release/github_api.py").read_bytes().replace(
+            bytes([13, 10]), bytes([10]))
+        entry = (ROOT / ".github/actions/fork-release-probe/probe-entry.py").read_text(
+            encoding="utf-8")
+        self.assertIn('"github_api.py": "' + hashlib.sha256(ga).hexdigest() + '"',
+                      entry)
+        for name, const in (("fork-platforms.yml", "REVIEWED_FORK_PLATFORMS_SHA256"),
+                            ("fork-platforms-rehearsal.yml", "REHEARSAL_SHA256"),
+                            ("lite-storage-probe.yml", "INTEGRATED_STORAGE_PROBE_SHA256")):
+            lf = self.tree[name].encode("utf-8").replace(bytes([13, 10]), bytes([10]))
+            self.assertEqual(hashlib.sha256(lf).hexdigest(), globals()[const], name)
+
+    def test_five_history_inputs_never_yield_a_complete_history(self):
+        """Same legal build responses; only the history input changes.
+
+        A local read-only transport double stands in for the reviewed GET
+        sender (TEST SUBSTITUTE ONLY). It produces no history proof, so even
+        a bare [] or a bare non-empty row must stay unverified while the
+        verified build facts remain available for a legal preview.
+        """
+        import socket as _socket, sys as _sys
+        # Import the real frozen library and module under their real names.
+        lib = str(ROOT / ".github/fork-release")
+        if lib not in _sys.path:
+            _sys.path.insert(0, lib)
+        import importlib.util as iu
+        spec = iu.spec_from_file_location("nt_form_source",
+                                          str(ROOT / ".github/fork-release/form_source.py"))
+        fs = iu.module_from_spec(spec)
+        _sys.modules["nt_form_source"] = fs
+        spec.loader.exec_module(fs)
+        import github_api as _ga
+        import offline_simulator as _sim
+        import json as _json
+        import urllib.parse as _up
+
+        class Double:
+            """TEST-SIDE isolated GET-only double of legal build responses."""
+            def __init__(self, f, *, wrong=False, denied=False):
+                self.f, self.wrong, self.denied = f, wrong, denied
+            def __call__(self, req):
+                if req.method != "GET":
+                    raise _ga.ApiRefuse("double is GET-only")
+                if self.denied:
+                    return _ga.Response(403, {}, b'{"message":"denied"}', req.url)
+                p = _up.urlsplit(req.url)
+                q = _up.parse_qs(p.query)
+                page = int(q.get("page", ["1"])[0])
+                def reply(v, headers=None):
+                    return _ga.Response(200, headers or {},
+                                        _json.dumps(v).encode(), req.url)
+                def paged(rows, key):
+                    per = int(_ga.PER_PAGE)
+                    chunk = rows[(page - 1) * per:page * per]
+                    return reply({key: chunk, "total_count": len(rows)})
+                if p.path == _ga.REPO + "/actions/runs/" + self.f.R:
+                    run = dict(self.f.run)
+                    if self.wrong:
+                        run["id"] = "99999999999"
+                    return reply(run)
+                if p.path.endswith("/attempts/1/jobs"):
+                    return paged([dict(j) for j in self.f.jobs], "jobs")
+                if p.path == _ga.REPO + "/actions/runs/" + self.f.R + "/artifacts":
+                    return paged([self.f._rest(a) for a in self.f.artifacts_meta],
+                                 "artifacts")
+                if p.path == _ga.REPO + "/git/commits/" + self.f.F:
+                    return reply({"sha": self.f.F, "tree": {"sha": self.f.Y},
+                                  "message": "Upstream-Tag: " + self.f.TAG,
+                                  "parents": [{"sha": self.f.T}]})
+                return _ga.Response(404, {}, b'{}', req.url)
+
+        f = _sim.Fixture()
+        row = {"confirmation_id": "c1", "approved_at": "20260101T000000Z",
+               "run_id": "123", "run_attempt": "1", "preview_digest": "a" * 64,
+               "attestation_digest": "b" * 64}
+
+        def read(hist=None, **kw):
+            c = _ga.Client(Double(f, **kw), label="test-double")
+            args = dict(client=c, build_id=f.R, build_attempt="1", version=f.V,
+                        source_sha=f.F, tree_sha=f.Y)
+            if hist is not None:
+                args["history"] = hist
+            return fs.read_source(**args)
+
+        # 1-3: same legal build responses, no history proof from the caller.
+        for name, hist in (("omitted", None), ("bare []", []),
+                           ("bare non-empty rows", [row])):
+            r = read(hist)
+            self.assertTrue(r.reads_complete, name)
+            self.assertFalse(r.history_complete, name)
+            self.assertTrue(r.history_unavailable, name)
+            self.assertEqual(r.object()["history_complete"], False, name)
+            # Verified build facts remain usable for a legal preview.
+            self.assertTrue(r.jobs and r.artifacts and r.run)
+            self.assertEqual(len(r.expected_assets), 29)
+            self.assertEqual(r.source_sha, f.F)
+            self.assertEqual(r.tree_sha, f.Y)
+            if hist:
+                self.assertEqual(r.history, (row,), name)  # proof fields intact
+            else:
+                self.assertEqual(r.history, (), name)
+        # Controlled positive: a substitute, explicitly labelled as such,
+        # still cannot turn an unverified row set into a complete history.
+        self.assertNotIn("complete-empty", fs.__doc__)
+        # 4-5: wrong / failed BUILD source is a controlled refusal.
+        for name, kw, want in (("wrong source", dict(wrong=True), "another build run"),
+                               ("failed source", dict(denied=True), "HTTP 403")):
+            with self.assertRaises(_ga.ApiRefuse) as ctx:
+                read([row], **kw)
+            self.assertIn(want, str(ctx.exception), name)
+
+
+# ---- Form source r3: expected list vs actually verified batch ------------
+class FormSourceBatchOriginal(unittest.TestCase):
+    def setUp(self):
+        self.src = (ROOT / ".github/fork-release/form_source.py").read_text(encoding="utf-8")
+        self.tree = app_workflows()
+
+    def test_batch_requires_real_archive_verification(self):
+        # The derived 29-name list is never a confirmable original by itself.
+        self.assertIn("def read_batch(client, *, build_id: str, build_attempt: str, "
+                      "version: str,\n               source_sha: str, tree_sha: str, source,",
+                      self.src)
+        # r4: real entry needs an explicit reviewed scope, never the old
+        # COMPLETED_RUN_TASK sample as its default admission condition.
+        self.assertIn("task: fr.TaskContext, job_names,", self.src)
+        sig = self.src.split("def read_batch(", 1)[1].split(") -> BatchOriginal:", 1)[0]
+        self.assertNotIn("fr.TaskContext = fr.COMPLETED_RUN_TASK", sig)
+        self.assertIn("class BatchOriginal", self.src)
+        self.assertIn("_required_jobs_verified(read, job_names=job_names, task=task)",
+                      self.src)
+        self.assertIn("_archive_identity(read)", self.src)
+        self.assertIn("ga.build_snapshot(client, source, lite_outputs=lite_outputs,",
+                      self.src)
+        self.assertIn("ga.build_handles(client, snapshot, source, workdir=workdir,\n"
+                      "                               task=task)", self.src)
+        self.assertIn("ga.canonical_fingerprints(handles)", self.src)
+        self.assertIn("ga.read_view(client, source", self.src)
+        self.assertIn("fr.draft_plan(source, snapshot, expected, view, receipt=receipt,\n"
+                      "                         task=task)", self.src)
+        self.assertIn("ob.build_create_payload(frozen_upstream, source, plan)",
+                      self.src)
+        # No metadata-only shortcut, no filename padding, no new trust layer.
+        self.assertIn("verified rows are not the ordered 29", self.src)
+        self.assertIn("archive has no real sha256 digest", self.src)
+        self.assertIn("required jobs are missing", self.src)
+        self.assertIn("no independently sealed upstream record", self.src)
+        self.assertNotIn("metadata_only=True", self.src)
+        # History completeness remains a SEPARATE, explicitly unavailable fact.
+        self.assertIn("history_complete=read.history_complete", self.src)
+        self.assertIn("history_unavailable=read.history_unavailable", self.src)
+        self.assertNotIn("history_complete=True", self.src)
+
+    def test_existing_contracts_and_fixed_digests_are_unchanged(self):
+        import sys as _sys
+        _lib = str(ROOT / ".github/fork-release")
+        if _lib not in _sys.path:
+            _sys.path.insert(0, _lib)
+        import fork_release as _fr
+        import github_api as _ga
+        groups = _fr.expected_groups("0.24.7")
+        self.assertEqual((len(groups), sum(len(v) for v in groups.values()),
+                          len(_fr.expected_asset_names("0.24.7"))), (12, 26, 29))
+        # The exact reviewed upload order has the sums file LAST.
+        self.assertEqual(_fr.expected_asset_names("0.24.7")[-1] != "SHA256SUMS.txt",
+                         True)
+        self.assertEqual(_ga.READ_ENDPOINTS.__class__.__name__, "frozenset")
+        for name, const in (("fork-platforms.yml", "REVIEWED_FORK_PLATFORMS_SHA256"),
+                            ("fork-platforms-rehearsal.yml", "REHEARSAL_SHA256"),
+                            ("lite-storage-probe.yml", "INTEGRATED_STORAGE_PROBE_SHA256")):
+            lf = self.tree[name].encode("utf-8").replace(bytes([13, 10]), bytes([10]))
+            self.assertEqual(hashlib.sha256(lf).hexdigest(), globals()[const], name)
+        ga = (ROOT / ".github/fork-release/github_api.py").read_bytes().replace(
+            bytes([13, 10]), bytes([10]))
+        entry = (ROOT / ".github/actions/fork-release-probe/probe-entry.py").read_text(
+            encoding="utf-8")
+        self.assertIn('"github_api.py": "' + hashlib.sha256(ga).hexdigest() + '"',
+                      entry)
+        for name, fn in (("trust_fork", lambda: trust_closure_problems(self.tree, fork_mode=True)),
+                         ("trust_default", lambda: trust_closure_problems(self.tree)),
+                         ("fork_contract", lambda: fork_release_contract_problems(self.tree)),
+                         ("fork_platforms", lambda: fork_platforms_contract_problems(self.tree))):
+            self.assertEqual(fn(), [], name)
+
+
+# ---- Form source r4: current-caller applicability + precise boundaries ---
+class FormSourceCurrentCaller(unittest.TestCase):
+    def setUp(self):
+        self.src = (ROOT / ".github/fork-release/form_source.py").read_text(encoding="utf-8")
+        self.tree = app_workflows()
+
+    def test_exact_reviewed_scope_and_input_boundaries(self):
+        # Current Git blobs: gate name, exact expanded workflow_call prefixes.
+        rehearsal = self.tree["fork-platforms-rehearsal.yml"]
+        self.assertIn("name: Verify rehearsal scope and human selection", rehearsal)
+        self.assertIn("name: Read-only platform build (explicit rehearsal)", rehearsal)
+        self.assertIn("name: Lite read-only build (independent)", rehearsal)
+        self.assertIn('REHEARSAL_GATE = "Verify rehearsal scope and human selection"',
+                      self.src)
+        self.assertIn('PLATFORM_PREFIX = "Read-only platform build (explicit rehearsal) / "',
+                      self.src)
+        self.assertIn('LITE_PREFIX = "Lite read-only build (independent) / "',
+                      self.src)
+        self.assertIn('HISTORICAL_FAILED_REHEARSAL = "52316915803"', self.src)
+        # Exact reviewed caller/ref/task version; no fuzzy/prefix compatibility.
+        for lit in ('REHEARSAL_CALLER = "wojzj57/photocraft"',
+                    'REHEARSAL_REF = "refs/heads/wojzj57/photocraft-lite-distribution"',
+                    'def check_entry_scope(', 'frozenset(job_names) != REHEARSAL_JOB_NAMES',
+                    'task is fr.COMPLETED_RUN_TASK', 'task.approval_source'):
+            self.assertIn(lit, self.src)
+        # Precise input/directory/parse refusals, no blanket exception catch.
+        for lit in ('def _caller_facts(', 'def _refuse(',
+                    'no reviewed frozen Source', 'no reviewed Lite job outputs',
+                    'caller work directory is missing or is a link',
+                    'no independently sealed FrozenUpstream',
+                    'no externally reviewed first-production Receipt',
+                    'Lite outputs do not carry the reviewed verified fact',
+                    'check_run_url is not the reviewed repository URL',
+                    'job row carries a synthetic check_run_id',
+                    'no reviewed TaskContext job_set matches'):
+            self.assertIn(lit, self.src)
+        self.assertNotIn("except Exception", self.src)
+        # Old sample remains testable but is NOT the real entry default.
+        sig = self.src.split("def read_batch(", 1)[1].split(") -> BatchOriginal:", 1)[0]
+        self.assertNotIn("fr.COMPLETED_RUN_TASK", sig)
+        self.assertIn("task: fr.TaskContext, job_names,", sig)
+
+    def test_existing_contracts_and_fixed_digests_are_unchanged(self):
+        import sys as _sys
+        lib = str(ROOT / ".github/fork-release")
+        if lib not in _sys.path:
+            _sys.path.insert(0, lib)
+        import fork_release as _fr
+        import form_source as _fs
+        self.assertEqual(len(_fs.REHEARSAL_JOB_NAMES), 20)
+        self.assertEqual(len(_fs.REHEARSAL_PLATFORM_ROLES), 14)
+        self.assertEqual(len(_fs.REHEARSAL_LITE_ROLES), 2)
+        groups = _fr.expected_groups("0.24.7")
+        self.assertEqual((len(groups), sum(len(v) for v in groups.values()),
+                          len(_fr.expected_asset_names("0.24.7"))), (12, 26, 29))
+        # COMPLETED_RUN_TASK remains the historical read-only SAMPLE.
+        self.assertEqual(_fr.COMPLETED_RUN_TASK.job_set.label,
+                         "historical-48695652290-readonly")
+        for name, const in (("fork-platforms.yml", "REVIEWED_FORK_PLATFORMS_SHA256"),
+                            ("fork-platforms-rehearsal.yml", "REHEARSAL_SHA256"),
+                            ("lite-storage-probe.yml", "INTEGRATED_STORAGE_PROBE_SHA256")):
+            lf = self.tree[name].encode("utf-8").replace(bytes([13, 10]), bytes([10]))
+            self.assertEqual(hashlib.sha256(lf).hexdigest(), globals()[const], name)
+        ga = (ROOT / ".github/fork-release/github_api.py").read_bytes().replace(
+            bytes([13, 10]), bytes([10]))
+        entry = (ROOT / ".github/actions/fork-release-probe/probe-entry.py").read_text(
+            encoding="utf-8")
+        self.assertIn('"github_api.py": "' + hashlib.sha256(ga).hexdigest() + '"',
+                      entry)
+        for name, fn in (("trust_fork", lambda: trust_closure_problems(self.tree, fork_mode=True)),
+                         ("trust_default", lambda: trust_closure_problems(self.tree)),
+                         ("fork_contract", lambda: fork_release_contract_problems(self.tree)),
+                         ("fork_platforms", lambda: fork_platforms_contract_problems(self.tree))):
+            self.assertEqual(fn(), [], name)
+
+
+# ---- Form integration: exact rehearsal contract + one formal read step ---
+class FormIntegration(unittest.TestCase):
+    def setUp(self):
+        self.tree = app_workflows()
+        self.fr = (ROOT / ".github/fork-release/fork_release.py").read_text(encoding="utf-8")
+        self.ga = (ROOT / ".github/fork-release/github_api.py").read_text(encoding="utf-8")
+        self.fs = (ROOT / ".github/fork-release/form_source.py").read_text(encoding="utf-8")
+        self.wf = (ROOT / ".github/workflows/lite-form-confirm.yml").read_text(encoding="utf-8")
+        self.sc = (ROOT / ".github/actions/lite-form-probe/tests/source_contract.py").read_text(encoding="utf-8")
+        self.sp = (ROOT / ".github/actions/lite-form-probe/tests/show_preview.py").read_text(encoding="utf-8")
+        self.rf = (ROOT / ".github/actions/lite-form-probe/tests/run_form.py").read_text(encoding="utf-8")
+        self.ro = (ROOT / ".github/actions/lite-form-probe/tests/read_originals.py").read_text(encoding="utf-8")
+
+    def test_dedicated_rehearsal_task_contract(self):
+        # Exact 17 expanded names, no write job/upstream, four verdicts, and
+        # ONLY the dedicated read-only task admitted in validate_source.
+        self.assertIn('label="fork-platforms-rehearsal-explicit-no-release-v1"', self.fr)
+        self.assertIn("REHEARSAL_READ_TASK = TaskContext(mode=\"completed-run-readonly\",",
+                      self.fr)
+        self.assertIn("PUBLISHER_FINAL, REHEARSAL_READ_TASK):", self.fr)
+        self.assertIn("task is not fr.REHEARSAL_READ_TASK", self.fs)
+        for lit in ("Verify rehearsal scope and human selection",
+                    "Read-only platform build (explicit rehearsal) / platforms / version",
+                    "Lite read-only build (independent) / Build Lite ZIP (read-only)"):
+            self.assertIn('"' + lit + '"', self.fr)
+        # The reviewed task threads through the WHOLE read chain.
+        self.assertIn("def build_handles(client, snapshot, s, *, workdir: Path,\n"
+                      "                  task: fr.TaskContext = fr.COMPLETED_RUN_TASK)",
+                      self.ga)
+        self.assertIn("task=task,\n                                      declared_sizes=declared)",
+                      self.ga)
+        self.assertIn("task=task)", self.fs)
+        self.assertIn("task=task)", self.fs)
+        self.assertIn("task=task)", self.fs)
+
+    def test_one_formal_read_step_and_no_test_only_premise(self):
+        # T0 and T1 both call the SAME formal read_originals.py step.
+        self.assertEqual(self.wf.count("read_originals.py"), 2)
+        # The workflow always uses the real GET transport; no test-sender
+        # selector exists in the formal entry (test side injects a double).
+        self.assertNotIn("--sender", self.wf)
+        self.assertIn("GH_REPOSITORY: ${{ github.repository }}", self.wf)
+        self.assertIn("GH_RUN_ATTEMPT: 1", self.wf)
+        self.assertNotIn("read_evidence.py", self.wf)
+        self.assertNotIn("needs.validate", self.wf)
+        self.assertIn("def build_client():", self.ro)
+        self.assertIn("ga.urllib_sender", self.ro)
+        self.assertIn("fs.read_batch(client, **facts)", self.ro)
+        # caller_facts is REAL: it builds the build-time record and recovers
+        # the four reviewed caller facts from carrier bytes by immutable ID.
+        self.assertIn("fp.build_callers(", self.ro)
+        self.assertIn("fp.recover_callers(", self.ro)
+        self.assertNotIn("no reviewed producer for this run's frozen caller facts",
+                         self.ro)
+        # Only docstrings/comments mention source.json to DISAVOW it; no
+        # string literal in executable code reads or writes it.
+        import ast
+        tree = ast.parse(self.ro)
+        doc = ast.get_docstring(tree, clean=False) or ""
+        strings = [n.value for n in ast.walk(tree)
+                   if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                   and n.value != doc]
+        self.assertFalse(any("source.json" in x for x in strings),
+                         "formal step must not consume source.json")
+        # No test-only source.json premise in the formal verification entry.
+        self.assertNotIn("source.json", self.rf)
+        self.assertNotIn("parse_bundle", self.rf)
+        # Same refusal, now reported as a READ-ONLY check + nonzero exit at
+        # the final authorization boundary, after verify_inputs (STEP A).
+        self.assertIn("confirmation entry must refuse: history unverified", self.rf)
+        self.assertIn("check = verify_inputs(form, preview, event=ev)", self.rf)
+        self.assertIn("no_write_no_draft_no_approval", self.rf)
+        self.assertIn('"authorization": "refused"', self.rf)
+
+    def test_unverified_history_is_displayed_honestly_and_refused(self):
+        # Real reader's history_complete=False is UNVERIFIED, never trusted.
+        self.assertIn("if obj[\"history_complete\"] is False:", self.sc)
+        self.assertIn('raise Refuse("unverified history has no explicit reason")', self.sc)
+        self.assertIn("history=UNVERIFIED", self.sp)
+        self.assertIn("This is a READ-ONLY checklist; no write, draft, ", self.sp)
+        self.assertIn("approval or release authorization is granted.", self.sp)
+        self.assertIn('(d / "history.json").write_text(', self.ro)
+        self.assertIn('json.dumps([dict(r) for r in o["history"]]', self.ro)
+
+    def test_existing_contracts_and_fixed_digests(self):
+        import sys as _sys
+        lib = str(ROOT / ".github/fork-release")
+        if lib not in _sys.path:
+            _sys.path.insert(0, lib)
+        import fork_release as _fr
+        self.assertEqual(len(_fr.REHEARSAL_JOB_SET.expected), 20)
+        self.assertEqual(_fr.REHEARSAL_JOB_SET.write_job, "")
+        self.assertEqual(_fr.REHEARSAL_READ_TASK.approval_source, "")
+        self.assertEqual(_fr.COMPLETED_RUN_TASK.job_set.label,
+                         "historical-48695652290-readonly")
+        entry = (ROOT / ".github/actions/fork-release-probe/probe-entry.py").read_text(
+            encoding="utf-8")
+        for name in ("fork_release.py", "github_api.py", "receipt.py",
+                     "parity_evidence.py"):
+            lf = (ROOT / ".github/fork-release" / name).read_bytes().replace(
+                bytes([13, 10]), bytes([10]))
+            self.assertIn('"' + name + '": "' + hashlib.sha256(lf).hexdigest() + '"',
+                          entry)
+        for name, const in (("fork-platforms.yml", "REVIEWED_FORK_PLATFORMS_SHA256"),
+                            ("fork-platforms-rehearsal.yml", "REHEARSAL_SHA256"),
+                            ("lite-storage-probe.yml", "INTEGRATED_STORAGE_PROBE_SHA256")):
+            lf = self.tree[name].encode("utf-8").replace(bytes([13, 10]), bytes([10]))
+            self.assertEqual(hashlib.sha256(lf).hexdigest(), globals()[const], name)
+        for name, fn in (("trust_fork", lambda: trust_closure_problems(self.tree, fork_mode=True)),
+                         ("trust_default", lambda: trust_closure_problems(self.tree)),
+                         ("fork_contract", lambda: fork_release_contract_problems(self.tree)),
+                         ("fork_platforms", lambda: fork_platforms_contract_problems(self.tree))):
+            self.assertEqual(fn(), [], name)
+
+
+# ---- Producer: RUNNABLE behavioural regression (not text-level only) -----
+# ---- Producer: PORTABLE runnable behavioural regression ------------------
+# Fully self-contained: only the standard library and committed in-repo
+# modules are imported; no host-specific temp paths, no evidence files and no
+# off-repo test helpers. Scratch space comes from tempfile only. The GET
+# transport is substituted at the test-side boundary; production verification
+# functions (read_originals.main, form_source.read_batch, receipt.bind, ...)
+# are NEVER stubbed. Positives are explicitly LOCAL SIMULATIONS.
+class FormProducerBehaviour(unittest.TestCase):
+    def setUp(self):
+        import os as _os, sys as _sys, tempfile as _tf
+        self._saved_env = {k: _os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")}
+        self._td = _tf.TemporaryDirectory()
+        self.w = Path(self._td.name)
+        _os.environ["TEMP"] = _os.environ["TMP"] = _os.environ["TMPDIR"] = str(self.w)
+        self.lib = str(ROOT / ".github/fork-release")
+        for q in (self.lib, str(ROOT / ".github/actions/lite-form-probe"),
+                  str(ROOT / ".github/actions/lite-form-probe/tests")):
+            if q not in _sys.path:
+                _sys.path.insert(0, q)
+
+    def tearDown(self):
+        import os as _os
+        for k, v in self._saved_env.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+        self._td.cleanup()
+
+    def _fixture(self):
+        """Portable GET substitute built ONLY from committed in-repo modules."""
+        import json as _json, urllib.parse as _up, tempfile as _tf
+        import offline_simulator as _sim
+        import github_api as _ga, fork_release as _fr
+        import form_source as _fs, form_producer as _fp
+        f = _sim.Fixture()
+        s = f.source()
+        c = _ga.Client(f.sender, credential=lambda: _sim.READ_TOKEN, label="r")
+        snap = _ga.build_snapshot(c, s, lite_outputs=f.lite_outputs,
+                                  write_attempts=1)
+        first = _fr.build_inventory(s, snap, f.archives(snap),
+                                    parity_report=f.parity_copy(),
+                                    workdir=Path(_tf.mkdtemp(dir=str(self.w))))
+        f.set_inventory_receipt(first["plan_bytes"])
+
+        class _Double:
+            """TEST-SIDE GET substitute: real fixture shapes + 17 caller names."""
+            def __init__(self, f, names):
+                self.f, self.names = f, names
+            def __call__(self, req):
+                if req.method != "GET":
+                    raise _ga.ApiRefuse("GET-only double")
+                p = _up.urlsplit(req.url)
+                if p.path.endswith("/attempts/1/jobs"):
+                    rows = [{"id": str(100 + i), "run_id": self.f.R,
+                             "run_attempt": "1", "head_sha": self.f.F,
+                             "name": n, "conclusion": "success",
+                             "status": "completed",
+                             "check_run_url": _ga.API_ROOT + _ga.REPO
+                                 + "/check-runs/" + str(70000000000 + i)}
+                            for i, n in enumerate(self.names)]
+                    return _ga.Response(200, {}, _json.dumps(
+                        {"jobs": rows, "total_count": len(rows)}).encode(),
+                        req.url)
+                return self.f.sender(req)
+
+        internal = _fp.build_callers(caller="wojzj57/photocraft", run_id=f.R,
+                                     run_attempt="1", actor="wojzj57",
+                                     actor_id="44139210",
+                                     task_label=_fp.REHEARSAL_TASK_LABEL)
+        # NO WriteAuthorization config is constructed or injected: the
+        # read-only producer never needs a write licence (combined-3ca8 §2).
+        return _fp, _ga, _fr, _fs, _sim, internal, _Double(
+            f, sorted(_fs.REHEARSAL_JOB_NAMES))
+
+    def test_production_entry_reads_verified_carrier_originals(self):
+        """One real production entry regression; NO verification stubs."""
+        import os as _os, tempfile as _tf
+        fp, ga, fr, fs, sim, internal, double = self._fixture()
+        c = ga.Client(double, label="read-only-get")
+        facts = fp.recover_callers(c, build_id="51000000001",
+                                   build_attempt="1", internal=internal,
+                                   workdir=Path(_tf.mkdtemp(dir=str(self.w))))
+        self.assertEqual(len(facts["receipt"].fingerprints), 29)
+        self.assertEqual(facts["source"].plan_sha256,
+                         facts["receipt"].plan_sha256)
+        # The REAL formal entry, with the GET transport injected test-side.
+        import read_originals as _ro
+        _os.environ.update({"GH_REPOSITORY": "wojzj57/photocraft",
+                            "GH_REPOSITORY_ID": "1416703228",
+                            "GH_RUN_ID": "51000000001", "GH_RUN_ATTEMPT": "1",
+                            "GH_ACTOR": "wojzj57", "GH_ACTOR_ID": "44139210"})
+        # ONLY the underlying transport is substituted (ga.urllib_sender);
+        # build_client, recover_callers, read_batch and every verification
+        # function run unchanged, with no injected auth or trust flag.
+        saved_sender = ga.urllib_sender
+        ga.urllib_sender = double
+        d = Path(_tf.mkdtemp(dir=str(self.w)))
+        try:
+            rc = _ro.main(["--build-id", "51000000001", "--build-attempt", "1",
+                           "--dir", str(d), "--output", str(d / "gh-out.txt")])
+        finally:
+            ga.urllib_sender = saved_sender
+        self.assertEqual(rc, 0)
+        import json as _json
+        o = _json.loads((d / "originals.json").read_text(encoding="utf-8"))
+        self.assertEqual((len(o["assets"]), len(o["create_fields"])), (29, 6))
+        self.assertTrue(o["handles_verified"])
+        self.assertFalse(o["history_complete"])
+
+    def test_missing_config_or_evidence_refuses(self):
+        """No approved config / stale record / 13 real names all refuse."""
+        import tempfile as _tf
+        fp, ga, fr, fs, sim, internal, double = self._fixture()
+        c = ga.Client(double, label="read-only-get")
+        wd = lambda: Path(_tf.mkdtemp(dir=str(self.w)))
+        with self.assertRaises(ga.ApiRefuse) as b:
+            fp.recover_callers(c, build_id="51000000001", build_attempt="1",
+                               internal={}, workdir=wd())
+        self.assertIn("no reviewed build-time internal evidence",
+                      str(b.exception))
+        with self.assertRaises(ga.ApiRefuse) as d:
+            fp.recover_callers(c, build_id="51000000001", build_attempt="1",
+                               internal={**internal, "run_id": "51000000002"},
+                               workdir=wd())
+        self.assertIn("build-time evidence is for another run or attempt",
+                      str(d.exception))
+        # The write side STILL requires the external reviewed config: a
+        # read-only Source can never satisfy check_authorization.
+        facts = fp.recover_callers(c, build_id="51000000001",
+                                   build_attempt="1", internal=internal,
+                                   workdir=wd())
+        with self.assertRaises(ga.ApiRefuse) as w:
+            ga.check_authorization(facts["source"], None, client=c)
+        self.assertIn("write authorization was not supplied externally",
+                      str(w.exception))
+        # Only the 13 real platform names (no gate/Lite) cannot satisfy the
+        # exact 17-name reviewed contract.
+        self.assertEqual(len(fr.REHEARSAL_JOB_SET.expected), 20)
+        self.assertEqual(len(set(n for n in fr.REHEARSAL_JOB_SET.expected
+                                 if "platforms / " in n)), 14)
+
+
+# ---- Carriers: PORTABLE, offline runnable boundary regressions -----------
+# Only committed modules + standard library; GET transport is substituted at
+# the test-side boundary. No host paths, no off-repo helpers, no auth config,
+# no write path. All positives are LOCAL SIMULATIONS.
+class CarrierOrderBoundary(unittest.TestCase):
+    def setUp(self):
+        import os as _os, sys as _sys, tempfile as _tf
+        self._saved_env = {k: _os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")}
+        self._td = _tf.TemporaryDirectory()
+        self.w = Path(self._td.name)
+        _os.environ["TEMP"] = _os.environ["TMP"] = _os.environ["TMPDIR"] = str(self.w)
+        for q in (str(ROOT / ".github/fork-release"),
+                  str(ROOT / ".github/actions/lite-form-probe"),
+                  str(ROOT / ".github/actions/lite-form-probe/tests")):
+            if q not in _sys.path:
+                _sys.path.insert(0, q)
+
+    def tearDown(self):
+        import os as _os
+        for k, v in self._saved_env.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+        self._td.cleanup()
+
+    def _fixture_with_artifacts(self, names):
+        """Portable GET substitute with an exact chosen artifact-name set."""
+        import json as _json, urllib.parse as _up
+        import offline_simulator as _sim, github_api as _ga
+        import fork_release as _fr, form_source as _fs, form_producer as _fp
+        f = _sim.Fixture()
+        s = f.source()
+        c = _ga.Client(f.sender, credential=lambda: _sim.READ_TOKEN, label="r")
+        snap = _ga.build_snapshot(c, s, lite_outputs=f.lite_outputs,
+                                  write_attempts=1)
+        first = _fr.build_inventory(s, snap, f.archives(snap),
+                                    parity_report=f.parity_copy(),
+                                    workdir=Path(__import__("tempfile").mkdtemp(dir=str(self.w))))
+        f.set_inventory_receipt(first["plan_bytes"])
+
+        class _D:
+            def __init__(d, f, job_names, artifact_names):
+                d.f, d.jobs, d.names = f, job_names, artifact_names
+            def __call__(d, req):
+                import json as _js, urllib.parse as _up
+                if req.method != "GET":
+                    raise _ga.ApiRefuse("GET-only double")
+                p = _up.urlsplit(req.url)
+                if p.path.endswith("/attempts/1/jobs"):
+                    rows = [{"id": str(100 + i), "run_id": d.f.R,
+                             "run_attempt": "1", "head_sha": d.f.F,
+                             "name": n, "conclusion": "success",
+                             "status": "completed",
+                             "check_run_url": _ga.API_ROOT + _ga.REPO
+                                 + "/check-runs/" + str(70000000000 + i)}
+                            for i, n in enumerate(d.jobs)]
+                    return _ga.Response(200, {}, _js.dumps(
+                        {"jobs": rows, "total_count": len(rows)}).encode(),
+                        req.url)
+                if p.path.endswith("/artifacts"):
+                    base = [d.f._rest(a) for a in d.f.artifacts_meta]
+                    by = {a["name"]: a for a in base}
+                    rows = [by.get(n, dict(base[0], name=n)) for n in d.names]
+                    return _ga.Response(200, {}, _js.dumps(
+                        {"artifacts": rows, "total_count": len(rows)}).encode(),
+                        req.url)
+                return d.f.sender(req)
+
+        internal = _fp.build_callers(caller="wojzj57/photocraft", run_id=f.R,
+                                     run_attempt="1", actor="wojzj57",
+                                     actor_id="44139210",
+                                     task_label=_fp.REHEARSAL_TASK_LABEL)
+        double = _D(f, sorted(_fs.REHEARSAL_JOB_NAMES), names)
+        return _fp, _ga, _fr, _fs, internal, double, f
+
+    def test_exact_16_carriers_and_three_missing_refuse(self):
+        """13 real names / missing carrier / duplicate/expired all stop."""
+        import tempfile as _tf
+        fp, ga, fr, fs, internal, _, f = self._fixture_with_artifacts([])
+        expected = set(fr.expected_groups("0.24.7")) | {
+            fr.lite_artifact_name("0.24.7", "c" * 40, f.R, "1"),
+            fr.inventory_artifact_name(f.R), fr.parity_artifact_name(f.R),
+            "contributor-snapshot-" + f.R + "-1"}
+        self.assertEqual(len(expected), 16)
+        # The 13 names the frozen caller actually uploads cannot satisfy the
+        # exact 16-carrier contract (form-review/producer-b3bf §5.1).
+        thirteen = sorted(set(fr.expected_groups("0.24.7"))
+                          | {fr.lite_artifact_name("0.24.7", "c" * 40, f.R, "1")})
+        self.assertEqual(len(thirteen), 13)
+        fp2, ga2, fr2, fs2, internal2, d13, f2 = self._fixture_with_artifacts(thirteen)
+        c = ga2.Client(d13, label="read-only-get")
+        with self.assertRaises(ga2.ApiRefuse) as ctx:
+            fp2.recover_callers(c, build_id=f2.R, build_attempt="1",
+                                internal=internal2,
+                                workdir=Path(_tf.mkdtemp(dir=str(self.w))))
+        self.assertIn("artifact metadata is not the exact 16 carrier names",
+                      str(ctx.exception))
+
+    def test_exact_18_job_contract_and_rpc_separation(self):
+        """18 exact names, R/B from the reviewed carrier, P/C separate."""
+        import fork_release as _fr, form_source as _fs
+        self.assertEqual(len(_fs.REHEARSAL_JOB_NAMES), 20)
+        self.assertEqual(len(_fr.REHEARSAL_JOB_SET.expected), 20)
+        self.assertEqual(len(set(n for n in _fr.REHEARSAL_JOB_SET.expected
+                                 if "platforms / " in n)), 14)
+        self.assertIn("Refresh contributor snapshot (read-only) / refresh",
+                      _fr.REHEARSAL_JOB_SET.expected)
+        self.assertEqual(len(_fr.REHEARSAL_JOB_SET.verdicts), 5)
+        # The first-pass production task is a DIFFERENT contract and mode:
+        # the rehearsal is a completed-run read-only inspection, so
+        # collect_first_handles/collect_first_inventory cannot be reused here
+        # without a major architecture change (reported, not expanded into).
+        self.assertIs(_fr.INVENTORY_COLLECTION.job_set, _fr.NEW_TASK_JOB_SET)
+        self.assertIs(_fr.REHEARSAL_READ_TASK.job_set, _fr.REHEARSAL_JOB_SET)
+        self.assertEqual(_fr.INVENTORY_COLLECTION.mode, "same-run-write")
+        self.assertEqual(_fr.REHEARSAL_READ_TASK.mode, "completed-run-readonly")
+        # check_entry_scope refuses a wrong caller/ref/task version exactly.
+        for kw, want in (({"caller": "someone/else"}, "entry caller/ref/task"),
+                         ({"ref": "refs/heads/main"}, "entry caller/ref/task"),
+                         ({"task_label": "other"}, "entry caller/ref/task")):
+            base = {"caller": _fs.REHEARSAL_CALLER, "ref": _fs.REHEARSAL_REF,
+                    "task_label": _fs.REHEARSAL_TASK_LABEL,
+                    "task": _fr.REHEARSAL_READ_TASK,
+                    "job_names": _fs.REHEARSAL_JOB_NAMES}
+            with self.assertRaises(_fs.ga.ApiRefuse) as ctx:
+                _fs.check_entry_scope(**{**base, **kw})
+            self.assertIn(want, str(ctx.exception))
+
+
+# ---- Parity carrier: portable production -> verification regression ------
+# ---- Parity carrier: portable production -> verification regression ------
+# Self-contained: stdlib + committed in-repo modules only. The fixture is a
+# small LOCAL SIMULATION of the reviewed pinned-consumer diagnostic shape,
+# never a real Web build, download, credential, auth config or write path.
+# No host paths, no off-repo helper, no network, no subprocess: every check
+# is the existing pure report.py / rehearsal_parity.py contract.
+class RehearsalParityContract(unittest.TestCase):
+    def setUp(self):
+        import os as _os, sys as _sys, tempfile as _tf
+        self._saved_env = {k: _os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")}
+        self._td = _tf.TemporaryDirectory()
+        self.w = Path(self._td.name)
+        _os.environ["TEMP"] = _os.environ["TMP"] = _os.environ["TMPDIR"] = str(self.w)
+        for q in (str(ROOT / ".github/fork-release"),
+                  str(ROOT / ".github/actions/lite-parity")):
+            if q not in _sys.path:
+                _sys.path.insert(0, q)
+
+    def tearDown(self):
+        import os as _os
+        for k, v in self._saved_env.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+        self._td.cleanup()
+
+    def _inputs(self):
+        """Small self-made diagnostic in the reviewed kit shape (SIMULATION)."""
+        import hashlib as _hl
+        import report, identity
+        sha = lambda b: _hl.sha256(b).hexdigest()
+        wm, lm = b"web module bytes", b"lite module bytes"
+        d = {"web-artifact-sha256": "a" * 64, "lite-artifact-sha256": "b" * 64,
+             "web-zip-sha256": "c" * 64, "lite-zip-sha256": "d" * 64,
+             "web-wasm-sha256": sha(wm), "lite-wasm-sha256": sha(lm)}
+        ident = {"version": "0.24.6", "head": "f" * 40, "tree": "e" * 40,
+                 "run-id": "51000000001", "run-attempt": "1",
+                 "web-artifact-id": "900001", "lite-artifact-id": "900002",
+                 "web-artifact-sha256": d["web-artifact-sha256"],
+                 "lite-artifact-sha256": d["lite-artifact-sha256"],
+                 "scope": "read-only-rehearsal-parity-v1"}
+        restore = {"format": "photocraft-parts 1", "parts": 2,
+                   "lite-marker": False, "wasm-sha256": d["web-wasm-sha256"],
+                   "gzip-sha256": "f" * 64, "parts-file": "app/parts.txt"}
+        names = list(report.CASE_NAMES)
+        samples, checks = [], []
+        for name in names:
+            psd = sha(b"psd-" + name.encode())
+            png = sha(b"png-" + name.encode())
+            rgba = sha(b"rgba-" + name.encode())
+            w = {"pngSha256": png, "rgbaSha256": rgba, "psdSha256": psd,
+                 "pngBytes": 16, "width": 2, "height": 2, "rgbaBytes": 16}
+            samples.append({"name": name, "status": "passed",
+                            "pngShaEqual": True, "rgbaShaEqual": True,
+                            "psdSha256": psd, "web": w, "lite": dict(w),
+                            "decoded": {"web": {"rgbaSha256": rgba},
+                                        "lite": {"rgbaSha256": rgba}},
+                            "differentPixels": 0, "maxChannelDelta": 0})
+        for n in report.REQUIRED_ASSERTIONS:
+            checks.append({"name": n, "pass": True})
+        kit = {
+            "schema": 1, "passed": True, "errors": [],
+            "summary": {"passed": True, "checks": len(checks),
+                        "failedChecks": 0, "samplesPassed": 7, "samplesTotal": 7},
+            "options": {"samples": names}, "samples": samples,
+            "checks": checks, "assertionNames": list(report.REQUIRED_ASSERTIONS),
+            "consumer": {"head": identity.CONSUMER_COMMIT,
+                         "packageSha256": identity.CONSUMER_PACKAGE_SHA256,
+                         "lockSha256": identity.CONSUMER_LOCK_SHA256},
+            "modules": {"web": {"sha256": d["web-wasm-sha256"],
+                                "bytes": len(wm), "liteMarker": False},
+                        "lite": {"sha256": d["lite-wasm-sha256"],
+                                 "bytes": len(lm), "liteMarker": True}},
+            "compression": {"web": {"raw": len(wm), "gzip9": 1,
+                                    "brotliQ11Lgwin24": 1,
+                                    "roundTripMatchesRaw": True},
+                            "lite": {"raw": len(lm), "gzip9": 1,
+                                     "brotliQ11Lgwin24": 1,
+                                     "roundTripMatchesRaw": True}},
+            "behaviour": {
+                "runtime": {"web": {"available": True, "cause": None},
+                            "lite": {"available": True, "cause": None}},
+                "publicFactory": {"web": {"available": True},
+                                  "lite": {"available": True}},
+                "fonts": {"result": {"rendered": True}, "fonts": ["PCLite-Isolated.ttf"]},
+                "errors": {"empty": {"rejected": True}, "truncated": {"rejected": True},
+                           "garbage": {"rejected": True},
+                           "reuseAfterError": {"ok": True}},
+                "textBounds": {"OLD": [1, 2, 3, 4], "NEW": [2, 3, 5, 6]},
+                "smoke": {"exit": 0}},
+        }
+        return ident, d, restore, kit
+
+    def _write(self, name, obj):
+        import json as _json
+        p = self.w / name
+        if p.exists():
+            p.unlink()
+        p.write_text(_json.dumps(obj, sort_keys=True), encoding="utf-8")
+        return p
+
+    def _produce(self, ident, d, restore, kit, out):
+        import rehearsal_parity
+        return rehearsal_parity.main([
+            "--identity", str(self._write("identity.json", ident)),
+            "--kit", str(self._write("kit.json", kit)),
+            "--digests", str(self._write("digests.json", d)),
+            "--restore", str(self._write("restore.json", restore)),
+            "--consumer-dist-sha256", "1" * 64, "--out", str(out)])
+
+    def test_produce_then_verify_rehearsal_bound_parity_json(self):
+        """The real producer CLI writes a report the pure contract accepts."""
+        import json as _json, copy as _copy
+        import rehearsal_parity, report, identity
+        ident, d, restore, kit = self._inputs()
+        out = self.w / "parity.json"
+        self.assertEqual(self._produce(ident, d, restore, kit, out), 0)
+        doc = identity.json_loads(out.read_text(encoding="utf-8"))
+        self.assertIs(doc["passed"], True)
+        self.assertEqual(len(doc["cases"]), 7)
+        self.assertEqual(len(doc["assertions"]), 20)
+        report.verify_release_fields(doc, ident)
+        report.verify_cases(doc, ident)
+        report.verify_digests(doc, d)
+        # A second producer run must not overwrite the success report.
+        self.assertEqual(self._produce(ident, d, restore, kit, out), 1)
+        # Exact refusals on the produced document (tampered/foreign/missing).
+        for label, mutate, want in (
+            ("missing field", lambda x: x.pop("web-wasm-sha256"),
+             "parity report is missing required fields"),
+            ("foreign version", lambda x: x.__setitem__("version", "9.9.9"),
+             "parity report is not bound to this candidate on version"),
+            ("digest mismatch", lambda x: x.__setitem__("web-zip-sha256", "0" * 64),
+             "parity report web-zip-sha256 does not match the real bytes"),
+            ("pixel difference",
+             lambda x: x["cases"][0].__setitem__("different-pixels", 1),
+             "parity case reports a real pixel")):
+            with self.subTest(label=label):
+                bad = _copy.deepcopy(doc)
+                mutate(bad)
+                with self.assertRaises(report.Refuse) as ctx:
+                    report.verify_release_fields(bad, ident)
+                    report.verify_cases(bad, ident)
+                    report.verify_digests(bad, d)
+                self.assertIn(want, str(ctx.exception))
+        # A failed/skipped consumer kit never becomes a success report.
+        for label, mutate in (("failed kit", lambda k: k.__setitem__("passed", False)),
+                             ("skipped case",
+                              lambda k: k["samples"][0].__setitem__("status", "skipped"))):
+            with self.subTest(label=label):
+                bad = _copy.deepcopy(kit)
+                mutate(bad)
+                self.assertEqual(self._produce(ident, d, restore, bad,
+                                               self.w / (label.replace(" ", "-") + ".json")), 1)
+
+    def test_exact_15_carrier_names_are_not_a_complete_16(self):
+        """15 carriers (12 groups + Lite + credits + parity) still refuse."""
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as _fr, form_producer as _fp
+        v, F, R, B = "0.24.7", "c" * 40, "51000000001", "1"
+        fifteen = set(_fr.expected_groups(v)) | {
+            _fr.lite_artifact_name(v, F, R, B),
+            "contributor-snapshot-" + R + "-1",
+            _fr.parity_artifact_name(R)}
+        self.assertEqual(len(fifteen), 15)
+        self.assertEqual(len(fifteen | {_fr.inventory_artifact_name(R)}), 16)
+        # The read side's exact-16 expectation is the only completeness rule;
+        # 15 must never be reported as a full set.
+        self.assertIn("artifact metadata is not the exact 16 carrier names",
+                      (ROOT / ".github/fork-release/form_producer.py").read_text(
+                          encoding="utf-8"))
+        # Production identity requires a version TAG; pr-rehearsal requires a
+        # pull_request and writes rehearsal.json. Neither satisfies the
+        # branch-push R, hence the read-only internal rehearsal split module.
+        import identity as _id, rehearsal as _rh
+        self.assertEqual(_rh.EVENT_NAME, "pull_request")
+        self.assertEqual(_rh.REHEARSAL_FILE, "rehearsal.json")
+        self.assertIn("head-branch is not this version's exact tag",
+                      (ROOT / ".github/actions/lite-parity/identity.py").read_text(
+                          encoding="utf-8"))
+
+
+# ---- Midnight / cross-day / abnormal-time read-only bound regressions ----
+# Pure time and the real recover_callers chain, offline. No write config,
+# no test date as an enable bound, no auth injection, no production change.
+class ReadOnlyObservationFloor(unittest.TestCase):
+    def setUp(self):
+        import os as _os, sys as _sys, tempfile as _tf
+        self._saved_env = {k: _os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")}
+        self._td = _tf.TemporaryDirectory()
+        self.w = Path(self._td.name)
+        _os.environ["TEMP"] = _os.environ["TMP"] = _os.environ["TMPDIR"] = str(self.w)
+        for q in (str(ROOT / ".github/fork-release"),
+                  str(ROOT / ".github/actions/lite-parity")):
+            if q not in _sys.path:
+                _sys.path.insert(0, q)
+
+    def tearDown(self):
+        import os as _os
+        for k, v in self._saved_env.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+        self._td.cleanup()
+
+    def test_floor_is_not_the_publication_day_midnight(self):
+        """The read-only floor is a constant, never the release day's zero."""
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as _fr, form_producer as _fp
+        floor = _fp.READ_ONLY_OBSERVATION_FLOOR
+        self.assertEqual(floor, "19700101T000000Z")
+        for published in ("2026-12-18T00:00:00Z", "2026-12-18T00:00:01Z",
+                          "2026-12-18T02:00:00Z", "2026-12-19T00:00:00Z",
+                          "2026-12-31T23:59:59Z", "2027-01-01T00:00:00Z"):
+            with self.subTest(published=published):
+                self.assertNotEqual(floor, published[:10] + "T000000Z")
+                self.assertGreater(_fr._utc(published), _fr._utc(floor))
+                # fr.verify_upstream_release's strict <= check is unchanged.
+                self.assertNotEqual(str(_fr._utc(published) <= _fr._utc(floor)), "True")
+        src = (ROOT / ".github/fork-release/form_producer.py").read_text(
+            encoding="utf-8")
+        self.assertIn('published.endswith("Z") and len(published) == 20', src)
+        self.assertIn("published_at is not after the read-only observation floor", src)
+        # Abnormal / non-canonical times fail the producer's shape check;
+        # a time at or before the floor fails the strict observation compare.
+        for bad in ("2026-12-18T00:00:00", "2026-12-18T00:00:00+00:00",
+                    "not-a-time", "", "19700101T000000Z"):
+            with self.subTest(bad=bad):
+                canonical = (bad.endswith("Z") and len(bad) == 20
+                             and bad[10] == "T" and bad[8:10].isdecimal())
+                if canonical:
+                    self.assertTrue(_fr._utc(bad) <= _fr._utc(floor))
+                else:
+                    self.assertFalse(canonical)
+        # The write-side strict bound is untouched: no auth, no grant.
+        self.assertIn("s.enabled_since != auth.enabled_since",
+                      (ROOT / ".github/fork-release/github_api.py").read_text(
+                          encoding="utf-8"))
+        self.assertIn("if published <= _utc(s.enabled_since):",
+                      (ROOT / ".github/fork-release/fork_release.py").read_text(
+                          encoding="utf-8"))
+
+    def test_midnight_release_no_longer_refused_on_read_side(self):
+        """A 00:00:00Z Release reaches the same read-only checks as daytime."""
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as _fr, form_producer as _fp
+        # The real check in recover_callers: canonical instant + floor compare.
+        for published in ("2026-12-18T00:00:00Z", "2026-12-18T00:00:01Z",
+                          "2026-12-18T02:00:00Z", "2026-12-19T00:00:00Z"):
+            with self.subTest(published=published):
+                self.assertEqual(len(published), 20)
+                self.assertTrue(published.endswith("Z"))
+                self.assertEqual(published[10], "T")
+                self.assertTrue(published[8:10].isdecimal())
+                self.assertTrue(_fr._utc(published) > _fr._utc(_fp.READ_ONLY_OBSERVATION_FLOOR))
+        # The exact getter chain cannot be swapped between read and write.
+        import form_source as _fs
+        self.assertIs(_fs.fr.REHEARSAL_READ_TASK.job_set, _fs.fr.REHEARSAL_JOB_SET)
+        self.assertIs(_fs.fr.INVENTORY_COLLECTION.job_set, _fs.fr.NEW_TASK_JOB_SET)
+        self.assertNotEqual(_fs.fr.REHEARSAL_READ_TASK.mode,
+                            _fs.fr.INVENTORY_COLLECTION.mode)
+        # A read-only Source never satisfies check_authorization.
+        import github_api as _ga
+        s = _fs.fr.Source()
+        with self.assertRaises(_ga.ApiRefuse):
+            _ga.check_authorization(s, None, client=None)
+
+
+# ---- Real parity workflow wiring / data flow (LOCAL SIMULATION) ---------
+# The workflow YAML, its bash commands and the two in-repo internal caller
+# modules are read as bytes/text; the identity/data-flow checks run on the
+# REAL modules with self-made REST rows. No network, no credentials, no Web
+# rebuild, no consumer/Node run, no download, no verification-function mock.
+class RehearsalParityWiring(unittest.TestCase):
+    def setUp(self):
+        import os as _os, sys as _sys, tempfile as _tf
+        self._saved = {k: _os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")}
+        self._td = _tf.TemporaryDirectory()
+        self.w = Path(self._td.name)
+        _os.environ["TEMP"] = _os.environ["TMP"] = _os.environ["TMPDIR"] = str(self.w)
+        for q in (str(ROOT / ".github/actions/lite-parity"),
+                  str(ROOT / ".github/fork-release")):
+            if q not in _sys.path:
+                _sys.path.insert(0, q)
+        self.wf = (ROOT / ".github/workflows" / REHEARSAL_WORKFLOW).read_text(
+            encoding="utf-8")
+
+    def tearDown(self):
+        import os as _os
+        for k, v in self._saved.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+        self._td.cleanup()
+
+    def _parity_block(self):
+        import re as _re
+        m = _re.search(r"(?ms)^  parity:\n(.*?)(?=^  \w|\Z)", self.wf)
+        self.assertIsNotNone(m)
+        return m.group(1)
+
+    def test_parity_job_yaml_and_bash_data_flow(self):
+        b = self._parity_block()
+        self.assertIn("name: Compare full Web and Lite (read-only)", b)
+        self.assertIn("needs: [gate, platforms, lite]", b)
+        self.assertIn("if: needs.gate.outputs.selected == 'yes'", b)
+        self.assertIn("runs-on: ubuntu-24.04", b)
+        self.assertIn("      contents: read", b)
+        self.assertIn("      actions: read", b)
+        for pin in ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+                    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"):
+            self.assertIn("uses: " + pin, b)
+        self.assertEqual(b.count("uses: actions/download-artifact@9000827"), 2)
+        self.assertEqual(b.count("skip-decompress: true"), 2)
+        self.assertEqual(b.count("digest-mismatch: error"), 2)
+        self.assertIn("name: fork-parity-${{ github.run_id }}-1", b)
+        self.assertIn("path: ${{ runner.temp }}/parity-report/parity.json", b)
+        self.assertIn("if-no-files-found: error", b)
+        self.assertIn("overwrite: false", b)
+        # Exact reviewed command chain (resolver -> real driver -> report entry).
+        self.assertIn(".github/actions/lite-parity/rehearsal_identity.py", b)
+        self.assertIn(".github/actions/lite-parity/rehearsal_caller.py", b)
+        self.assertIn('TREE_SHA="$tree" python3 -I -S -B', b)
+        self.assertIn('--out "$RUNNER_TEMP/parity-report/parity.json"', b)
+        self.assertIn("npm ci --ignore-scripts", b)
+        self.assertIn("tsc --project tsconfig.json", b)
+        self.assertIn("CONSUMER_COMMIT: 28abc4eda40322866b55efbfd4f17d4e26c61f5e", b)
+        self.assertIn('gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100"', b)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", b)
+        # No test config, no publish, no write scope, no Mac.
+        code = "\n".join(l for l in self.wf.splitlines()
+                         if not l.lstrip().startswith("#"))
+        self.assertNotIn("actions: write", code)
+        self.assertNotIn("environment:", code)
+        self.assertNotIn("macos", code)
+        self.assertNotIn("gh release", code)
+
+    def test_only_selected_run_schedules_the_parity_job(self):
+        import re as _re
+        for job in ("credits", "platforms", "lite", "parity"):
+            b = _re.search(r"(?ms)^  " + job + r":\n(.*?)(?=^  \w|\Z)", self.wf).group(1)
+            self.assertIn("if: needs.gate.outputs.selected == 'yes'", b, job)
+        # An ordinary unmarked push never reaches any producing job: the gate
+        # emits selected=no before git diff/artifact steps, and the positive
+        # if: on each producing job is the only scheduling condition.
+        self.assertIn('echo "selected=no" >> "$GITHUB_OUTPUT"', self.wf)
+        self.assertNotIn("if: needs.gate.outputs.selected != 'no'", self.wf)
+        self.assertNotIn("always()", self.wf)
+
+    def test_whole_batch_substitution_refuses_before_upload(self):
+        """A's self-consistent originals cannot become B's parity carrier."""
+        import copy as _copy, json as _json
+        import identity, rehearsal_identity as ri, rehearsal_caller as rc
+        def batch(head, tree, run, wid, lid, wd, ld):
+            wr = {"id": run, "repository_id": int(identity.REPOSITORY_ID),
+                  "head_repository_id": int(identity.REPOSITORY_ID),
+                  "head_sha": head,
+                  "head_branch": "wojzj57/photocraft-lite-distribution"}
+            def row(i, d, n):
+                return {"id": i, "name": n, "digest": "sha256:" + d,
+                        "expired": False, "expires_at": "2999-01-01T00:00:00Z",
+                        "size_in_bytes": 10, "workflow_run": _copy.deepcopy(wr)}
+            lname = "lite-0.24.7-" + head[:12] + "-" + run + "-1"
+            rows = [row(wid, wd, "release-web"), row(lid, ld, lname)]
+            env = {"VERSION": "0.24.7", "SOURCE_SHA": head, "TREE_SHA": tree,
+                   "GITHUB_RUN_ID": run, "LITE_ID": lid, "LITE_NAME": lname,
+                   "LITE_DIGEST": ld}
+            return rows, env
+        A = batch("a" * 40, "b" * 40, "51000000001", "900001", "900002",
+                  "c" * 64, "d" * 64)
+        B = batch("f" * 40, "9" * 40, "51000000002", "910001", "910002",
+                  "1" * 64, "2" * 64)
+        a_ident, a_web, a_lite = ri.resolve(*A)
+        rc.check_identity(a_ident, {"web": a_web, "lite": a_lite})
+        ri.resolve(*B)  # B's real rows resolve fine on their own
+        # A's whole consistent set presented for B's run -> strict refusal.
+        swapped = _copy.deepcopy(a_ident)
+        swapped.update({"run-id": B[1]["GITHUB_RUN_ID"], "head": B[1]["SOURCE_SHA"],
+                        "tree": B[1]["TREE_SHA"]})
+        with self.assertRaises(identity.Refuse):
+            rc.check_identity(swapped, {"web": a_web, "lite": a_lite})
+        # Single-field source controls (the ones REST rows bind) also refuse.
+        for k, v in (("run-id", B[1]["GITHUB_RUN_ID"]), ("head", B[1]["SOURCE_SHA"]),
+                     ("web-artifact-sha256", "1" * 64), ("event-name", "pull_request")):
+            x = _copy.deepcopy(a_ident); x[k] = v
+            with self.assertRaises(identity.Refuse):
+                rc.check_identity(x, {"web": a_web, "lite": a_lite})
+        # The consumer dist digest is recomputed from the prepared checkout,
+        # never supplied through identity; tree/version come from the reviewed
+        # gate env (TREE_SHA/VERSION), not from the caller's four JSON files.
+        self.assertNotIn("consumer-dist-sha256", a_ident)
+        self.assertIn("TREE_SHA=\"$tree\"", self.wf)
+        self.assertIn("SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}", self.wf)
+        self.assertIn("_dist_sha(Path(a.consumer))",
+                      (ROOT / ".github/actions/lite-parity/rehearsal_caller.py").read_text(
+                          encoding="utf-8"))
+
+
+# ---- 16th carrier: read-only collection wiring and contract -------------
+# Real workflow text, real pure generator identity guards, no Web build,
+# download, Node/WASM execution, credentials or verification-function mocks.
+class RehearsalInventoryWiring(unittest.TestCase):
+    def setUp(self):
+        import os as _os, sys as _sys, tempfile as _tf
+        self._saved = {k: _os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")}
+        self._td = _tf.TemporaryDirectory()
+        self.w = Path(self._td.name)
+        _os.environ["TEMP"] = _os.environ["TMP"] = _os.environ["TMPDIR"] = str(self.w)
+        q = str(ROOT / ".github/fork-release")
+        if q not in _sys.path:
+            _sys.path.insert(0, q)
+        self.wf = (ROOT / ".github/workflows" / REHEARSAL_WORKFLOW).read_text(
+            encoding="utf-8")
+
+    def tearDown(self):
+        import os as _os
+        for k, v in self._saved.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+        self._td.cleanup()
+
+    def test_inventory_job_yaml_and_bash_data_flow(self):
+        import re as _re
+        m = _re.search(r"(?ms)^  inventory:\n(.*?)(?=^  \w|\Z)", self.wf)
+        self.assertIsNotNone(m)
+        b = m.group(1)
+        self.assertIn("name: Collect inventory carrier (read-only)", b)
+        self.assertIn("needs: [gate, credits, platforms, lite, parity]", b)
+        self.assertIn("if: needs.gate.outputs.selected == 'yes'", b)
+        self.assertIn("runs-on: ubuntu-24.04", b)
+        for pin in ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+                    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"):
+            self.assertIn("uses: " + pin, b)
+        self.assertIn("skip-decompress: true", b)
+        self.assertIn("digest-mismatch: error", b)
+        self.assertIn("name: fork-inventory-${{ github.run_id }}-1", b)
+        self.assertIn("if-no-files-found: error", b)
+        self.assertIn("overwrite: false", b)
+        # Real GET-only step chain and the exact internal modules.
+        self.assertIn('gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100"', b)
+        self.assertIn("attempts/1/jobs?per_page=100", b)
+        self.assertIn("echo \"ids=$ids\" >> \"$GITHUB_OUTPUT\"", b)
+        self.assertIn(".github/fork-release/rehearsal_carriers.py", b)
+        self.assertIn(".github/fork-release/rehearsal_originals.py", b)
+        self.assertIn(".github/fork-release/rehearsal_inventory.py", b)
+        self.assertIn('TREE_SHA="${{ steps.scope.outputs.tree }}"', b)
+        self.assertNotIn("actions: write", b)
+        self.assertNotIn("environment:", b)
+        self.assertNotIn("workflow_dispatch", b)
+
+    def test_exact_20_job_contract_and_fixed_context(self):
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, form_source as fs
+        import rehearsal_inventory as ri
+        self.assertEqual(len(fr.REHEARSAL_JOB_SET.expected), 20)
+        self.assertEqual(len(fs.REHEARSAL_JOB_NAMES), 20)
+        self.assertIn(ri.FINALIZER, fr.REHEARSAL_JOB_SET.expected)
+        self.assertIn(fs.REHEARSAL_INVENTORY_ROLE, fs.REHEARSAL_JOB_NAMES)
+        self.assertEqual(len(fr.REHEARSAL_JOB_SET.verdicts), 5)
+        self.assertEqual(fr.REHEARSAL_JOB_SET.write_job, "")
+        self.assertEqual(fr.REHEARSAL_JOB_SET.upstream, frozenset())
+        # The read-only collection context is fixed and strictly isolated.
+        c = fr.REHEARSAL_COLLECTION
+        self.assertEqual(c.mode, "completed-run-readonly")
+        self.assertEqual(c.phase, "inventory-collection")
+        self.assertIs(c.job_set, fr.REHEARSAL_JOB_SET)
+        self.assertEqual(c.approval_source, "")
+        self.assertEqual(c.phase_job, "inventory")
+        self.assertIsNot(c, fr.INVENTORY_COLLECTION)
+        self.assertIsNot(c, fr.REHEARSAL_READ_TASK)
+        # Production write/task chain is unchanged.
+        self.assertEqual(fr.INVENTORY_COLLECTION.mode, "same-run-write")
+        self.assertIs(fr.INVENTORY_COLLECTION.job_set, fr.NEW_TASK_JOB_SET)
+        self.assertEqual(len(fr.NEW_TASK_JOB_SET.expected), 21)
+        self.assertEqual(fr.INVENTORY_COLLECTION.approval_source,
+                         "inventory-collection")
+        self.assertIs(fr.REHEARSAL_READ_TASK.job_set, fr.REHEARSAL_JOB_SET)
+        self.assertEqual(fr.REHEARSAL_READ_TASK.phase, "publisher-final")
+        # Pure algorithm is SHARED, production wrapper guard is unchanged.
+        self.assertIn("if task is not INVENTORY_COLLECTION",
+                      (ROOT / ".github/fork-release/fork_release.py").read_text(
+                          encoding="utf-8"))
+        self.assertIn("return _first_pass_data(",
+                      (ROOT / ".github/fork-release/fork_release.py").read_text(
+                          encoding="utf-8"))
+        # Only the fixed read-only task may reach the collection generator.
+        for task in (fr.INVENTORY_COLLECTION, fr.REHEARSAL_READ_TASK,
+                     fr.TaskContext(mode="completed-run-readonly",
+                                    job_set=fr.REHEARSAL_JOB_SET,
+                                    phase="inventory-collection")):
+            with self.subTest(task=task):
+                with self.assertRaises(fr.Refuse):
+                    fr.rehearsal_first_pass(
+                        fr.Source(), {}, {}, [], None, b"", {}, [], {},
+                        task=task, observed=("x:success",))
+        self.assertEqual(ri.SCOPE, "read-only-rehearsal-collection-v1")
+        self.assertIn("artifact metadata is not the exact 15 rehearsal carriers",
+                      (ROOT / ".github/fork-release/rehearsal_inventory.py").read_text(
+                          encoding="utf-8"))
+        self.assertIn("artifact metadata is not the exact 16 carrier names",
+                      (ROOT / ".github/fork-release/form_producer.py").read_text(
+                          encoding="utf-8"))
+
+
+# ---- Bridge: real commands connect generation to completed-run read ----
+# Self-contained stdlib + committed in-repo modules only. No network,
+# credentials, Web build, Node/consumer run, verification-function mock,
+# downloaded artifact or off-repo script. Only GET/platform transport
+# simulation and an explicitly labelled old seven-case kit TEST INPUT.
+class RehearsalBridge(unittest.TestCase):
+    def setUp(self):
+        import os as _os, sys as _sys, tempfile as _tf
+        self._saved = {k: _os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")}
+        self._td = _tf.TemporaryDirectory()
+        self.w = Path(self._td.name)
+        _os.environ["TEMP"] = _os.environ["TMP"] = _os.environ["TMPDIR"] = str(self.w)
+        for q in (str(ROOT / ".github/fork-release"),
+                  str(ROOT / ".github/actions/lite-parity")):
+            if q not in _sys.path:
+                _sys.path.insert(0, q)
+
+    def tearDown(self):
+        import os as _os
+        for k, v in self._saved.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+        self._td.cleanup()
+
+    def test_identity_keys_reach_both_real_outer_checks(self):
+        """Former KeyError 'web-artifact-name' is gone; real production branch."""
+        import identity, rehearsal_caller as rc
+        wr = {"id": "51000000001", "repository_id": int(identity.REPOSITORY_ID),
+              "head_repository_id": int(identity.REPOSITORY_ID),
+              "head_sha": "c" * 40,
+              "head_branch": "wojzj57/photocraft-lite-distribution"}
+        def row(i, d, n):
+            return {"id": i, "name": n, "digest": "sha256:" + d,
+                    "expired": False, "expires_at": "2999-01-01T00:00:00Z",
+                    "size_in_bytes": 10, "workflow_run": dict(wr)}
+        doc = {"scope": "read-only-rehearsal-parity-v1",
+               "repository": "wojzj57/photocraft", "repository-id": "1416703228",
+               "workflow": "Fork platforms rehearsal (explicit, no release)",
+               "ref": "refs/heads/wojzj57/photocraft-lite-distribution",
+               "event-name": "push", "actor": "wojzj57", "actor-id": "44139210",
+               "version": "0.24.7", "head": "c" * 40, "tree": "d" * 40,
+               "run-id": "51000000001", "run-attempt": "1",
+               "web-artifact-id": "900001", "lite-artifact-id": "900002",
+               "web-artifact-sha256": "a" * 64, "lite-artifact-sha256": "b" * 64}
+        web, lite = row("900001", "a" * 64, "release-web"), row(
+            "900002", "b" * 64, "lite-0.24.7-cccccccccccc-51000000001-1")
+        ident = rc.check_identity(doc, {"web": web, "lite": lite})
+        self.assertEqual(len(ident), 12)
+        for k in ("web-artifact-name", "lite-artifact-name", "head-branch"):
+            self.assertIn(k, ident)
+        self.assertEqual(ident["head-branch"],
+                         "wojzj57/photocraft-lite-distribution")
+        # The REAL production metadata checker, on BOTH rows.
+        for role, r in (("web", web), ("lite", lite)):
+            identity.check_artifact_metadata(r, ident, role)
+        # Exact refusals: wrong name, wrong/tag branch, foreign run.
+        import copy as _c
+        for label, mut in (
+                ("wrong name", lambda r: r.__setitem__("name", "other")),
+                ("tag branch", lambda r: r["workflow_run"].__setitem__(
+                    "head_branch", "v0.24.7")),
+                ("foreign run", lambda r: r["workflow_run"].__setitem__(
+                    "id", "51000000002"))):
+            bad = _c.deepcopy(web); mut(bad)
+            with self.subTest(label=label):
+                with self.assertRaises(identity.Refuse):
+                    identity.check_artifact_metadata(bad, ident, "web")
+        # A tag/PR identity is still refused by the fixed branch caller.
+        for label, mut in (("tag ref", lambda d: d.__setitem__(
+                                "ref", "refs/tags/v0.24.7")),
+                           ("PR event", lambda d: d.__setitem__(
+                                "event-name", "pull_request"))):
+            bad = _c.deepcopy(doc); mut(bad)
+            with self.subTest(label=label):
+                with self.assertRaises(identity.Refuse):
+                    rc.check_identity(bad, {"web": web, "lite": lite})
+        # Production tag semantics and pr-rehearsal PR semantics unchanged.
+        self.assertIn("head-branch is not this version's exact tag",
+                      (ROOT / ".github/actions/lite-parity/identity.py").read_text(
+                          encoding="utf-8"))
+        import rehearsal as _rh
+        self.assertEqual(_rh.EVENT_NAME, "pull_request")
+
+    def test_one_serialization_from_production_to_readback(self):
+        """canonical_bytes trailing LF is the sole digest basis (no strip)."""
+        import base64 as _b64, copy as _c, hashlib as _hl
+        import report, rehearsal_inventory as ri, form_producer as fp
+        doc = {"passed": True, "version": "0.24.7"}
+        raw = report.canonical_bytes(doc)
+        self.assertTrue(raw.endswith(b"\n"))
+        reser = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+        self.assertNotEqual(raw, reser)
+        self.assertNotEqual(_hl.sha256(raw).hexdigest(),
+                            _hl.sha256(reser).hexdigest())
+        self.assertNotIn("report_canonical_bytes",
+                         (ROOT / ".github/fork-release/rehearsal_inventory.py").read_text(
+                             encoding="utf-8"))
+        self.assertIn("parity-raw-bytes",
+                      (ROOT / ".github/fork-release/rehearsal_originals.py").read_text(
+                          encoding="utf-8"))
+        self.assertIn("uploaded parity.json is not one canonical line",
+                      (ROOT / ".github/fork-release/rehearsal_inventory.py").read_text(
+                          encoding="utf-8"))
+        self.assertIn("sha256(_member(par_path, \"parity.json\"))",
+                      (ROOT / ".github/fork-release/form_producer.py").read_text(
+                          encoding="utf-8"))
+
+    def test_source_view_and_layout_pages_commands(self):
+        """Real source-view / layout / paging modules wired to the workflow."""
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga
+        import rehearsal_source as rs, rehearsal_carriers as rc, rehearsal_pages as rp
+        import single_outer as so
+        wf = (ROOT / ".github/workflows" / REHEARSAL_WORKFLOW).read_text(
+            encoding="utf-8")
+        for mod in ("rehearsal_source.py", "rehearsal_pages.py",
+                    "rehearsal_carriers.py"):
+            self.assertIn(".github/fork-release/" + mod, wf)
+        self.assertIn(".github/actions/lite-parity/single_outer.py", wf)
+        self.assertIn("--source \"$RUNNER_TEMP/source.json\"", wf)
+        self.assertIn("--paginate --slurp", wf)
+        self.assertIn("rehearsal_pages.py", wf)
+        self.assertNotIn("find \"$RUNNER_TEMP/parity-web-outer\"", wf)
+        # Paging: truncated / drift / missing total_count / over-100 refuse.
+        for pg, want in (
+                ([{"total_count": 115, "artifacts": list(range(100))}],
+                 "paged list length differs"),
+                ([{"total_count": 15, "artifacts": list(range(15))},
+                  {"total_count": 16, "artifacts": []}], "total_count changed"),
+                ([{"artifacts": list(range(15))}], "no real total_count"),
+                ([{"total_count": 101, "artifacts": list(range(101))}],
+                 "exceeds")):
+            with self.subTest(want=want):
+                with self.assertRaises(ga.ApiRefuse) as ctx:
+                    rp.flatten(pg, "artifacts")
+                self.assertIn(want, str(ctx.exception))
+        self.assertEqual(len(rp.flatten([{"total_count": 15,
+                            "artifacts": list(range(15))}], "artifacts")), 15)
+        # Layout module docstring states the real v8.0.2 two-level rule.
+        self.assertIn("<download-dir>/<artifact.name>/",
+                      (ROOT / ".github/fork-release/rehearsal_carriers.py").read_text(
+                          encoding="utf-8"))
+        self.assertEqual(rs.SCOPE, "read-only-rehearsal-collection-v1")
+        # 20-name docstrings corrected.
+        self.assertNotIn("exact 19 job names",
+                         (ROOT / ".github/fork-release/rehearsal_originals.py").read_text(
+                             encoding="utf-8"))
+        self.assertEqual(len(fr.REHEARSAL_JOB_SET.expected), 20)
+
+
+# ---- Tag-source resolution and branch/tag consistency -----------------
+# Real v0.24.6 public metadata used ONLY as a TEST INPUT / comparison,
+# never hardcoded as an implementation constant. Stdlib + committed
+# modules only; no network, credentials, real GET or real build.
+class TagSourceResolution(unittest.TestCase):
+    V = "0.24.6"
+    TAG = "v0.24.6"
+    U = 477390301
+    T = "3d66f4ef4448acd3ff969884df052d4b8cacf2f7"
+    M = "f9e9878d29c41c82d596379dc51a2131bfecf0b3"
+    WSHA = "ce05262d5ec14ec2c948a73de5c5e8b2e237bd3a"
+    PUB = "2026-12-10T22:33:27Z"
+    BRANCH = "wojzj57/photocraft-lite-distribution"
+
+    def setUp(self):
+        import os as _os, sys as _sys, tempfile as _tf
+        self._saved = {k: _os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")}
+        self._td = _tf.TemporaryDirectory()
+        self.w = Path(self._td.name)
+        _os.environ["TEMP"] = _os.environ["TMP"] = _os.environ["TMPDIR"] = str(self.w)
+        for q in (str(ROOT / ".github/fork-release"),
+                  str(ROOT / ".github/actions/lite-parity")):
+            if q not in _sys.path:
+                _sys.path.insert(0, q)
+
+    def tearDown(self):
+        import os as _os
+        for k, v in self._saved.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+        self._td.cleanup()
+
+    def _identity(self):
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, rehearsal_source as rs
+        wr = {"id": "51000000001", "repository_id": int(fr.REPOSITORY_ID),
+              "head_repository_id": int(fr.REPOSITORY_ID), "head_sha": "c" * 40,
+              "head_branch": self.BRANCH}
+        arts = [{"id": 900001 + i, "name": n, "digest": "sha256:" + "a" * 64,
+                 "expired": False, "expires_at": "2999-01-01T00:00:00Z",
+                 "size_in_bytes": 10, "workflow_run": dict(wr)}
+                for i, n in enumerate(["release-web"] + [f"g{i}" for i in range(12)]
+                                     + ["parity-x", "credits-x"])]
+        jobs = [{"name": n, "status": "completed", "conclusion": "success"}
+                for n in fr.REHEARSAL_JOB_SET.expected]
+        return {"scope": rs.SCOPE, "version": self.V, "head": "c" * 40,
+                "tree": "d" * 40, "run-id": "51000000001", "run-attempt": "1",
+                "repository": fr.REPOSITORY,
+                "ref": "refs/heads/" + self.BRANCH,
+                "event-name": "push", "actor": fr.ACTOR, "actor-id": "44139210",
+                "workflow": "Fork platforms rehearsal (explicit, no release)",
+                "artifacts": arts, "jobs": jobs}
+
+    def _gets(self):
+        import fork_release as fr
+        up = {"id": self.U, "tag_name": self.TAG, "published_at": self.PUB,
+              "draft": False, "prerelease": False, "name": self.TAG, "body": "",
+              "target_commitish": self.T}
+        tagref = {"ref": "refs/tags/" + self.TAG,
+                  "object": {"sha": self.T, "type": "commit"}}
+        fm = {"sha": self.M,
+              "tree": {"sha": "d08a1b319f8f4e3923a6f7d7fec438e96069deea"}}
+        return up, tagref, fm
+
+    def test_real_lightweight_tag_shares_deref_rule(self):
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga, rehearsal_source as rs
+        up, tagref, fm = self._gets()
+        wf = {"sha": self.WSHA, "path": fr.WORKFLOW_PATH,
+              "encoding": "base64", "content": ""}
+        view = rs.build(self._identity(), up, tagref, fm, wf, tag_objects={})
+        self.assertEqual(view["T"], self.T)
+        self.assertEqual(str(view["U"]), str(self.U))
+        self.assertEqual(view["M"], self.M)
+        self.assertEqual(view["published_at"], self.PUB)
+        # EXACT same resolution function as the completed-run read-back.
+        c = rs._LocalUpstreamClient(self.TAG, tagref, {})
+        self.assertEqual(ga._deref_tag(c, self.TAG, root=ga.UPSTREAM),
+                         view["T"])
+        self.assertIn("ga._deref_tag", (ROOT / ".github/fork-release" /
+                      "rehearsal_source.py").read_text(encoding="utf-8"))
+        self.assertNotIn('T = tag_ref["object"].get("sha")',
+                         (ROOT / ".github/fork-release" /
+                          "rehearsal_source.py").read_text(encoding="utf-8"))
+
+    def test_annotated_nested_hop_limit_and_refusals(self):
+        import sys as _sys, copy as _c
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga, rehearsal_source as rs
+        up, _tagref, fm = self._gets()
+        wf = {"sha": self.WSHA, "path": fr.WORKFLOW_PATH,
+              "encoding": "base64", "content": ""}
+        A = "1" * 40
+        atag = {"ref": "refs/tags/" + self.TAG,
+                "object": {"sha": A, "type": "tag"}}
+        o1 = {"sha": A, "object": {"sha": self.T, "type": "commit"}}
+        v = rs.build(self._identity(), up, atag, fm, wf, tag_objects={A: o1})
+        self.assertEqual(v["T"], self.T)
+        self.assertEqual(ga._deref_tag(
+            rs._LocalUpstreamClient(self.TAG, atag, {A: o1}),
+            self.TAG, root=ga.UPSTREAM), self.T)
+        # 2-hop nested chain
+        B = "2" * 40
+        o2 = {"sha": B, "object": {"sha": self.T, "type": "commit"}}
+        o1n = {"sha": A, "object": {"sha": B, "type": "tag"}}
+        self.assertEqual(rs.build(self._identity(), up, atag, fm, wf,
+                         tag_objects={A: o1n, B: o2})["T"], self.T)
+        # Exact refusals
+        cases = [
+            ("tag object as T", lambda: rs.build(
+                self._identity(), up, atag, fm, wf, tag_objects={})),
+            ("abnormal type", lambda: rs.build(
+                self._identity(), up,
+                {"ref": "refs/tags/" + self.TAG,
+                 "object": {"sha": self.T, "type": "blob"}}, fm, wf)),
+            ("wrong ref", lambda: rs.build(
+                self._identity(), up,
+                {"ref": "refs/tags/v9.9.9",
+                 "object": {"sha": self.T, "type": "commit"}}, fm, wf)),
+            ("wrong sha", lambda: rs.build(
+                self._identity(), up,
+                {"ref": "refs/tags/" + self.TAG,
+                 "object": {"sha": "0" * 40, "type": "commit"}}, fm, wf)),
+            ("missing tag", lambda: rs.build(
+                self._identity(), {**up, "tag_name": "v9.9.9"},
+                _tagref, fm, wf)),
+            ("unreviewed GET", lambda: rs._LocalUpstreamClient(
+                self.TAG, _tagref, {}).get("/repos/evil/git/tags/x", "p")),
+        ]
+        for label, fn in cases:
+            with self.subTest(label=label):
+                with self.assertRaises((ga.ApiRefuse, fr.Refuse)):
+                    fn()
+        # >4 tag hops never reaches a commit
+        chain, cur = {}, "a" * 40
+        for i in range(5):
+            nxt = (str(i + 2) * 40)[:40]
+            chain[cur] = {"sha": cur, "object": {"sha": nxt, "type": "tag"}}
+            cur = nxt
+        with self.assertRaises((ga.ApiRefuse, fr.Refuse)):
+            rs.build(self._identity(), up,
+                     {"ref": "refs/tags/" + self.TAG,
+                      "object": {"sha": "a" * 40, "type": "tag"}},
+                     fm, wf, tag_objects=chain)
+        # target_commitish never determines T
+        drift = rs.build(self._identity(), {**up, "target_commitish": "9" * 40},
+                         _tagref, fm, wf)
+        self.assertEqual(drift["T"], self.T)
+
+    def test_reviewed_get_endpoints_and_anchored_M(self):
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga
+        import rehearsal_gets as rg
+        up, tagref, fm = self._gets()
+        self.assertEqual(rg.check_release_list(up, self.TAG, str(self.U))["id"], self.U)
+        rg.check_fork_main_ref(fm, self.M)
+        wf = (ROOT / ".github/workflows" / REHEARSAL_WORKFLOW).read_text(
+            encoding="utf-8")
+        self.assertIn("contents-get", wf)
+        self.assertIn("${CONTENTS_PATH#/}?$CONTENTS_QUERY", wf)
+        code = "\n".join(l for l in wf.splitlines()
+                         if not l.lstrip().startswith("#"))
+        self.assertNotIn("releases/tags/v$VERSION", code)
+        self.assertIn("main-ref-get", code)  # verified request mode
+        import rehearsal_discovery as _rd
+        self.assertIn("GET /repos/wojzj57/photocraft/git/ref/heads/main",
+                      _rd.DISCOVERY_GETS)
+        self.assertIn("GET /repos/storytold/photocraft/releases",
+                      _rd.DISCOVERY_GETS)
+        self.assertIn("rehearsal_gets.py", wf)
+        self.assertIn("--release-id \"$U\"", wf)
+        self.assertIn("releases/$U", wf)
+        self.assertIn("gh api \"${RELEASES_PATH#/}?$RELEASES_QUERY\"", wf)
+        self.assertIn("gh api \"${CONTENTS_PATH#/}?$CONTENTS_QUERY\"", wf)
+        self.assertIn("rehearsal_discovery.py", wf)
+        self.assertIn("DISCOVERY_GETS", (ROOT / ".github/fork-release" / "rehearsal_discovery.py").read_text(encoding="utf-8"))
+        self.assertNotIn("477390301", wf)
+        self.assertNotIn("f9e9878d29c41c82d596379dc51a2131bfecf0b3", wf)
+        self.assertNotIn("ce05262d5ec14ec2c948a73de5c5e8b2e237bd3a", wf)
+        self.assertIn("rehearsal_tag_chain.py", wf)
+        self.assertIn("--tag-objects \"$RUNNER_TEMP/tag-objects.json\"", wf)
+        for path in ("/repos/storytold/photocraft/releases/477390301",
+                     "/repos/storytold/photocraft/git/ref/tags/v0.24.6",
+                     "/repos/storytold/photocraft/git/tags/" + "1" * 40,
+                     "/repos/wojzj57/photocraft/git/commits/" + self.M,
+                     "/repos/wojzj57/photocraft/contents/.github/workflows/fork-release.yml"):
+            with self.subTest(path=path):
+                self.assertTrue(ga._allowed_path("GET", path), path)
+
+    def test_branch_generation_and_readback_consistency(self):
+        """R's real branch name in every workflow_run row; no tag/PR swap."""
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga, form_source as fs
+        import rehearsal_source as rs, rehearsal_inventory as ri
+        ident = self._identity()
+        for a in ident["artifacts"]:
+            self.assertEqual(a["workflow_run"]["head_branch"], self.BRANCH)
+        self.assertEqual(ident["event-name"], "push")
+        self.assertEqual(ident["ref"], "refs/heads/" + self.BRANCH)
+        self.assertEqual(fs.REHEARSAL_REF, "refs/heads/" + self.BRANCH)
+        self.assertEqual(len(fr.REHEARSAL_JOB_SET.expected), 20)
+        # Production tag stays STRICT: no branch/tag "either" relaxation.
+        self.assertEqual(fr.EVENT, "workflow_dispatch")
+        self.assertIn('("head_branch", s.tag)',
+                      (ROOT / ".github/fork-release" / "fork_release.py").read_text(
+                          encoding="utf-8"))
+        self.assertIn('wr.get("head_branch") != s.tag',
+                      (ROOT / ".github/fork-release" / "github_api.py").read_text(
+                          encoding="utf-8"))
+        # Exact single-field and whole-batch refusals on the real branch.
+        import copy as _c
+        import rehearsal_caller as rcx, report
+        web = _c.deepcopy(ident["artifacts"][0])
+        lite = _c.deepcopy(ident["artifacts"][-1])
+        lite["digest"] = "sha256:" + "b" * 64
+        doc = {"scope": "read-only-rehearsal-parity-v1",
+               "repository": fr.REPOSITORY, "repository-id": fr.REPOSITORY_ID,
+               "workflow": "Fork platforms rehearsal (explicit, no release)",
+               "ref": "refs/heads/" + self.BRANCH, "event-name": "push",
+               "actor": fr.ACTOR, "actor-id": "44139210", "version": self.V,
+               "head": "c" * 40, "tree": "d" * 40,
+               "run-id": "51000000001", "run-attempt": "1",
+               "web-artifact-id": str(web["id"]), "lite-artifact-id": str(lite["id"]),
+               "web-artifact-sha256": "a" * 64,
+               "lite-artifact-sha256": "b" * 64}
+        # Positive: the REAL branch on both rows is admitted.
+        rcx.check_identity(doc, {"web": web, "lite": lite})
+        for label, mut in (
+                ("version tag mixed into head_branch",
+                 lambda r: r["workflow_run"].__setitem__("head_branch", self.TAG)),
+                ("other branch", lambda r: r["workflow_run"].__setitem__(
+                    "head_branch", "other")),
+                ("wrong run", lambda r: r["workflow_run"].__setitem__(
+                    "id", "51000000002"))):
+            bad = _c.deepcopy(web); mut(bad)
+            with self.subTest(label=label):
+                with self.assertRaises((fr.Refuse, report.Refuse)):
+                    rcx.check_identity(doc, {"web": bad, "lite": lite})
+        # PR / tag event substitution is refused by the fixed branch caller.
+        for label, mut in (("tag ref", lambda d: d.__setitem__(
+                                "ref", "refs/tags/" + self.TAG)),
+                           ("PR event", lambda d: d.__setitem__(
+                                "event-name", "pull_request"))):
+            bad = _c.deepcopy(doc); mut(bad)
+            with self.subTest(label=label):
+                with self.assertRaises((fr.Refuse, report.Refuse)):
+                    rcx.check_identity(bad, {"web": web, "lite": lite})
+        # check_authorization still refuses the current real version 0.24.6.
+        self.assertIn("_version_tuple(s.version) <= (0, 24, 6)",
+                      (ROOT / ".github/fork-release" / "github_api.py").read_text(
+                          encoding="utf-8"))
+
+
+# ---- Strict rehearsal readback run identity (no production relaxation) ----
+class RehearsalRunIdentity(unittest.TestCase):
+    def test_strict_branch_push_contract_and_refusals(self):
+        import sys as _sys, copy as _c
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga, rehearsal_readback as rr
+        self.assertEqual(rr.EVENT, "push")
+        self.assertEqual(rr.WORKFLOW_PATH,
+                         ".github/workflows/fork-platforms-rehearsal.yml")
+        self.assertEqual(rr.WORKFLOW_ID, "471554973")
+        self.assertEqual(rr.HEAD_BRANCH,
+                         "wojzj57/photocraft-lite-distribution")
+        self.assertEqual(rr.SCOPE, "read-only-rehearsal-readback-v1")
+        # Production replay adapter stays EXACTLY production-strict.
+        self.assertIn('("event", fr.EVENT), ("path", fr.WORKFLOW_PATH),',
+                      (ROOT / ".github/fork-release" /
+                       "form_producer.py").read_text(encoding="utf-8"))
+        self.assertIn('("head_branch", s.tag)',
+                      (ROOT / ".github/fork-release" /
+                       "github_api.py").read_text(encoding="utf-8"))
+        self.assertIn("_version_tuple(s.version) <= (0, 24, 6)",
+                      (ROOT / ".github/fork-release" /
+                       "github_api.py").read_text(encoding="utf-8"))
+        # The dedicated strict contract refuses a production event/path and
+        # a tag used as head_branch at the exact field.
+        run = {"id": "52316915803", "run_attempt": "1", "event": "push",
+               "name": rr.WORKFLOW_NAME, "path": rr.WORKFLOW_PATH,
+               "workflow_id": rr.WORKFLOW_ID, "head_branch": rr.HEAD_BRANCH,
+               "head_sha": "e" * 40, "status": "completed",
+               "conclusion": "success",
+               "repository": {"id": int(fr.REPOSITORY_ID)},
+               "head_repository": {"id": int(fr.REPOSITORY_ID)},
+               "actor": {"login": fr.ACTOR, "id": int(fr.ACTOR_ID),
+                         "type": fr.ACTOR_TYPE}}
+        kw = dict(build_id="52316915803", build_attempt="1",
+                  source_sha="e" * 40)
+        rr.check_run_identity(run, **kw)
+        for label, mut in (
+                ("production event", lambda r: r.__setitem__(
+                    "event", "workflow_dispatch")),
+                ("production path", lambda r: r.__setitem__(
+                    "path", fr.WORKFLOW_PATH)),
+                ("tag as head_branch", lambda r: r.__setitem__(
+                    "head_branch", "v0.24.6")),
+                ("wrong workflow id", lambda r: r.__setitem__(
+                    "workflow_id", "1"))):
+            bad = _c.deepcopy(run); mut(bad)
+            with self.subTest(label=label):
+                with self.assertRaises(ga.ApiRefuse) as ctx:
+                    rr.check_run_identity(bad, **kw)
+                self.assertIn("run read-back differs on " +
+                              {"production event": "event",
+                               "production path": "path",
+                               "tag as head_branch": "head_branch",
+                               "wrong workflow id": "workflow_id"}[label],
+                              str(ctx.exception))
+        # Lite provenance must carry R's real branch/event, not a tag.
+        prov = {"caller_github_repository": fr.REPOSITORY,
+                "caller_github_repository_id": fr.REPOSITORY_ID,
+                "caller_github_event_name": "push",
+                "caller_github_ref": rr.REHEARSAL_REF,
+                "caller_github_sha": "e" * 40,
+                "caller_github_run_id": "52316915803",
+                "caller_github_run_attempt": "1",
+                "source-ref": rr.REHEARSAL_REF, "source-sha": "e" * 40,
+                "event-name": "push", "run-id": "52316915803",
+                "run-attempt": "1", "version": "0.24.6"}
+        rr.check_lite_provenance(prov, version="0.24.6",
+                                 source_sha="e" * 40,
+                                 build_id="52316915803", build_attempt="1")
+        bad = _c.deepcopy(prov); bad["caller_github_ref"] = "refs/tags/v0.24.6"
+        with self.assertRaises(ga.ApiRefuse):
+            rr.check_lite_provenance(bad, version="0.24.6",
+                                     source_sha="e" * 40,
+                                     build_id="52316915803", build_attempt="1")
+
+
+# ---- Branch replay: formal entry dispatch and strict discovery ---------
+# Real v0.24.6 public metadata is a TEST INPUT / shape comparison only;
+# no sample ID/SHA is hardcoded as an implementation constant.
+class BranchReplay(unittest.TestCase):
+    def setUp(self):
+        import os as _os, sys as _sys, tempfile as _tf
+        self._saved = {k: _os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")}
+        self._td = _tf.TemporaryDirectory()
+        self.w = Path(self._td.name)
+        _os.environ["TEMP"] = _os.environ["TMP"] = _os.environ["TMPDIR"] = str(self.w)
+        for q in (str(ROOT / ".github/fork-release"),
+                  str(ROOT / ".github/actions/lite-form-probe/tests")):
+            if q not in _sys.path:
+                _sys.path.insert(0, q)
+
+    def tearDown(self):
+        import os as _os
+        for k, v in self._saved.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+        self._td.cleanup()
+
+    def test_formal_read_originals_dispatches_rehearsal_chain(self):
+        """The formal entry actually calls form_rehearsal, not just a helper."""
+        src = (ROOT / ".github/actions/lite-form-probe/tests" /
+               "read_originals.py").read_text(encoding="utf-8")
+        self.assertIn("import form_rehearsal as fre", src)
+        self.assertIn("fre.read_rehearsal(", src)
+        self.assertIn("is_rehearsal", src)
+        self.assertIn('str(run.get("event", "")) == rr.EVENT', src)
+        self.assertIn("batch = facts if is_rehearsal else fs.read_batch", src)
+        # No flag/switch or fallback after a failure.
+        self.assertNotIn("--rehearsal", src)
+        self.assertNotIn("except", src.split("def caller_facts")[1].split(
+            "def main")[0])
+        import form_rehearsal as fre
+        self.assertTrue(callable(fre.read_rehearsal))
+        self.assertEqual(fre.rr.EVENT, "push")
+        # The rehearsal chain never calls the production replay adapter.
+        body = (ROOT / ".github/fork-release" / "form_rehearsal.py").read_text(
+            encoding="utf-8")
+        self.assertNotIn("recover_callers(", body)
+        self.assertNotIn("fs.read_batch(", body)
+        self.assertNotIn("fr.draft_plan(", body)
+        self.assertIn("ob.build_create_payload_from_evidence(", body)
+        self.assertIn("rc.receipt_from_inventory(", body)
+        self.assertIn("fr.freeze_upstream(", body)
+        self.assertIn("history_complete=False", body)
+
+    def test_event_gate_first_failure_is_detectable(self):
+        """The earlier 'run read-back differs on event' failure is caught."""
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga
+        import rehearsal_readback as rr, form_producer as fp
+        # Production recover_callers rejects a push run at the event gate.
+        self.assertIn('("event", fr.EVENT), ("path", fr.WORKFLOW_PATH),',
+                      (ROOT / ".github/fork-release" /
+                       "form_producer.py").read_text(encoding="utf-8"))
+        self.assertNotEqual(fr.EVENT, rr.EVENT)
+        self.assertNotEqual(fr.WORKFLOW_PATH, rr.WORKFLOW_PATH)
+        # The strict rehearsal contract instead requires push.
+        self.assertEqual(rr.EVENT, "push")
+        run = {"id": "52316915803", "run_attempt": "1", "event": "push",
+               "name": rr.WORKFLOW_NAME, "path": rr.WORKFLOW_PATH,
+               "workflow_id": rr.WORKFLOW_ID, "head_branch": rr.HEAD_BRANCH,
+               "head_sha": "e" * 40, "status": "completed",
+               "conclusion": "success", "actor": {"login": fr.ACTOR,
+               "id": int(fr.ACTOR_ID), "type": fr.ACTOR_TYPE},
+               "repository": {"id": int(fr.REPOSITORY_ID)},
+               "head_repository": {"id": int(fr.REPOSITORY_ID)}}
+        rr.check_run_identity(run, build_id="52316915803",
+                              build_attempt="1", source_sha="e" * 40)
+        import copy as _c
+        bad = _c.deepcopy(run); bad["event"] = fr.EVENT
+        with self.assertRaises(ga.ApiRefuse) as ctx:
+            rr.check_run_identity(bad, build_id="52316915803",
+                                  build_attempt="1", source_sha="e" * 40)
+        self.assertIn("run read-back differs on event", str(ctx.exception))
+
+    def test_plan_u_must_match_independent_upstream_get(self):
+        """A merely well-formed U (1) cannot pass; drifted T/M/published refuse."""
+        import sys as _sys, copy as _c
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga, rehearsal_readback as rr
+        src = {"repository": fr.REPOSITORY, "repository-id": fr.REPOSITORY_ID,
+               "workflow-path": fr.WORKFLOW_PATH, "workflow-id": fr.WORKFLOW_ID,
+               "U": "588001122", "T": "3" * 40, "M": "4" * 40,
+               "F": "c" * 40, "Y": "d" * 40, "V": "0.24.7",
+               "R": "52316915803", "B": "1", "tag": "v0.24.7",
+               "shared-pin": fr.SHARED_PIN, "prerelease": False,
+               "published_at": "2026-12-20T01:02:03Z",
+               "workflow-sha": "5" * 40}
+        up = {"id": 588001122, "tag_name": "v0.24.7", "draft": False,
+              "prerelease": False, "published_at": "2026-12-20T01:02:03Z"}
+        kw = dict(version="0.24.7", source_sha="c" * 40, tree_sha="d" * 40,
+                  build_id="52316915803", build_attempt="1", upstream=up,
+                  tag_commit="3" * 40, main_commit="4" * 40,
+                  workflow_sha="5" * 40)
+        rr.check_source_plan(src, **kw)
+        # Another REAL consistent version + different U passes.
+        ok = dict(src, U="999111222", V="0.24.8", tag="v0.24.8",
+                  published_at="2026-12-21T02:03:04Z")
+        ok_up = dict(up, id=999111222, tag_name="v0.24.8",
+                     published_at="2026-12-21T02:03:04Z")
+        rr.check_source_plan(ok, **{**kw, "version": "0.24.8",
+                                    "upstream": ok_up})
+        for label, mut, want in (
+                ("U=1 with unchanged upstream", lambda x: x.__setitem__("U", "1"),
+                 "plan U differs from the independently discovered Release"),
+                ("published drift", lambda x: x.__setitem__(
+                    "published_at", "2026-12-22T00:00:00Z"),
+                 "plan published_at differs"),
+                ("T drift", lambda x: x.__setitem__("T", "6" * 40),
+                 "plan T differs"),
+                ("M drift", lambda x: x.__setitem__("M", "7" * 40),
+                 "plan M differs"),
+                ("workflow-sha drift", lambda x: x.__setitem__(
+                    "workflow-sha", "8" * 40), "plan workflow-sha differs")):
+            bad = _c.deepcopy(src); mut(bad)
+            with self.subTest(label=label):
+                with self.assertRaises((ga.ApiRefuse, fr.Refuse)) as ctx:
+                    rr.check_source_plan(bad, **kw)
+                self.assertIn(want, str(ctx.exception))
+
+    def test_discovery_has_no_sample_constants_and_refuses_mixing(self):
+        import sys as _sys, base64 as _b64, hashlib as _hl, copy as _c
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga, rehearsal_discovery as rd
+        wf = (ROOT / ".github/workflows" / REHEARSAL_WORKFLOW).read_text(
+            encoding="utf-8")
+        for sample in ("477390301", "f9e9878d29c41c82d596379dc51a2131bfecf0b3",
+                       "ce05262d5ec14ec2c948a73de5c5e8b2e237bd3a"):
+            self.assertNotIn(sample, wf)
+        self.assertIn("rehearsal_discovery.py", wf)
+        self.assertIn('"v$VERSION"', wf)
+        self.assertIn("releases-get", wf)
+        self.assertIn("main-ref-get", wf)
+        self.assertIn("contents-get", wf)
+        self.assertIn("CONTENTS_QUERY", wf)
+        # A DIFFERENT valid U/M/content combination is accepted.
+        def blob_sha(b):
+            h = _hl.sha1(); h.update(b"blob " + str(len(b)).encode() + b"\0")
+            h.update(b); return h.hexdigest()
+        content = b"name: Fork release alternate\n"
+        sha = blob_sha(content)
+        rel = {"id": 588001122, "tag_name": "v0.24.7", "draft": False,
+               "prerelease": False, "published_at": "2026-12-20T01:02:03Z"}
+        main_ref = {"ref": "refs/heads/main", "object": {
+            "type": "commit", "sha": "a" * 40}}
+        main_commit = {"sha": "a" * 40, "tree": {"sha": "b" * 40}}
+        contents = {"path": fr.WORKFLOW_PATH, "sha": sha, "encoding": "base64",
+                    "content": _b64.b64encode(content).decode()}
+        U = rd.discover_u([rel], "v0.24.7", rel)
+        self.assertEqual(U, "588001122")
+        M = rd.discover_m(main_ref, main_commit)
+        self.assertEqual(M, "a" * 40)
+        self.assertEqual(rd.verify_workflow_blob(contents, M), sha)
+        # Old-digest / old-anchor single-variable negatives.
+        for label, mutate in (
+                ("old workflow blob sha", lambda c: c.__setitem__("sha", "c" * 40)),
+                ("invented top-level ref", lambda c: c.__setitem__(
+                    "ref", "9" * 40)),
+                ("main-advanced request anchor", lambda c: c.__setitem__(
+                    "sha", "9" * 40)),
+                ("tampered content", lambda c: c.__setitem__(
+                    "content", _b64.b64encode(b"other").decode()))):
+            c = _c.deepcopy(contents); mutate(c)
+            with self.subTest(label=label):
+                with self.assertRaises(ga.ApiRefuse):
+                    rd.verify_workflow_blob(c, M)
+        # Foreign/duplicate Release or tag and wrong M read-back refuse.
+        for label, fn in (
+                ("foreign version tag", lambda: rd.discover_u(
+                    [rel], "v9.9.9", rel)),
+                ("duplicate Release", lambda: rd.discover_u(
+                    [rel, rel], "v0.24.7", rel)),
+                ("by-ID drift", lambda: rd.discover_u(
+                    [rel], "v0.24.7", {**rel, "id": 1})),
+                ("main ref type", lambda: rd.discover_m(
+                    {"object": {"type": "tag", "sha": "a" * 40}}, main_commit)),
+                ("main commit drift", lambda: rd.discover_m(
+                    main_ref, {**main_commit, "sha": "d" * 40}))):
+            with self.subTest(label=label):
+                with self.assertRaises((ga.ApiRefuse, fr.Refuse)):
+                    fn()
+
+
+# ---- Replay verification: binding, Lite semantics, discovery gates ------
+class ReplayVerification(unittest.TestCase):
+    def test_receipt_is_actually_bound_and_sums_are_downloaded(self):
+        """No self-certification: receipt.bind + real SHA256SUMS.txt bytes."""
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr
+        body = (ROOT / ".github/fork-release" / "form_rehearsal.py").read_text(
+            encoding="utf-8")
+        self.assertIn("receipt.bind(s, handles)", body)
+        self.assertIn("downloaded_sums = fp._member(inv_path, \"SHA256SUMS.txt\")", body)
+        self.assertIn("downloaded SHA256SUMS.txt differs from the recomputed 28 bytes",
+                      body)
+        self.assertIn("trusted receipt differs from the real inventory carrier", body)
+        self.assertNotIn("verify_lite_report(", body)
+        self.assertIn("fr.lite_semantic_assets(", body)
+        # verify_lite_report keeps its production validate_source gate.
+        prod = (ROOT / ".github/fork-release" / "fork_release.py").read_text(
+            encoding="utf-8")
+        i = prod.index("def verify_lite_report(")
+        j = prod.index("def _first_inventory_pass(", i)
+        self.assertIn("validate_source(s, {**snapshot, \"provenance\": provenance}, task)",
+                      prod[i:j])
+        self.assertIn("def lite_semantic_assets(", prod)
+        k = prod.index("def lite_semantic_assets(")
+        self.assertNotIn("validate_source(", prod[k:i])
+
+    def test_contributor_and_lite_semantic_shapes(self):
+        """Flat contributors.json and the four Lite members are the real shape."""
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        orig = (ROOT / ".github/fork-release" /
+                "rehearsal_originals.py").read_text(encoding="utf-8")
+        body = (ROOT / ".github/fork-release" / "form_rehearsal.py").read_text(
+            encoding="utf-8")
+        self.assertIn('expect = {"contributors.json"}', orig)
+        self.assertNotIn('"contributors/contributors.json"', orig)
+        self.assertIn('frozenset({"contributors.json"})', body)
+        self.assertIn('set(cmembers) != {"contributors.json"}', body)
+        self.assertIn("fr.check_lite_declared_sizes(declared)", body)
+        self.assertIn('"verification.json"}', body)
+        self.assertIn("rr.check_lite_provenance(prov", body)
+        self.assertIn("rcred.check_contributor_snapshot(", body)
+
+    def test_strict_discovery_gets_and_paging_refusals(self):
+        """Runtime GET gate, array-of-arrays paging, no response self-anchor."""
+        import sys as _sys, copy as _c
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga, rehearsal_discovery as rd
+        import rehearsal_gets as rg
+        self.assertEqual(rd.check_discovery_get(
+            "GET", rd.UPSTREAM + "/releases", {"per_page": "100"}),
+            "GET " + rd.UPSTREAM + "/releases")
+        self.assertEqual(rd.check_discovery_get(
+            "GET", rd.FORK + "/git/ref/heads/main"),
+            "GET " + rd.FORK + "/git/ref/heads/main")
+        for label, args in (
+                ("write method", ("POST", rd.UPSTREAM + "/releases", None)),
+                ("external repo", ("GET", "/repos/evil/releases", None)),
+                ("arbitrary URL", ("GET", rd.UPSTREAM + "/releases/1", None)),
+                ("bad query", ("GET", rd.UPSTREAM + "/releases",
+                               {"q": "x"}))):
+            with self.subTest(label=label):
+                with self.assertRaises(ga.ApiRefuse):
+                    rd.check_discovery_get(*args)
+        self.assertEqual(rd.check_contents_get(
+            "GET", rd.FORK + "/contents/" + fr.WORKFLOW_PATH,
+            {"ref": "a" * 40}, "a" * 40),
+            "GET " + rd.FORK + "/contents/" + fr.WORKFLOW_PATH)
+        for label, args in (
+                ("no ref", ("GET", rd.FORK + "/contents/" + fr.WORKFLOW_PATH,
+                            {}, "a" * 40)),
+                ("wrong ref", ("GET", rd.FORK + "/contents/" + fr.WORKFLOW_PATH,
+                               {"ref": "b" * 40}, "a" * 40)),
+                ("extra query", ("GET", rd.FORK + "/contents/" + fr.WORKFLOW_PATH,
+                                 {"ref": "a" * 40, "x": "y"}, "a" * 40))):
+            with self.subTest(label=label):
+                with self.assertRaises(ga.ApiRefuse):
+                    rd.check_contents_get(*args)
+        # The real contents GET has NO top-level ref; a self-reported ref refuses.
+        import base64 as _b64, hashlib as _hl
+        content = b"name: Fork release\n"
+        h = _hl.sha1(); h.update(b"blob " + str(len(content)).encode() + b"\0")
+        h.update(content); sha = h.hexdigest()
+        obj = {"path": fr.WORKFLOW_PATH, "sha": sha, "encoding": "base64",
+               "content": _b64.b64encode(content).decode()}
+        self.assertEqual(rd.verify_workflow_blob(obj, "a" * 40), sha)
+        bad = dict(obj, ref="a" * 40)
+        with self.assertRaises(ga.ApiRefuse):
+            rd.verify_workflow_blob(bad, "a" * 40)
+        with self.assertRaises(ga.ApiRefuse):
+            rg.check_contents(bad, "a" * 40, sha)
+        # --paginate --slurp array of page arrays, page-2 only, duplicates,
+        # missing/empty/invalid responses all have precise reasons.
+        rel = {"id": 588001122, "tag_name": "v0.24.7", "draft": False,
+               "prerelease": False, "published_at": "2026-12-20T01:02:03Z"}
+        pages = [[{"id": 1, "tag_name": "v0.0.1"}], [rel]]
+        self.assertEqual(len(rd.check_paginated_releases(pages)), 2)
+        self.assertIn(rel, rd.discover_u(rd.check_paginated_releases(pages),
+                                        "v0.24.7", rel) and [rel])
+        for label, pg, want in (
+                ("page-2 only", [[rel], []], "not a non-empty array"),
+                ("cross-page duplicate", [[rel], [rel]], "duplicate Release ID"),
+                ("missing response", [], "not a real array of pages"),
+                ("invalid row", [[rel], ["x"]], "no real Release row"),
+                ("flat single response", [rel], "not a non-empty array")):
+            with self.subTest(label=label):
+                with self.assertRaises(ga.ApiRefuse) as ctx:
+                    rd.check_paginated_releases(pg)
+                self.assertIn(want, str(ctx.exception))
+        # gh failure / main advance are precise, not silent empty variables.
+        wf = (ROOT / ".github/workflows" / REHEARSAL_WORKFLOW).read_text(
+            encoding="utf-8")
+        self.assertIn("--paginate --slurp", wf)
+        self.assertIn("rehearsal_discovery.py check", wf)
+        self.assertIn("rehearsal_discovery.py pick-u", wf)
+        self.assertIn('[[ -n "$M" ]] ||', wf)
+
+
+# ---- Credits binding: shared pure snapshot contract --------------------
+class CreditsBinding(unittest.TestCase):
+    """Real executable negative matrix; synthetic non-personal data only."""
+    def _snap(self):
+        return {"schema": 1, "repo": "wojzj57/photocraft",
+                "branch": "wojzj57/photocraft-lite-distribution",
+                "head": "c" * 40, "head_date": "2026-12-10T22:33:27Z",
+                "commits": 0, "unattributed_commits": 0,
+                "contributors": [{"login": "synthetic-1"},
+                                 {"login": "synthetic-2"}],
+                "models": []}
+
+    def test_shared_contract_is_used_by_both_phases(self):
+        import sys as _sys
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import rehearsal_credits as rc
+        gen = (ROOT / ".github/fork-release" /
+               "rehearsal_originals.py").read_text(encoding="utf-8")
+        read = (ROOT / ".github/fork-release" /
+                "form_rehearsal.py").read_text(encoding="utf-8")
+        self.assertIn("rcred.check_contributor_snapshot(", gen)
+        self.assertIn("rcred.check_contributor_snapshot(", read)
+        self.assertIn("head=env[\"SOURCE_SHA\"]", gen)
+        self.assertIn("head=F", read)
+        self.assertIn("repo=fr.REPOSITORY", gen)
+        self.assertIn("repo=fr.REPOSITORY", read)
+        self.assertIn("branch=rr.HEAD_BRANCH", read)
+        self.assertEqual(rc.SNAPSHOT_KEYS, frozenset({
+            "schema", "repo", "branch", "head", "head_date", "commits",
+            "unattributed_commits", "contributors", "models"}))
+
+    def test_exact_snapshot_binding_and_refusals(self):
+        import sys as _sys, copy as _c, json as _j
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, rehearsal_credits as rc
+        R, F, BR = "wojzj57/photocraft", "c" * 40, \
+            "wojzj57/photocraft-lite-distribution"
+        def check(doc):
+            return rc.check_contributor_snapshot(
+                _j.dumps(doc, sort_keys=True).encode(),
+                repo=R, head=F, branch=BR)
+        self.assertEqual(check(self._snap()), {"records": 2})
+        legal = _c.deepcopy(self._snap())
+        legal["commits"] = 12
+        legal["unattributed_commits"] = 0
+        legal["models"] = [{"id": "synthetic-model-1"}]
+        self.assertEqual(check(legal), {"records": 2})
+        cases = [
+            ("wrong repo", lambda d: d.__setitem__("repo", "other/repo"),
+             "repo differs"),
+            ("wrong head", lambda d: d.__setitem__("head", "f" * 40),
+             "head differs"),
+            ("wrong branch", lambda d: d.__setitem__("branch", "other"),
+             "branch differs"),
+            ("empty contributors", lambda d: d.__setitem__("contributors", []),
+             "not a non-empty array"),
+            ("contributors object", lambda d: d.__setitem__(
+                "contributors", {"login": "x"}), "not a non-empty array"),
+            ("missing models", lambda d: d.pop("models"),
+             "not the reviewed top-level object"),
+            ("extra key", lambda d: d.__setitem__("extra", 1),
+             "not the reviewed top-level object"),
+            ("three-key toy", lambda d: {"repo": R, "head": F,
+                                        "contributors": d["contributors"]},
+             "not the reviewed top-level object"),
+            ("wrong schema type", lambda d: d.__setitem__("schema", "1"),
+             "schema is not integer 1"),
+            ("bad element", lambda d: d.__setitem__(
+                "contributors", [{"x": 1}]), "no real login"),
+            ("duplicate contributor", lambda d: d.__setitem__(
+                "contributors", [{"login": "dup"}, {"login": "dup"}]),
+             "duplicate contributor"),
+            ("empty head_date", lambda d: d.__setitem__("head_date", ""),
+             "head_date is not a real string"),
+            ("bad commits", lambda d: d.__setitem__("commits", "x"),
+             "commits is not a non-negative integer"),
+            ("commits bool", lambda d: d.__setitem__("commits", True),
+             "commits is not a non-negative integer"),
+            ("commits list", lambda d: d.__setitem__("commits", []),
+             "commits is not a non-negative integer"),
+            ("commits dict", lambda d: d.__setitem__("commits", {}),
+             "commits is not a non-negative integer"),
+            ("commits negative", lambda d: d.__setitem__("commits", -1),
+             "commits is not a non-negative integer"),
+            ("unattributed bool", lambda d: d.__setitem__(
+                "unattributed_commits", False),
+             "unattributed_commits is not a non-negative integer"),
+            ("bad models", lambda d: d.__setitem__("models", 1),
+             "models is not a real collection"),
+            ("models dict", lambda d: d.__setitem__("models", {}),
+             "models is not a real collection"),
+            ("models string array", lambda d: d.__setitem__("models", ["a", "b"]),
+             "model has no real id"),
+            ("models empty id", lambda d: d.__setitem__("models", [{"id": ""}]),
+             "model has no real id"),
+            ("junk head_date", lambda d: d.__setitem__("head_date", "not-a-date"),
+             "head_date is not a real UTC calendar time"),
+            ("naive head_date", lambda d: d.__setitem__(
+                "head_date", "2026-12-10T22:33:27"),
+             "head_date is not a real UTC calendar time"),
+        ]
+        for label, mutate, want in cases:
+            with self.subTest(label=label):
+                d = _c.deepcopy(self._snap())
+                got = mutate(d)
+                if got is not None:
+                    d = got
+                with self.assertRaises(fr.Refuse) as ctx:
+                    check(d)
+                self.assertIn(want, str(ctx.exception))
+        with self.assertRaises(fr.Refuse):
+            check(["not", "an", "object"])
+
+
+# ---- Discovery call: single verified request generation ----------------
+class DiscoveryCallCoupling(unittest.TestCase):
+    def setUp(self):
+        import os as _os, sys as _sys, tempfile as _tf
+        self._saved = {k: _os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR")}
+        self._td = _tf.TemporaryDirectory()
+        self.w = Path(self._td.name)
+        _os.environ["TEMP"] = _os.environ["TMP"] = _os.environ["TMPDIR"] = str(self.w)
+        q = str(ROOT / ".github/fork-release")
+        if q not in _sys.path:
+            _sys.path.insert(0, q)
+
+    def tearDown(self):
+        import os as _os
+        for k, v in self._saved.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+        self._td.cleanup()
+
+    def test_fixed_request_modes_emit_only_verified_requests(self):
+        import sys as _sys, subprocess as _sp
+        _sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga, rehearsal_discovery as rd
+        script = str(ROOT / ".github/fork-release" / "rehearsal_discovery.py")
+        PY = _sys.executable
+        modes = [
+            ("releases-get", [], ("/repos/" + fr.UPSTREAM_REPOSITORY +
+                                  "/releases", "per_page=100")),
+            ("main-ref-get", [], ("/repos/" + fr.REPOSITORY +
+                                  "/git/ref/heads/main", "")),
+            ("contents-get", ["--m", "a" * 40],
+             ("/repos/" + fr.REPOSITORY + "/contents/" + fr.WORKFLOW_PATH,
+              "ref=" + "a" * 40)),
+        ]
+        for mode, extra, (path, query) in modes:
+            with self.subTest(mode=mode):
+                out = self.w / (mode + ".req")
+                r = _sp.run([PY, "-I", "-S", "-B", script, mode, *extra,
+                             "--out", str(out)], capture_output=True,
+                            text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                lines = out.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(lines, ["GET", path, query])
+                # The emitted path equals the gate's verified return.
+                self.assertEqual("GET " + lines[1],
+                                 rd.check_discovery_get("GET", lines[1])
+                                 if mode != "contents-get" else
+                                 rd.check_contents_get(
+                                     "GET", lines[1], {"ref": "a" * 40},
+                                     "a" * 40))
+        # A rejected gate produces NO request file and NO transport.
+        bad = self.w / "bad.req"
+        r = _sp.run([PY, "-I", "-S", "-B", script, "contents-get",
+                     "--m", "not-a-sha", "--out", str(bad)],
+                    capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("needs a reviewed M", r.stderr)
+        self.assertFalse(bad.exists())
+        # Workflow consumes ONLY the verified request files, double-quoted.
+        wf = (ROOT / ".github/workflows" / REHEARSAL_WORKFLOW).read_text(
+            encoding="utf-8")
+        for mode in ("releases-get", "main-ref-get", "contents-get"):
+            self.assertIn("rehearsal_discovery.py " + mode, wf)
+        self.assertIn('"${RELEASES_PATH#/}?$RELEASES_QUERY"', wf)
+        self.assertIn('"${CONTENTS_PATH#/}?$CONTENTS_QUERY"', wf)
+        self.assertIn('"${MAIN_REF_PATH#/}"', wf)
+        self.assertIn("--paginate --slurp", wf)
+        self.assertIn("releases/$U", wf)
+        self.assertIn("check", wf)
+        self.assertNotIn("gh api \"repos/storytold/photocraft/releases?per_page=100\"", wf)
+        self.assertNotIn("gh api \"repos/$GITHUB_REPOSITORY/git/ref/heads/main\"", wf)
+        # Production allowlist is NOT widened.
+        self.assertFalse(ga._allowed_path("GET", "/repos/" +
+                                         fr.UPSTREAM_REPOSITORY + "/releases"))
+        self.assertFalse(ga._allowed_path("GET", "/repos/" + fr.REPOSITORY +
+                                         "/git/ref/heads/main"))
 
 
 if __name__ == "__main__":

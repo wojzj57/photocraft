@@ -210,6 +210,56 @@ PUBLISHER_FINAL = TaskContext(mode="completed-run-readonly",
                               phase="publisher-final")
 
 
+# EXPLICIT NO-PUBLISH REHEARSAL, for the exact caller/ref in
+# fork-platforms-rehearsal.yml only. GitHub expands workflow_call job names
+# with the caller's job name, so the 17 names below are exact expanded
+# strings, never prefixes to strip. This is a completed-run READ-ONLY
+# inspection contract: it creates/adopts/releases NOTHING and is NEVER a
+# production publish source. All other callers keep their own admission.
+REHEARSAL_JOB_SET = JobSet(
+    label="fork-platforms-rehearsal-explicit-no-release-v1",
+    expected=frozenset({
+        "Verify rehearsal scope and human selection",
+        "Refresh contributor snapshot (read-only) / refresh",
+        "Read-only platform build (explicit rehearsal) / platforms / version",
+        "Read-only platform build (explicit rehearsal) / platforms / Git dependencies come from storytold",
+        "Read-only platform build (explicit rehearsal) / platforms / Windows x64",
+        "Read-only platform build (explicit rehearsal) / platforms / Windows arm64",
+        "Read-only platform build (explicit rehearsal) / platforms / Linux x86_64",
+        "Read-only platform build (explicit rehearsal) / platforms / Linux aarch64",
+        "Read-only platform build (explicit rehearsal) / platforms / Linux riscv64",
+        "Read-only platform build (explicit rehearsal) / platforms / Web (wasm)",
+        "Read-only platform build (explicit rehearsal) / platforms / FreeBSD x86_64",
+        "Read-only platform build (explicit rehearsal) / platforms / FreeBSD aarch64",
+        "Read-only platform build (explicit rehearsal) / platforms / Arch Linux x86_64",
+        "Read-only platform build (explicit rehearsal) / platforms / Arch Linux aarch64",
+        "Read-only platform build (explicit rehearsal) / platforms / Flatpak x86_64",
+        "Read-only platform build (explicit rehearsal) / platforms / Flatpak aarch64",
+        "Lite read-only build (independent) / Build Lite ZIP (read-only)",
+        "Lite read-only build (independent) / Verify downloaded artifact (independent)",
+        "Compare full Web and Lite (read-only)",
+        "Collect inventory carrier (read-only)",
+    }),
+    skipped=frozenset(),
+    # Five explicit successes derived from the real jobs snapshot; the gate
+    # name and one Lite verify job are among them. No draft/write job exists.
+    verdicts=("Verify rehearsal scope and human selection:success",
+              "Refresh contributor snapshot (read-only) / refresh:success",
+              "Lite read-only build (independent) / Verify downloaded artifact (independent):success",
+              "Read-only platform build (explicit rehearsal) / platforms / version:success",
+              "Read-only platform build (explicit rehearsal) / platforms / Git dependencies come from storytold:success"),
+    write_job="",           # NO write task in this no-publish rehearsal
+    upstream=frozenset(),
+)
+assert len(REHEARSAL_JOB_SET.expected) == 20
+assert all(v.split(":")[0] in REHEARSAL_JOB_SET.expected for v in REHEARSAL_JOB_SET.verdicts)
+
+# Dedicated READ-ONLY rehearsal context; never a publish/same-run-write task.
+REHEARSAL_READ_TASK = TaskContext(mode="completed-run-readonly",
+                                  job_set=REHEARSAL_JOB_SET,
+                                  phase="publisher-final")
+
+
 COMPLETED_RUN_TASK = TaskContext()  # historical read-only sample ONLY
 SAME_RUN_WRITE_JOB_SET = NEW_TASK_JOB_SET
 # The seven named PSD cases owned by the product's verify.mjs, and the
@@ -807,7 +857,8 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
     """
     J = str(snapshot.get("write_attempt", 1))
     if not isinstance(task, TaskContext) or task not in (
-            COMPLETED_RUN_TASK, INVENTORY_COLLECTION, SAME_RUN_DRAFT, PUBLISHER_FINAL):
+            COMPLETED_RUN_TASK, INVENTORY_COLLECTION, SAME_RUN_DRAFT,
+            PUBLISHER_FINAL, REHEARSAL_READ_TASK):
         raise Refuse("unknown or unreviewed task context")
     if task.mode == "same-run-write" and task.job_set is not NEW_TASK_JOB_SET:
         raise Refuse("same-run task has no reviewed job-name contract")
@@ -1370,18 +1421,17 @@ def check_declared_members(infos, want: frozenset, *,
     return declared
 
 
-def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict,
-                       *, task: TaskContext = COMPLETED_RUN_TASK,
-                       declared_sizes: dict | None = None) -> dict:
-    """Bounded, shared semantic check of ONE already-verified Lite artifact.
+def lite_semantic_assets(s: Source, got: dict, lo: dict,
+                         declared_sizes: dict | None = None) -> tuple:
+    """PURE bounded semantic check of ONE already-verified Lite artifact.
 
-    Both the in-memory `build_inventory` pass and the streaming `build_handles`
-    path call THIS function. `declared_sizes` (central-directory metadata)
-    MUST be checked before any member is decompressed or read; no downloaded
-    content is executed. Returns the two publishable byte assets; a failed
-    check raises Refuse, so no valid handles or inventory can be delivered.
-    Product content checks are kept separate from the independent provenance /
-    source task check, which uses an explicit reviewed fixed task context.
+    Shared by the production `verify_lite_report` (which adds the independent
+    provenance/task/validate_source gate) and the READ-ONLY rehearsal replay
+    view (which instead uses its own strict branch-push identity contract).
+    `declared_sizes` (central-directory metadata) MUST be checked before any
+    member is decompressed or read; no downloaded content is executed.
+    Returns (zip_name, zip_bytes, sidecar_name, sidecar); a failed check
+    raises Refuse, so no valid handles or inventory can be delivered.
     """
     if declared_sizes is None:
         declared_sizes = {k: len(v) for k, v in got.items()}
@@ -1543,6 +1593,21 @@ def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict,
         raise Refuse("inner Lite manifest cli record is not the exact frozen contract")
     if type(cli["schema"]) is not int:
         raise Refuse("inner Lite manifest cli schema is not a real integer")
+    return zip_name, zip_bytes, sidecar_name, sidecar
+
+
+def verify_lite_report(s: Source, got: dict, lo: dict, snapshot: dict,
+                       *, task: TaskContext = COMPLETED_RUN_TASK,
+                       declared_sizes: dict | None = None) -> dict:
+    """Bounded, shared semantic check of ONE already-verified Lite artifact.
+
+    Both the in-memory `build_inventory` pass and the streaming `build_handles`
+    path call THIS function; the pure semantic part is shared with the
+    read-only rehearsal view, which substitutes its OWN strict branch-push
+    identity contract for the production validate_source gate below.
+    """
+    zip_name, zip_bytes, sidecar_name, sidecar = lite_semantic_assets(
+        s, got, lo, declared_sizes)
     # Independent provenance/source check with an EXPLICIT reviewed task. No
     # implicit historical default, no swallowed refusal, no fallback.
     provenance = _json(got["ci-provenance.json"].decode("utf-8"))
@@ -1721,20 +1786,52 @@ def generate_first_pass(s: Source, snapshot: dict, fingerprints: dict,
                         archive_rows: list, pa, report_bytes: bytes,
                         report: dict, cases: list, evidence: dict, *,
                         task: TaskContext, observed: tuple) -> dict:
-    """PURE deterministic first-pass evidence generator, shared by BOTH paths.
+    """PRODUCTION first-pass generator (task identity unchanged).
 
-    `fingerprints` maps the 28 already-verified asset names to
-    {"bytes": int, "sha256": str} rows (from in-memory bytes OR streamed disk
-    handles); NO asset bytes are read here. `archive_rows` carry the 14
-    producing carriers' real IDs, outer digests, sizes and expiry;
-    `report_bytes` is the REAL parity carrier's raw bytes and `evidence` its
-    six independently recomputed digests. Everything is checked against the
-    reviewed task and REST view; the canonical plan, 29th sums file, 29
-    fingerprints and their SHA256 values are GENERATED, never supplied as a
-    pre-known answer. This function has no I/O and no network access.
+    The pure algorithm is shared with the read-only rehearsal collection via
+    `_first_pass_data`; nothing here is relaxed, and no new task is admitted.
     """
     if task is not INVENTORY_COLLECTION:
         raise Refuse("first-pass generator needs the reviewed collection task")
+    return _first_pass_data(s, snapshot, fingerprints, archive_rows, pa,
+                            report_bytes, report, cases, evidence,
+                            observed=observed)
+
+
+# READ-ONLY rehearsal collection, strictly separated from production write
+# intent. `REHEARSAL_COLLECTION` is a fixed, reviewed TaskContext with
+# completed-run-readonly/inventory-collection, the exact 19 rehearsal job
+# names and NO approval_source/write_job. It is admitted only here and by the
+# two read-only collection guards below; validate_source, NEW_TASK_JOB_SET,
+# INVENTORY_COLLECTION, SAME_RUN_DRAFT and every write path are unchanged.
+REHEARSAL_COLLECTION = TaskContext(mode="completed-run-readonly",
+                                   job_set=REHEARSAL_JOB_SET,
+                                   phase="inventory-collection")
+
+
+def rehearsal_first_pass(s: Source, snapshot: dict, fingerprints: dict,
+                         archive_rows: list, pa, report_bytes: bytes,
+                         report: dict, cases: list, evidence: dict, *,
+                         task: TaskContext, observed: tuple) -> dict:
+    """Read-only collection-phase generator for the explicit rehearsal only.
+
+    Same PURE `_first_pass_data` algorithm as production (28 fingerprints ->
+    real plan.json, SHA256SUMS.txt and 29 ordered assets), with its OWN exact
+    identity guard. `observed` must not contain the finalizer's own success:
+    the generator never predicts its own completion. No I/O, no network, no
+    write authority, no approval source and no production task substitution.
+    """
+    if task is not REHEARSAL_COLLECTION:
+        raise Refuse("read-only generator needs the reviewed collection task")
+    return _first_pass_data(s, snapshot, fingerprints, archive_rows, pa,
+                            report_bytes, report, cases, evidence,
+                            observed=observed)
+
+
+def _first_pass_data(s: Source, snapshot: dict, fingerprints: dict,
+                     archive_rows: list, pa, report_bytes: bytes,
+                     report: dict, cases: list, evidence: dict, *,
+                     observed: tuple) -> dict:
     if not isinstance(observed, tuple) or not observed \
             or "inventory:success" in observed:
         raise Refuse("first-pass generator must not predict its own success")
