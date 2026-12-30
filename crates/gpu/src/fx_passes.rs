@@ -153,24 +153,9 @@ impl Compositor {
 
         // Programs, and the distance fields they read (max reach per field).
         // Filled shapes stroke their outline (the effect shape); others estimate it.
-        let anchor = layer.effects.reference.unwrap_or((f64::from(f.bounds.x0), f64::from(f.bounds.y0)));
-        let progs = fx::layer_programs(f, &doc.global_light, fx::StrokeShape::of(layer), &doc.patterns, anchor);
-        // Fork: the real document/layer RGB8 context selects byte programs. Upstream's
-        // layer_programs handles distant shadows; program_for supplies the byte flag for the
-        // ordinary effects, so map keys, preflight and paint agree.
-        let progs: Vec<fx::MapProgram> = f
-            .layer
-            .effects
-            .items
-            .iter()
-            .filter(|e| e.enabled())
-            .enumerate()
-            .map(|(i, e)| match (f.shadow, &progs[i]) {
-                (Some((item, _)), _) if item == i => progs[i].clone(),
-                _ if matches!(e, photocraft_doc::Effect::DropShadow(s) if photocraft_compose::effects::distant_drop_shadow(s)) => progs[i].clone(),
-                _ => fx::program_for(doc, f, e),
-            })
-            .collect();
+        // One list shared with setup.rs's preflight/apron: on a distant-shadow
+        // FxLayer it has exactly one program, matching upstream's plan page.
+        let progs = fx::layer_programs_for_doc(doc, f);
         let want = field_reaches(&progs);
         e.fields.retain(|k, _| want.contains_key(k));
         // Each field to recompute: over which rectangle, exact up to which reach.

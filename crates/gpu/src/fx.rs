@@ -28,7 +28,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use photocraft_compose::effects::FieldKind;
-use photocraft_doc::{Contour, Effect, GlobalLight, Layer, LayerContent, Pattern, Shadow};
+use photocraft_doc::{Contour, Effect, GlobalLight, Layer, LayerContent, Pattern};
 use photocraft_geom::{Rect, TileCoord};
 use photocraft_raster::{Surface, Tile};
 
@@ -429,10 +429,50 @@ pub(crate) fn byte_exterior(doc: &photocraft_doc::Document, layer: &Layer) -> bo
 }
 
 /// Preflight, page reach and execution must use the same layer geometry and precision.
+/// The test binary checks one effect's byte program against the CPU reference.
 pub(crate) fn program_for(doc: &photocraft_doc::Document, f: &crate::plan::FxLayer<'_>, e: &Effect) -> MapProgram {
     let anchor = f.layer.effects.reference.unwrap_or((f64::from(f.bounds.x0), f64::from(f.bounds.y0)));
     let bytes = rgb8(doc.mode, doc.depth) && (!matches!(e, Effect::DropShadow(_) | Effect::Stroke(_)) || byte_exterior(doc, &f.layer));
     program_with(e, &doc.global_light, StrokeShape::of(&f.layer), &doc.patterns, anchor, bytes)
+}
+
+/// The exact program list for one FxLayer, as `sync_fx` and `run_program` use it:
+/// one program per enabled effect on an ordinary entry, or upstream's single
+/// inverse-translated distant-shadow program on a `f.shadow` entry. The Fork's
+/// RGB8 byte flag is applied to the ordinary entries (and to that single shadow
+/// program when the document is 8-bit RGB), so preflight, apron, cache keys,
+/// field reaches and execution all see the same programs.
+pub(crate) fn layer_programs_for_doc(doc: &photocraft_doc::Document, f: &crate::plan::FxLayer<'_>) -> Vec<MapProgram> {
+    let anchor = f.layer.effects.reference.unwrap_or((f64::from(f.bounds.x0), f64::from(f.bounds.y0)));
+    let shape = StrokeShape::of(&f.layer);
+    let bytes = rgb8(doc.mode, doc.depth);
+    if let Some((item, _)) = f.shadow {
+        let mut enabled = f.layer.effects.items.iter().filter(|e| e.enabled());
+        return match enabled.nth(item) {
+            Some(Effect::DropShadow(s)) => vec![program_with(
+                &Effect::DropShadow(photocraft_compose::effects::bounded_distant_shadow(s).into_owned()),
+                &doc.global_light,
+                StrokeShape::Raster,
+                &[],
+                (0.0, 0.0),
+                false,
+            )],
+            _ => Vec::new(),
+        };
+    }
+    f.layer
+        .effects
+        .items
+        .iter()
+        .filter(|e| e.enabled())
+        .map(|e| {
+            if matches!(e, Effect::DropShadow(s) if photocraft_compose::effects::distant_drop_shadow(s)) {
+                return MapProgram::empty();
+            }
+            let ebytes = bytes && (!matches!(e, Effect::DropShadow(_) | Effect::Stroke(_)) || byte_exterior(doc, &f.layer));
+            program_with(e, &doc.global_light, shape, &doc.patterns, anchor, ebytes)
+        })
+        .collect()
 }
 
 /// The map program of one enabled effect (`build_maps`); bevel textures tile `patterns` from
@@ -450,37 +490,6 @@ pub(crate) fn program_with(e: &Effect, light: &GlobalLight, stroke_shape: Stroke
         Effect::Stroke(st) => b.stroke(st, stroke_shape),
         Effect::ColorOverlay { .. } | Effect::GradientOverlay { .. } | Effect::PatternOverlay { .. } => return MapProgram::empty(),
     };
-    MapProgram { key: b.key(maps), maps, stages: b.stages, fields: b.fields }
-}
-
-/// Programs over a layer's ordinary shape, or one Drop Shadow's inverse-translated shape.
-pub(crate) fn layer_programs(
-    f: &crate::plan::FxLayer<'_>,
-    light: &GlobalLight,
-    stroke_shape: StrokeShape,
-    patterns: &[Pattern],
-    anchor: (f64, f64),
-) -> Vec<MapProgram> {
-    let mut enabled = f.layer.effects.items.iter().filter(|e| e.enabled());
-    if let Some((item, _)) = f.shadow {
-        return match enabled.nth(item) {
-            Some(Effect::DropShadow(s)) => vec![distant_shadow_program(s)],
-            _ => Vec::new(),
-        };
-    }
-    enabled
-        .map(|e| match e {
-            Effect::DropShadow(s) if photocraft_compose::effects::distant_drop_shadow(s) => MapProgram::empty(),
-            _ => program_with(e, light, stroke_shape, patterns, anchor, false),
-        })
-        .collect()
-}
-
-fn distant_shadow_program(shadow: &Shadow) -> MapProgram {
-    // Coordinate translation is already in the shape input. Keep the fractional AA and the
-    // spread, blur and contour stages in exactly the same program as a short Drop Shadow.
-    let mut b = B { rgb8: false, stages: Vec::new(), fields: Vec::new() };
-    let maps = b.shadow(&photocraft_compose::effects::bounded_distant_shadow(shadow), (0.0, 0.0), false, StrokeShape::Raster);
     MapProgram { key: b.key(maps), maps, stages: b.stages, fields: b.fields }
 }
 

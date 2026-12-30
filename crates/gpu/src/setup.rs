@@ -439,7 +439,7 @@ impl Compositor {
 
     /// How far beyond a page cell the effect maps of `f` must be computed to be exact in it.
     pub(crate) fn fx_apron(doc: &Document, f: &plan::FxLayer<'_>) -> i32 {
-        let progs: Vec<fx::MapProgram> = f.layer.effects.items.iter().filter(|e| e.enabled()).map(|e| fx::program_for(doc, f, e)).collect();
+        let progs = fx::layer_programs_for_doc(doc, f);
         let want = field_reaches(&progs);
         // Distance fields are exact one pixel inside the window they are computed from.
         progs.iter().map(|p| p.reach(&|k| want.get(&k).copied().unwrap_or(0))).max().unwrap_or(0).saturating_add(2)
@@ -472,13 +472,15 @@ impl Compositor {
                 if noisy {
                     return Err(Unsupported(format!("effect noise on `{}` uses the CPU path", f.layer.name)));
                 }
-                for s in fx::program_for(doc, f, e).stages {
-                    if s.lut.as_ref().is_some_and(|l| l.len() > 4096) {
-                        return Err(Unsupported(format!("effect blur on `{}` too wide for the GPU path", f.layer.name)));
-                    }
-                    if let Some(pat) = &s.pattern {
-                        self.check_pattern(pat)?;
-                    }
+            }
+            // Preflight uses the same upstream shape/anchor convention as the
+            // programs `sync_fx` will execute, with the Fork's byte flag.
+            for s in f.layer.effects.items.iter().filter(|e| e.enabled()).flat_map(|e| fx::program_for(doc, f, e).stages) {
+                if s.lut.as_ref().is_some_and(|l| l.len() > 4096) {
+                    return Err(Unsupported(format!("effect blur on `{}` too wide for the GPU path", f.layer.name)));
+                }
+                if let Some(pat) = &s.pattern {
+                    self.check_pattern(pat)?;
                 }
             }
         }

@@ -201,7 +201,7 @@ fn kit_recipe_and_resources_are_self_consistent() {
     assert_eq!(kit_sha, compat["kitSha256"].as_str().unwrap());
     assert_eq!(compat["recipeId"], kit::RECIPE_ID);
     let inputs = compat["inputs"].as_array().unwrap();
-    assert_eq!(inputs.len(), 4);
+    assert_eq!(inputs.len(), 5);
     for r in inputs {
         assert_eq!(r["recipeId"], kit::RECIPE_ID);
         assert_eq!(r["front"].as_object().unwrap().len(), 6);
@@ -209,8 +209,8 @@ fn kit_recipe_and_resources_are_self_consistent() {
         assert_eq!(r["version"], compat["inputsVersion"]);
         assert_eq!(r["id"].as_str().unwrap(), r["id"].as_str().unwrap().trim());
     }
-    // The four audited families are distinct by their six-file front image and id; a reused
-    // image would make recipe selection ambiguous. Their four post images keep the exact
+    // The five audited families are distinct by their six-file front image and id; a reused
+    // image would make recipe selection ambiguous. Their post images keep the exact
     // io-bytes-v1 shape, and only the two root images differ across the two Fork families.
     let ids: Vec<&str> = inputs.iter().map(|r| r["id"].as_str().unwrap()).collect();
     let sixes: Vec<&str> = inputs.iter().map(|r| r["sixSha256"].as_str().unwrap()).collect();
@@ -312,7 +312,7 @@ fn kit_recipe_and_resources_are_self_consistent() {
 fn rgb8_family_is_an_exact_audited_recipe() {
     let compat = kit::load_compat().unwrap();
     let inputs = compat["inputs"].as_array().unwrap();
-    assert_eq!(inputs.len(), 4);
+    assert_eq!(inputs.len(), 5);
     let rgb8 = &inputs[2];
     assert_eq!(rgb8["id"], "fork-0.24.6-rgb8");
     assert_eq!(rgb8["recipeId"], kit::RECIPE_ID);
@@ -362,7 +362,7 @@ fn rgb8_family_is_an_exact_audited_recipe() {
 fn official_rgb8_family_is_an_exact_audited_recipe() {
     let compat = kit::load_compat().unwrap();
     let inputs = compat["inputs"].as_array().unwrap();
-    assert_eq!(inputs.len(), 4);
+    assert_eq!(inputs.len(), 5);
     let family = &inputs[3];
     assert_eq!(family["id"], "official-0.24.6-rgb8");
     assert_eq!(family["kind"], "git-and-snapshot");
@@ -405,8 +405,8 @@ fn official_rgb8_family_is_an_exact_audited_recipe() {
     // A recipe entry must not carry repeated front/post summaries or repeated resource digests.
     let declared = text.lines().filter(|l| l.starts_with("sixSha256 = ") || l.starts_with("contentSha256 = ") || l.starts_with("recipeSha256 = "));
     let hashes: Vec<&str> = declared.filter_map(|l| l.split(" = ").nth(1)).map(|s| s.trim_matches('"')).collect();
-    assert_eq!(hashes.len(), 9, "four six images, four content images and one recipe digest are declared");
-    assert_eq!(hashes.iter().collect::<std::collections::BTreeSet<_>>().len(), 9, "a digest is declared twice");
+    assert_eq!(hashes.len(), 11, "five six images, five content images and one recipe digest are declared");
+    assert_eq!(hashes.iter().collect::<std::collections::BTreeSet<_>>().len(), 11, "a digest is declared twice");
     // A Git source whose tree is dirty cannot be used as the source of an audited family.
     let holder = tempfile::tempdir().unwrap();
     let fixture = holder.path().join("git");

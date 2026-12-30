@@ -115,7 +115,7 @@ pub const F_GATE: u32 = 256;
 
 pub const F_REL: u32 = 512;
 /// Fork: an RGB8 Linear Dodge Satin adds to opaque byte pixels without rounding the input.
-pub const F_SATIN_ADD: u32 = 1 << 27;
+pub const F_SATIN_ADD: u32 = 1 << 28;
 
 pub const F_STROKE_OUT: u32 = 1024;
 
