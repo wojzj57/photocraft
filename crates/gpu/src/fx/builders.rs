@@ -4,7 +4,7 @@ use std::sync::Arc;
 use photocraft_compose::effects::{self as fx, BevelGeom, BevelPaint, FieldKind};
 use photocraft_doc::{Bevel, BevelTechnique, BevelTexture, Contour, FxPaint, GlobalLight, Glow, GlowSource, GlowTechnique, Pattern, Satin, Shadow, StrokeFx};
 
-use super::{B, In, StrokeShape, contour_lut, offset, stage};
+use super::{B, GlowTaps, In, StrokeShape, contour_lut, offset, stage};
 use crate::plan::{Kernel, stroke_widths};
 
 /// A flag as the shaders read it: 1.0 or 0.0.
@@ -173,10 +173,8 @@ pub(crate) fn byte_glow(g: &Glow, rgb8: bool) -> Option<(f32, i32, f32)> {
 
 impl B {
     /// Drop or Inner Shadow stages. Returns the number of maps written.
-    pub(super) fn shadow(&mut self, s: &Shadow, light: &GlobalLight, inner: bool, shape: StrokeShape) -> usize {
+    pub(super) fn shadow(&mut self, s: &Shadow, (dx, dy): (f32, f32), inner: bool, shape: StrokeShape) -> usize {
         // shadow_map
-        let angle = if s.use_global_light { light.angle } else { s.angle };
-        let (dx, dy) = offset(angle, s.distance);
         // #14933: a Size 1 inner shadow with Choke 0. `blur_kernel(1.0)` is the identity, and the
         // `× shape` step below would then remove the whole shadow, exactly as on the CPU. Both
         // compositors expand the inverted shape by the ¼–½–¼ taps instead
@@ -198,7 +196,7 @@ impl B {
             && let Some(n) = super::byte_shadow_width(s)
         {
             let (r, bw) = fx::spread_split(s.size, s.spread);
-            let spread = self.spread(src, r, false, dx, dy);
+            let spread = self.spread_mask(src, r, false, dx, dy);
             let continuous = self.blur(spread, bw);
             self.finish(continuous, None, false, &s.contour, false, 0);
             // Two whole boxes sample n - 1 neighbours on either side. The
@@ -213,23 +211,24 @@ impl B {
         let m = if inner && s.size == 1.0 && s.spread == 0.0 {
             self.conv(src, fx::size_one_kernel())
         } else {
-            self.spread_blur(src, fx::spread_split(s.size, s.spread), inner, dx, dy)
+            self.spread_blur(src, (s.size, s.spread), inner, dx, dy)
         };
         self.finish(m, None, false, &s.contour, inner, 0);
         1
     }
 
-    /// `src` spread or choked by the dilation radius `r` of the split `(r, bw)`, then blurred by
-    /// its width `bw` (see `fx::spread_split`).
-    fn spread_blur(&mut self, src: In, (r, bw): (f32, f32), inner: bool, dx: f32, dy: f32) -> In {
-        if r <= 0.0 {
-            return self.blur(src, bw);
-        }
-        let m = self.spread(src, r, inner, dx, dy);
+    /// `src` spread or choked by `spread` of `size`, then blurred by the rest.
+    fn spread_blur(&mut self, src: In, (size, spread): (f32, f32), inner: bool, dx: f32, dy: f32) -> In {
+        let (r, bw) = fx::spread_split(size, spread);
+        let m = self.spread_mask(src, r, inner, dx, dy);
         self.blur(m, bw)
     }
 
-    fn spread(&mut self, src: In, r: f32, inner: bool, dx: f32, dy: f32) -> In {
+    /// Spread or choke `src` by a whole-pixel radius before any blur.
+    fn spread_mask(&mut self, src: In, r: f32, inner: bool, dx: f32, dy: f32) -> In {
+        if r <= 0.0 {
+            return src;
+        }
         // The shifted map's distance field is the field shifted by the same whole pixels.
         let f = self.field(if inner { FieldKind::ChokeInside } else { FieldKind::StrokeOutside }, r);
         let d = if dx == 0.0 && dy == 0.0 {
@@ -256,6 +255,17 @@ impl B {
             return 1;
         }
         // glow_map
+        if fx::precise_inner_glow_uses_alpha(g, inner) {
+            let d = self.field(FieldKind::Inside, g.size);
+            let mut s = stage(Kernel::MGlow, Some(d), Some(In::Shape), [0.0, g.size + 1.0, 0.0, 0.0], 1);
+            s.p1[0] = 1.0;
+            s.p1[1] = fx::PRECISE_INNER_GLOW_ALPHA_OFFSET;
+            s.p1[2] = fx::PRECISE_INNER_GLOW_PATCH_SLACK;
+            s.p1[3] = fx::PRECISE_INNER_GLOW_PATCH_LIMIT;
+            s.out = Some(0);
+            self.stages.push(s);
+            return 1;
+        }
         let center = inner && g.source == GlowSource::Center;
         let m = match g.technique {
             GlowTechnique::Softer if inner && g.source == GlowSource::Edge && g.size == 1.0 && g.spread == 0.0 => {
@@ -264,26 +274,48 @@ impl B {
             }
             GlowTechnique::Precise => {
                 let d = self.field(if inner { FieldKind::Inside } else { FieldKind::Outside }, g.size);
-                let solid = g.size * g.spread;
+                // #24009: the solid part is whole pixels, as `spread_split` rounds it for Softer
+                // and as the CPU's `glow_map` now does; the GPU must match it.
+                let solid = (g.size * g.spread).round();
                 let soft = (g.size + 1.0 - solid).max(1e-3);
-                self.push(stage(Kernel::MGlow, Some(d), None, [solid, soft, 0.0, 0.0], 0))
+                let alpha_distance_scale = fx::precise_outer_glow_alpha_distance_scale(g, inner);
+                if alpha_distance_scale > 0.0 {
+                    // Apply the contour in the same pass, before quantizing the final map.
+                    let lut = fx::glow_paint_lut(g, inner);
+                    let mut s = stage(Kernel::MGlow, Some(d), Some(In::Shape), [solid, soft, alpha_distance_scale, flag(lut.is_some())], 1);
+                    s.lut = lut.map(Arc::new);
+                    s.out = Some(0);
+                    self.stages.push(s);
+                    return 1;
+                }
+                let mut s = stage(Kernel::MGlow, Some(d), None, [solid, soft, 0.0, 0.0], 0);
+                // 1 is the Inner Glow variant above.
+                s.p1[0] = if fx::precise_outer_glow_spread_ramp(g, inner) { 2.0 } else { 0.0 };
+                self.push(s)
             }
             GlowTechnique::Softer => {
                 // Inner glows spread 1 - alpha.
-                let src = if inner { self.shift(In::Shape, 0.0, 0.0, 0.0, true) } else { In::Shape };
-                // #14950: a Size 1 outer glow with Spread 0. `blur_kernel(1.0)` is the identity, so
-                // the glow would stay the hard layer alpha and reach no pixel outside the edge,
-                // exactly as on the CPU. Both compositors expand it by the ¼–½–¼ taps instead
-                // (`photocraft_compose::effects::size_one_kernel`, the kernel `glow_map` applies).
-                if !inner && g.size == 1.0 && g.spread == 0.0 {
-                    self.conv(src, fx::size_one_kernel())
+                let src = self.shift(In::Shape, 0.0, 0.0, 0.0, inner);
+                // #14950, #26289: apply the same Size 1 taps as the CPU after spread when the
+                // rounded split leaves one pixel of falloff.
+                if !inner && if self.rgb8 { g.size == 1.0 && g.spread == 0.0 } else { fx::outer_glow_size_one_remainder(g.size, g.spread) } {
+                    let (r, _) = fx::spread_split(g.size, g.spread);
+                    let m = self.spread_mask(src, r, false, 0.0, 0.0);
+                    self.conv(m, fx::size_one_kernel())
                 } else {
-                    self.spread_blur(src, fx::spread_split(g.size, g.spread), inner, 0.0, 0.0)
+                    self.spread_blur(src, (g.size, g.spread), inner, 0.0, 0.0)
                 }
             }
         };
         // The same transfer as the CPU's `glow_map`, reach cap included (#11361).
-        self.finish_glow(m, fx::glow_paint_lut(g, inner), inner, center);
+        let taps = if fx::supersample_glow(g, inner) {
+            GlowTaps::Subpixels
+        } else if inner && fx::inner_glow_pixel_area(g) {
+            GlowTaps::PixelArea
+        } else {
+            GlowTaps::Centre
+        };
+        self.finish_glow(m, fx::glow_paint_lut(g, inner), inner, center, taps);
         1
     }
 
@@ -311,10 +343,10 @@ impl B {
             return self.smooth_emboss_shading(bv, &g, light, t);
         }
         let mut h = self.bevel_height(bv, &g);
-        if let Some(c) = &bv.contour {
+        if let Some(lut) = fx::bevel_contour_lut(bv) {
             // Contour element: the height through `bevel_contour_lut`.
             let mut st = stage(Kernel::MFinish, Some(h), None, [0.0, 0.0, 1.0, 0.0], 0);
-            st.lut = Some(Arc::new(fx::bevel_contour_lut(c)));
+            st.lut = Some(Arc::new(lut));
             h = self.push(st);
         }
         if let Some(t) = &bv.texture
@@ -451,14 +483,12 @@ impl B {
         let outer_chisel = g.paint == BevelPaint::Outer && bv.technique != BevelTechnique::Smooth;
         // A: the original `clip_emboss_exterior` shape gate with its unchanged `w - 1`
         // radius. Both colours read the same binary support from B, whose horizontal pass
-        // also applies the original on_bevel test to the height at ±1. A still supplies
-        // the original lighting gradients. This path is used when the lighting blend is
-        // off, so no second exterior processing can run.
+        // also applies the original on_bevel test to the height at ±1.
         let support = if self.rgb8 && rgb8_transition_shape(bv, g) {
             let r = g.width as i32 - 1;
             let column = self.push(stage(Kernel::MBevelH, Some(In::Shape), None, [0.0, 1.0, 0.0, r as f32], r));
             let mut sup = stage(Kernel::MBevelH, Some(column), Some(h), [1.0, 0.0, 0.0, r as f32], r);
-            sup.p1[2] = 1.0; // the original on_bevel, on the unsoftened height in B
+            sup.p1[2] = 1.0;
             Some(self.push(sup))
         } else {
             None

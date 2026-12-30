@@ -86,7 +86,7 @@ pub(crate) fn stack_tails(layers: &[Layer], rect: Rect, cx: &Ctx) -> Rc<[ByteTai
                     }
                     super::extents::effect_shape(l, r, cx)
                 },
-                reach: &super::effects_reach,
+                reach: &super::extents::rgb8_effects_reach,
                 margin: super::effects::margin,
                 source: super::advanced::effects_source,
                 shapeless: super::advanced::shapeless,
