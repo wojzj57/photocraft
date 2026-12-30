@@ -10,9 +10,9 @@ recipeId = "io-bytes-v1"
 # Documentation only: the workspace version at which these four layout families were audited.
 # A pure patch-version bump reuses them; the real version is read from the input and is never gated.
 inputsVersion = "0.24.6"
-kitSha256 = "14329d57b1e1ffd86af976ffe1e925702459e753184ffaafc90e3c9b83eceaa0"
-recipeSha256 = "26220faad6e66064ccc52b739a966de6332d906a3ea107537cbe5f87b666639c"
-adapterSha256 = "ee2ad4bd0c3c88fd0d0b4c168e7e34bf47e03b8b0ca655f16d5c87c2291d49af"
+kitSha256 = "867ee575772a0016110f7dd17f2a32b0f82ef26ba753857fba6694e2de4f699a"
+recipeSha256 = "e76ae99a996045c140c38765172d06ff4402eb037514a86f8d7cd0a294f98a13"
+adapterSha256 = "260795ff55ae6742b70805549f1cb6c5322e43e61a99454763259747294b60dc"
 buildRsSha256 = "272c3fbc642fe0a900deb7b05915cdd9fb94df0b24c761abe1d9a42b35d53153"
 bindingSha256 = "a2a8067ce1f657697956a2582a10be337b8b66ebb0b375a732d8d9bad7b6128e"
 cliEntrySha256 = "59bc79e8e23a953f21671f3d09ec86d935255f1d3f2894b562f485a22fc441a7"
@@ -23,7 +23,7 @@ cliContractSha256 = "d43c64cae296de8cc8751e8c20e87c92ad753f622eee8496006ff0e525a
 cliSmokeSha256 = "f42f97218fc777f22c204006169d23d4b2f1ba665e91bf621f07ec1a9dcd9bfc"
 
 anchorImportSha256 = "7badd2402fee6cea3ad82654c7c1dda4c8b447d2e92c3f678a768d1e41673e22"
-anchorExportSha256 = "395c52903ce47a2b4698587a673abd104c63cc07ad9e33aeddf0140437ed04d9"
+anchorExportSha256 = "e4180188eb34d614d106ee4447019fcb6b8a39d770fbb3fefe409dc3e32038c1"
 
 [inputFonts]
 "Inter-Regular.ttf" = "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82"
@@ -146,4 +146,4 @@ lockSha256 = "version-normalized"
 "Cargo.lock" = "e5ed79f8573916f1ea0ef1951dc582b6c22d95a1ca0c05f1747d8145b5ef1fe6"
 "Cargo.toml" = "be4e8c2000bee82c5284dc3d599907cba0fb0e38973d76663d309e1793b5c0c6"
 "crates/io/Cargo.toml" = "afe765ca22a13a7c57343a353bec585756a937bc1c9220c95e2345b479a6fd1d"
-"crates/io/src/lib.rs" = "6b90c8897c1b408ca36e132a7ff47a00f0f035fe8dedb883957144ecfa3f76d1"
+"crates/io/src/lib.rs" = "6c8ba916be4705b4894a5add43079732c31c83fb1a4387807098b2f9c539506e"

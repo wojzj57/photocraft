@@ -2167,7 +2167,12 @@ fn fs_mfinish(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     var v = textureLoad(tex_a, p, 0).r;
     // RGB8 spread glow: p1.x is the byte Range. Quantise coverage before MAP16.
-    if (op.p1.x > 0.0) { return mout(round_half_up(clamp(v / op.p1.x, 0.0, 1.0) * 255.0) / 255.0); }
+    // Fork RGB8 spread glow: p1.x is the byte Range (p1.y unused, zero).
+    // Upstream v0.25.0 GlowTaps::PixelArea reuses p1.x > 0.5 and puts the
+    // partial-alpha offset in p1.y, so the two layouts are distinguishable.
+    if (op.p1.x > 0.0 && op.p1.y == 0.0 && op.p1.z == 0.0 && op.p1.w == 0.0 && op.p0.z == 0.0) {
+        return mout(round_half_up(clamp(v / op.p1.x, 0.0, 1.0) * 255.0) / 255.0);
+    }
     if (op.p0.x > 0.5) { v = abs(v - textureLoad(tex_b, p, 0).r); }
     if (op.p0.y > 0.5 && op.p0.y < 1.5) { v = 1.0 - v; }
     if (op.p0.z > 1.5) { v = glow_contour(p, v); }

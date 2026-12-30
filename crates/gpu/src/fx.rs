@@ -449,14 +449,11 @@ pub(crate) fn layer_programs_for_doc(doc: &photocraft_doc::Document, f: &crate::
     if let Some((item, _)) = f.shadow {
         let mut enabled = f.layer.effects.items.iter().filter(|e| e.enabled());
         return match enabled.nth(item) {
-            Some(Effect::DropShadow(s)) => vec![program_with(
-                &Effect::DropShadow(photocraft_compose::effects::bounded_distant_shadow(s).into_owned()),
-                &doc.global_light,
-                StrokeShape::Raster,
-                &[],
-                (0.0, 0.0),
-                false,
-            )],
+            Some(Effect::DropShadow(s)) => {
+                let mut b = B { rgb8: false, stages: Vec::new(), fields: Vec::new() };
+                let maps = b.shadow(&photocraft_compose::effects::bounded_distant_shadow(s), (0.0, 0.0), false, StrokeShape::Raster);
+                vec![MapProgram { key: b.key(maps), maps, stages: b.stages, fields: b.fields }]
+            }
             _ => Vec::new(),
         };
     }

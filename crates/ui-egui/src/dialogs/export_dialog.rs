@@ -2093,9 +2093,6 @@ mod layer_name_sanitise_tests;
 #[cfg(test)]
 mod layer_png_rgba_tests;
 
-#[cfg(test)]
-mod layer_png_rgba_tests;
-
 #[cfg(all(test, unix))]
 mod batch_name_tests {
     use super::*;

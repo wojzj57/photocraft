@@ -568,6 +568,11 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Whether a group's clipped layers are laid out above it (Fork RGB8 rectangle sampler).
+    fn group_clipped_above(&self, layer: &Layer) -> Option<bool> {
+        photocraft_rgb8::rectangles::for_group(self.cx.doc, layer, false).map(|_| layer.clipped)
+    }
+
     /// The masks `which` of `layer` as one mask, as `compose::mask_vals` combines them.
     fn mask_use_of(&self, layer: &'a Layer, which: Masks) -> Option<MaskUse<'a>> {
         let a = &layer.advanced;
@@ -595,7 +600,15 @@ impl<'a> Planner<'a> {
             only = o;
             &only
         };
-        if let Some(c) = photocraft_compose::masks::combined_mask(source, self.cx.canvas) {
+        // Fork RGB8 group masks: the rectangle sampler for a clipped group, then the
+        // 1 px feather sampler, before upstream's combined-mask fallback.
+        let group = (which == Masks::All)
+            .then(|| self.group_clipped_above(layer))
+            .flatten()
+            .and_then(|clipped| photocraft_rgb8::rectangles::group_mask_in(self.cx.doc, layer, clipped, photocraft_vector::feather::path_area));
+        if let Some(c) =
+            group.or_else(|| crate::rgb8::feathered_group(self.cx.doc, source)).or_else(|| photocraft_compose::masks::combined_mask(source, self.cx.canvas))
+        {
             let default = c.default_pixel().first().copied().unwrap_or(1.0);
             return Some(MaskUse { layer: layer.id, role, surface: SurfaceRef::Derived(std::sync::Arc::new(c)), density: 1.0, default });
         }
