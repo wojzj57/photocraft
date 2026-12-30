@@ -273,6 +273,20 @@ class TestEndpointContract(ApiBase):
             c4.get("/user", "actor")
         self.assertNotIn(sim.READ_TOKEN, str(e.exception))
 
+    def test_tag_source_rechecks_real_workflow_roles_and_contents(self):
+        def snapshot():
+            return ga.build_snapshot(self.read, self.s, lite_outputs=self.f.lite_outputs,
+                                     provenance=self.f.provenance)
+
+        calls = self.f.run["referenced_workflows"]
+        for row in calls:
+            with self.subTest(path=row["path"]), patch.dict(row, sha="0" * 40):
+                with self.assertRaisesRegex(fr.Refuse, "referenced workflows"):
+                    snapshot()
+        with patch.dict(self.f.workflow, type="symlink"):
+            with self.assertRaisesRegex(fr.Refuse, "declare a file"):
+                snapshot()
+
     def test_real_run_api_shape_and_synthesised_fields_have_a_source(self):
         snap, _, _ = self._first_production()
         run = snap["run"]

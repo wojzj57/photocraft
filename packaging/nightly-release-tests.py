@@ -2160,7 +2160,7 @@ class ForkPlatformsSemantics(unittest.TestCase):
 # These regressions use only the repo's narrow workflow_entries reader and the
 # real gate `run:` script, never a private out-of-repo path or PyYAML.
 REHEARSAL_WORKFLOW = "fork-platforms-rehearsal.yml"
-REHEARSAL_SHA256 = "251b5b0760d7d17268a42ca9ba76de1974c62de3d783444870fbc39fe433652c"
+REHEARSAL_SHA256 = "15d97d4b729d295acbd36495584fd8e4edc100685a1f71811668e3b64c42e4ac"
 REHEARSAL_MARKER = "[lite-platform-rehearsal]"
 REHEARSAL_CALLER = ".github/workflows/lite-platform-rehearsal.request.txt"
 REHEARSAL_DCO = ("Signed-off-by: wojzj57 <wojzj57@users.noreply.github.com>\n"
@@ -2265,7 +2265,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
     def test_reviewed_bytes_and_yaml_reader(self):
         lf = self.wf.encode("utf-8").replace(bytes([13, 10]), bytes([10]))
         self.assertEqual(hashlib.sha256(lf).hexdigest(), REHEARSAL_SHA256)
-        self.assertEqual(len(lf), 24410)
+        self.assertEqual(len(lf), 24586)
         self.assertEqual(self.refused, [])
         self.assertGreater(len(self.entries), 40)
         self.assertEqual(workflow_environment_problems(self.wf), [])
@@ -5015,6 +5015,21 @@ class RehearsalBridge(unittest.TestCase):
 # Real v0.24.6 public metadata used ONLY as a TEST INPUT / comparison,
 # never hardcoded as an implementation constant. Stdlib + committed
 # modules only; no network, credentials, real GET or real build.
+def rehearsal_run(head, run_id, *, collecting):
+    import fork_release as fr, rehearsal_readback as rr
+    repo = {"id": int(fr.REPOSITORY_ID), "full_name": fr.REPOSITORY}
+    return dict(id=run_id, run_attempt="1", event="push", name=rr.WORKFLOW_NAME,
+                path=rr.WORKFLOW_PATH, workflow_id=rr.WORKFLOW_ID, head_branch=rr.HEAD_BRANCH,
+                head_sha=head, status="in_progress" if collecting else "completed",
+                conclusion=None if collecting else "success", repository=repo, head_repository=repo,
+                actor=dict(login=fr.ACTOR, id=int(fr.ACTOR_ID), type=fr.ACTOR_TYPE),
+                referenced_workflows=[
+                    dict(path=FORK_SHARED_CREDITS_CALLEE, sha=FORK_REVIEWED_SHARED_REF),
+                    *[dict(path=f"{fr.REPOSITORY}/.github/workflows/{name}@{head}",
+                           sha=head, ref=rr.REHEARSAL_REF)
+                      for name in ("fork-platforms.yml", "lite.yml")]])
+
+
 class TagSourceResolution(unittest.TestCase):
     V = "0.24.6"
     TAG = "v0.24.6"
@@ -5078,14 +5093,62 @@ class TagSourceResolution(unittest.TestCase):
               "tree": {"sha": "d08a1b319f8f4e3923a6f7d7fec438e96069deea"}}
         return up, tagref, fm
 
+    def test_shared_calls_are_checked_against_both_sources(self):
+        import fork_release as fr, github_api as ga, offline_simulator as sim
+        import rehearsal_source as rs
+        up, tagref, fm = self._gets()
+        identity = self._identity()
+        run = rehearsal_run(identity["head"], identity["run-id"], collecting=True)
+        main = sim.workflow_contents(main=True)
+
+        def source(wf, observed):
+            return rs.build(identity, up, tagref, fm, wf, run=observed)
+
+        rows = run["referenced_workflows"]
+        view = source(main, dict(run, referenced_workflows=rows[::-1]))
+        self.assertEqual(view["shared-pin"], FORK_REVIEWED_SHARED_REF)
+        # A valid Git blob with just one of the two main uses targets changed.
+        for role in ("refresh-contributors.yml", "release.yml"):
+            target = (role + "@" + FORK_REVIEWED_SHARED_REF).encode()
+            changed = fr.workflow_bytes(main).replace(target, (role + "@" + "0" * 40).encode())
+            bad = dict(main, content=base64.b64encode(changed).decode(),
+                       sha=hashlib.sha1(b"blob %d\0" % len(changed) + changed).hexdigest())
+            with self.subTest(role=role), self.assertRaises(fr.Refuse):
+                source(bad, run)
+        with self.assertRaises(fr.Refuse):
+            source(sim.workflow_contents(main=False), run)
+        for key, value in (("id", 2), ("run_attempt", 2), ("event", "workflow_dispatch"),
+                           ("status", "completed"), ("conclusion", "success"),
+                           ("repository", {}), ("head_sha", "d" * 40)):
+            with self.subTest(key=key), self.assertRaises(ga.ApiRefuse):
+                source(main, {**run, key: value})
+        for subset in (None, [], rows[:2], rows * 2, [rows[0], rows[1], rows[1]]):
+            with self.subTest(count=len(subset or [])), self.assertRaises(fr.Refuse):
+                source(main, dict(run, referenced_workflows=subset))
+        for index, row in enumerate(rows):
+            for field in row:
+                bad = copy.deepcopy(rows)
+                del bad[index][field]
+                with self.subTest(index=index, field=field), self.assertRaises(fr.Refuse):
+                    source(main, dict(run, referenced_workflows=bad))
+        # A stale policy and a matching stale observation cannot override M.
+        with patch.object(fr, "SHARED_PIN", "0" * 40):
+            stale = dict(rows[0], sha=fr.SHARED_PIN,
+                         path=rows[0]["path"].split("@")[0] + "@" + fr.SHARED_PIN)
+            with self.assertRaisesRegex(fr.Refuse, "workflow calls"):
+                source(main, dict(run, referenced_workflows=[stale, *rows[1:]]))
+
     def test_real_lightweight_tag_shares_deref_rule(self):
         import sys as _sys
         _sys.path.insert(0, str(ROOT / ".github/fork-release"))
         import fork_release as fr, github_api as ga, rehearsal_source as rs
         up, tagref, fm = self._gets()
-        wf = {"sha": self.WSHA, "path": fr.WORKFLOW_PATH,
-              "encoding": "base64", "content": ""}
-        view = rs.build(self._identity(), up, tagref, fm, wf, tag_objects={})
+        import offline_simulator as sim
+        wf = sim.workflow_contents(main=True)
+        self.assertEqual(wf["sha"], self.WSHA)
+        from functools import partial
+        build = partial(rs.build, run=rehearsal_run("c" * 40, "51000000001", collecting=True))
+        view = build(self._identity(), up, tagref, fm, wf, tag_objects={})
         self.assertEqual(view["T"], self.T)
         self.assertEqual(str(view["U"]), str(self.U))
         self.assertEqual(view["M"], self.M)
@@ -5105,13 +5168,16 @@ class TagSourceResolution(unittest.TestCase):
         _sys.path.insert(0, str(ROOT / ".github/fork-release"))
         import fork_release as fr, github_api as ga, rehearsal_source as rs
         up, _tagref, fm = self._gets()
-        wf = {"sha": self.WSHA, "path": fr.WORKFLOW_PATH,
-              "encoding": "base64", "content": ""}
+        import offline_simulator as sim
+        wf = sim.workflow_contents(main=True)
+        self.assertEqual(wf["sha"], self.WSHA)
+        from functools import partial
+        build = partial(rs.build, run=rehearsal_run("c" * 40, "51000000001", collecting=True))
         A = "1" * 40
         atag = {"ref": "refs/tags/" + self.TAG,
                 "object": {"sha": A, "type": "tag"}}
         o1 = {"sha": A, "object": {"sha": self.T, "type": "commit"}}
-        v = rs.build(self._identity(), up, atag, fm, wf, tag_objects={A: o1})
+        v = build(self._identity(), up, atag, fm, wf, tag_objects={A: o1})
         self.assertEqual(v["T"], self.T)
         self.assertEqual(ga._deref_tag(
             rs._LocalUpstreamClient(self.TAG, atag, {A: o1}),
@@ -5120,25 +5186,25 @@ class TagSourceResolution(unittest.TestCase):
         B = "2" * 40
         o2 = {"sha": B, "object": {"sha": self.T, "type": "commit"}}
         o1n = {"sha": A, "object": {"sha": B, "type": "tag"}}
-        self.assertEqual(rs.build(self._identity(), up, atag, fm, wf,
+        self.assertEqual(build(self._identity(), up, atag, fm, wf,
                          tag_objects={A: o1n, B: o2})["T"], self.T)
         # Exact refusals
         cases = [
-            ("tag object as T", lambda: rs.build(
+            ("tag object as T", lambda: build(
                 self._identity(), up, atag, fm, wf, tag_objects={})),
-            ("abnormal type", lambda: rs.build(
+            ("abnormal type", lambda: build(
                 self._identity(), up,
                 {"ref": "refs/tags/" + self.TAG,
                  "object": {"sha": self.T, "type": "blob"}}, fm, wf)),
-            ("wrong ref", lambda: rs.build(
+            ("wrong ref", lambda: build(
                 self._identity(), up,
                 {"ref": "refs/tags/v9.9.9",
                  "object": {"sha": self.T, "type": "commit"}}, fm, wf)),
-            ("wrong sha", lambda: rs.build(
+            ("wrong sha", lambda: build(
                 self._identity(), up,
                 {"ref": "refs/tags/" + self.TAG,
                  "object": {"sha": "0" * 40, "type": "commit"}}, fm, wf)),
-            ("missing tag", lambda: rs.build(
+            ("missing tag", lambda: build(
                 self._identity(), {**up, "tag_name": "v9.9.9"},
                 _tagref, fm, wf)),
             ("unreviewed GET", lambda: rs._LocalUpstreamClient(
@@ -5155,12 +5221,12 @@ class TagSourceResolution(unittest.TestCase):
             chain[cur] = {"sha": cur, "object": {"sha": nxt, "type": "tag"}}
             cur = nxt
         with self.assertRaises((ga.ApiRefuse, fr.Refuse)):
-            rs.build(self._identity(), up,
+            build(self._identity(), up,
                      {"ref": "refs/tags/" + self.TAG,
                       "object": {"sha": "a" * 40, "type": "tag"}},
                      fm, wf, tag_objects=chain)
         # target_commitish never determines T
-        drift = rs.build(self._identity(), {**up, "target_commitish": "9" * 40},
+        drift = build(self._identity(), {**up, "target_commitish": "9" * 40},
                          _tagref, fm, wf)
         self.assertEqual(drift["T"], self.T)
 
@@ -5304,6 +5370,9 @@ class RehearsalRunIdentity(unittest.TestCase):
                "head_repository": {"id": int(fr.REPOSITORY_ID)},
                "actor": {"login": fr.ACTOR, "id": int(fr.ACTOR_ID),
                          "type": fr.ACTOR_TYPE}}
+        extra = rehearsal_run(run["head_sha"], run["id"], collecting=False)
+        for k in ("repository", "head_repository", "referenced_workflows"):
+            run[k] = extra[k]
         kw = dict(build_id="52316915803", build_attempt="1",
                   source_sha="e" * 40)
         rr.check_run_identity(run, **kw)
@@ -5423,6 +5492,9 @@ class BranchReplay(unittest.TestCase):
                "id": int(fr.ACTOR_ID), "type": fr.ACTOR_TYPE},
                "repository": {"id": int(fr.REPOSITORY_ID)},
                "head_repository": {"id": int(fr.REPOSITORY_ID)}}
+        extra = rehearsal_run(run["head_sha"], run["id"], collecting=False)
+        for k in ("repository", "head_repository", "referenced_workflows"):
+            run[k] = extra[k]
         rr.check_run_identity(run, build_id="52316915803",
                               build_attempt="1", source_sha="e" * 40)
         import copy as _c

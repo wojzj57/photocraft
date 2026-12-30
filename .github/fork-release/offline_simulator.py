@@ -13,6 +13,7 @@ authorization flag. It never opens a socket and never imports
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
@@ -210,6 +211,30 @@ def parity_report(V, F, Y, R, B, web_id, lite_id, digests):
     return report
 
 
+def workflow_contents(*, main):
+    """Offline Contents fixture for the two reviewed fork-release layouts."""
+    raw = (Path(__file__).parents[1] / "workflows/fork-release.yml").read_bytes()
+    raw = raw.replace(b"\r\n", b"\n")
+    if main:
+        # The reviewed main snapshot still delegated the platform build.
+        # Reconstruct only that job fragment from the repository's older YAML.
+        first = raw.index(b"    permissions:", raw.index(b"\n  platforms:\n"))
+        last = raw.index(b"      craft-fonts-ref:", first)
+        raw = raw[:first] + b"""    # GitHub checks the callee's declared permissions even for steps disabled by dry-run.
+    permissions:
+      contents: write
+      packages: write
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@88148a57ef09ef407d73c0f385e04cc7f4c2720a
+    with:
+      dry-run: true
+      app-name: photocraft
+      app-title: PhotoCraft
+""" + raw[last:]
+    return dict(path=fr.WORKFLOW_PATH, type="file", size=len(raw), encoding="base64",
+                sha=hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest(),
+                content=base64.b64encode(raw).decode("ascii"))
+
+
 @dataclass
 class Fixture:
     fail: dict = field(default_factory=dict)
@@ -226,7 +251,8 @@ class Fixture:
         self.M = "b" * 40
         self.F = "c" * 40
         self.Y = "d" * 40
-        self.WSHA = "e" * 40
+        self.workflow = workflow_contents(main=False)
+        self.WSHA = self.workflow["sha"]
         self.WRITER = "f" * 40
         self.U = "477390301"
         self.R = "51000000001"
@@ -386,6 +412,12 @@ class Fixture:
                     "html_url": f"https://github.com/{fr.REPOSITORY}/actions/runs/{self.R}",
                     "conclusion": "success", "created_at": "2026-12-18T02:00:00Z",
                     "updated_at": "2026-12-18T03:00:00Z"}
+        self.run["referenced_workflows"] = [
+            {"path": fr.SHARED_WORKFLOWS + "refresh-contributors.yml@" + fr.SHARED_PIN,
+             "sha": fr.SHARED_PIN},
+            *[{"path": f"{fr.REPOSITORY}/.github/workflows/{name}@{self.F}",
+               "sha": self.F, "ref": "refs/tags/" + self.TAG}
+              for name in ("fork-platforms.yml", "lite.yml")]]
         self.jobs = self._jobs()
 
     def new_task_record(self, *, phase, J="2"):
@@ -644,7 +676,7 @@ class Fixture:
             return reply({"sha": self.T, "tree": {"sha": self.Y}, "message": "upstream T",
                           "parents": []})
         if path == ga.REPO + "/contents/" + fr.WORKFLOW_PATH:
-            return reply({"path": fr.WORKFLOW_PATH, "sha": self.WSHA})
+            return reply(self.workflow)
         if path == ga.REPO + "/actions/runs/" + self.R:
             return reply(self.run)
         if path.endswith("/attempts/1/jobs"):

@@ -1,15 +1,44 @@
 # Fork release control logic and HTTP adapter (offline, default OFF)
 
-Fork-specific CI tooling for one all-platform release. It is **not** a Lite
-packaging tool: the Lite product ZIP is read as data only, and the core
-packager must remain independently copyable into the public release without
-this directory. `lite.yml`, `fork-release.yml`, `release.yml`, the Orca
-automation and any other workflow are untouched here. No repository variable,
-credential, ruleset, environment, token, remote setting or real GitHub write is
-created or changed by this directory. **Nothing here is wired into a workflow
-or enabled for production.** The reviewed handoff/environment strategy of
-WIRING-26 §3 is deliberately undecided; only a closed interface and an
-isolated offline test double exist.
+The Fork's read-only rehearsal uses the inventory and source checks here.
+The Lite ZIP is data only. The core packager remains independently copyable.
+Production writing stays disabled. The checks do not grant approval or enable
+a release workflow.
+
+## Shared workflow provenance
+
+The plan's existing `source.shared-pin` is the reviewed commit of
+`storytold/craft-common-actions` for the shared reusable workflows.
+The same commit must cover every applicable shared role. Review the
+whole LF definition and its role mapping together when either changes.
+
+| Evidence | Credits | Platforms | Lite |
+|---|---|---|---|
+| Main declaration at M, read during rehearsal | shared refresh-contributors.yml | shared release.yml | local |
+| Branch rehearsal at F | shared refresh-contributors.yml | local fork-platforms.yml at F | local lite.yml at F |
+| Reviewed tag declaration and dispatch at F | shared refresh-contributors.yml | local fork-platforms.yml at F | local lite.yml at F |
+
+The main file describes the release definition at the request anchor. It
+does not establish that the rehearsal ran the shared platform workflow.
+Step-level actions are separate from these three reusable workflows.
+
+The inventory job reads its own run with the existing Actions read access.
+Only the same run and first attempt in progress with a null conclusion can
+supply collection evidence. A completed read obtains the successful run
+again. Both require the exact three `referenced_workflows` entries, including
+the repository, file, full revision, resolved SHA and each local ref.
+Absent or incomplete observations stop collection or readback. A rerun
+cannot substitute for the original rehearsal. The internal source view
+carries the validated call list and workflow file fields for a second
+check before generating the plan. Neither is copied into the plan.
+
+Tag validation reads the tag commit's own release definition and checks
+the current attempt's references separately. Approval also requires the
+actual calls for its independently supplied policy and attempt. Neither
+check grants write access. Older plans with a stale pin remain immutable
+byte evidence with a provenance exception and fail new source admission.
+A change to either approved file digest, callee layout or response shape
+requires review. Never fill a missing call from a declaration.
 
 ## What is in this directory
 

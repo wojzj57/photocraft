@@ -310,6 +310,8 @@ jobs:
         run: |
           set -euo pipefail
           tree="$(git rev-parse 'HEAD^{tree}')"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            > "$RUNNER_TEMP/inventory-run.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
             --paginate --slurp > "$RUNNER_TEMP/artifacts-pages.json"
           python3 -I -S -B .github/fork-release/rehearsal_pages.py \
@@ -439,6 +441,7 @@ jobs:
             sha="$(python3 -I -S -B -c 'import json,sys;o=json.load(open(sys.argv[1],encoding="utf-8"))["object"];print(o["sha"] if o["type"]=="tag" else "")' "$RUNNER_TEMP/tag-object-$sha.json")"
           done
           python3 -I -S -B .github/fork-release/rehearsal_source.py \
+            --run "$RUNNER_TEMP/inventory-run.json" \
             --identity "$RUNNER_TEMP/identity.json" \
             --upstream "$RUNNER_TEMP/upstream.json" \
             --tag-ref "$RUNNER_TEMP/tag-ref.json" \

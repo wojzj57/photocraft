@@ -1169,7 +1169,7 @@ def _check_run_and_jobs(g: GithubReturns, p: Policy, f: LiveFacts,
     r = _project(g.run,
                  ("id", "run_attempt", "actor", "triggering_actor", "status",
                   "workflow_id", "path", "head_sha", "head_branch",
-                  "event", "repository", "head_repository"),
+                  "event", "repository", "head_repository", "referenced_workflows"),
                  "run", allow_none=("conclusion", "created_at", "updated_at",
                                     "run_started_at"),
                  optional=("conclusion", "created_at", "updated_at",
@@ -1196,6 +1196,17 @@ def _check_run_and_jobs(g: GithubReturns, p: Policy, f: LiveFacts,
         if str(_int_id(repo["id"], "run." + name + ".id")) != p.repository_id \
                 or repo["full_name"] != p.repository:
             raise Refuse(f"run.{name} is from the wrong repository")
+    # This standalone judgement trusts its independently reviewed Policy.
+    # Both stages must observe the same three tag-run roles for this J.
+    rows = r["referenced_workflows"]
+    credits = "storytold/craft-common-actions/.github/workflows/refresh-contributors.yml"
+    expected = [{"path": credits + "@" + p.shared_pin, "sha": p.shared_pin}]
+    for name in ("fork-platforms.yml", "lite.yml"):
+        expected.append({"path": f"{p.repository}/.github/workflows/{name}@{f.head_sha}",
+                         "sha": f.head_sha, "ref": TAG_REF_PREFIX + p.tag})
+    if type(rows) is not list or len(rows) != len(expected) or any(
+            row not in rows for row in expected):
+        raise Refuse("run referenced workflows differ from the reviewed policy")
     for key in ("created_at", "updated_at", "run_started_at"):
         if key in r and r[key] is not None:
             _api_utc(r[key], "run." + key, current)

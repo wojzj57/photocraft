@@ -19,6 +19,8 @@ Inputs are supplied by the reviewed workflow job's GET-only step:
                    produced by the workflow's immutable-ID download/byte
                    verification step, plus the six reviewed parity digests
                    and the real parity.json bytes;
+  * `--source`   : main workflow contents and verified attempt references
+                   from rehearsal_source.py, used only for validation;
   * `--out`      : fresh directory for the ONE generated inventory carrier.
 
 Only pure shared functions are used: `fr.sums_from_fingerprints`,
@@ -123,6 +125,12 @@ def check_collection_scope(doc: dict, originals: dict,
             doc["run-attempt"], "v" + doc["version"], False,
             fr.WORKFLOW_PATH, fr.WORKFLOW_ID, fr.SHARED_PIN):
         _refuse("source view is not bound to this exact R")
+    definition = view.get("workflow-contents")
+    if fr.release_shared_pin(definition, main=True) != view["shared-pin"] \
+            or definition["sha"] != view["workflow-sha"]:
+        _refuse("source view disagrees with its anchored workflow")
+    fr.check_workflow_calls(view.get("referenced-workflows"), head=doc["head"],
+                            ref=doc["ref"], shared_pin=view["shared-pin"])
     fr.canonical_positive_id(view["U"], "source view U")
     for k in ("T", "M", "workflow-sha"):
         _sha(view[k], "source view " + k)

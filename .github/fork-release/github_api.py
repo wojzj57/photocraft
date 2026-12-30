@@ -794,6 +794,8 @@ def _run(client, s, upstream) -> dict:
     out.update({
         "upstream_release_id": s.upstream_release_id,  # external handoff record
         "tree_sha": tree,                              # GET git/commits/{F}
+        "workflow_contents": wf,                      # F-anchored declaration
+        "referenced_workflows": r.get("referenced_workflows"),
         "workflow_sha": wf.get("sha"),                 # GET contents/{path}?ref=F
         "ref_type": s.ref_type,                        # external dispatch record
         "prerelease": upstream["prerelease"],          # GET upstream release U
@@ -803,8 +805,8 @@ def _run(client, s, upstream) -> dict:
 
 
 TRUSTED_RUN_FIELDS = frozenset({
-    "upstream_release_id", "ref_type", "trailers", "tree_sha", "workflow_sha", "prerelease",
-    "triggering_actor_id", "triggering_actor_type",
+    "upstream_release_id", "ref_type", "trailers", "tree_sha", "workflow_sha",
+    "workflow_contents", "prerelease", "triggering_actor_id", "triggering_actor_type",
 })
 
 

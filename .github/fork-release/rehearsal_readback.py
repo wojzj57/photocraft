@@ -38,7 +38,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fork_release as fr  # noqa: E402
 import github_api as ga  # noqa: E402
-import rehearsal_inventory as ri  # noqa: E402
 
 SCOPE = "read-only-rehearsal-readback-v1"
 EVENT = "push"
@@ -61,8 +60,8 @@ def _load(path: Path):
 
 
 def check_run_identity(run: dict, *, build_id: str, build_attempt: str,
-                       source_sha: str) -> None:
-    """The exact branch-push R run identity (NOT production tag context)."""
+                       source_sha: str, collecting: bool = False) -> None:
+    """Check the same push attempt, with a separate phase-specific status."""
     if not isinstance(run, dict) or str(run.get("id")) != build_id:
         _refuse("run read-back is for another build")
     want = {"event": EVENT, "path": WORKFLOW_PATH,
@@ -72,18 +71,26 @@ def check_run_identity(run: dict, *, build_id: str, build_attempt: str,
     for k, v in want.items():
         if str(run.get(k, "")) != str(v):
             _refuse("run read-back differs on " + k)
-    if str(run.get("status")) != "completed" \
-            or str(run.get("conclusion")) != "success":
+    if build_attempt != "1":
+        _refuse("rehearsal requires the first attempt")
+    if collecting:
+        if run.get("status") != "in_progress" or "conclusion" not in run \
+                or run["conclusion"] is not None:
+            _refuse("inventory collection requires the current in-progress run")
+    elif run.get("status") != "completed" or run.get("conclusion") != "success":
         _refuse("rehearsal run is not a completed success")
     repo = run.get("repository") or {}
     head = run.get("head_repository") or {}
-    if str(repo.get("id", "")) != fr.REPOSITORY_ID \
-            or str(head.get("id", "")) != fr.REPOSITORY_ID:
+    if any(not isinstance(item, dict) or str(item.get("id")) != fr.REPOSITORY_ID
+           or item.get("full_name") != fr.REPOSITORY for item in (repo, head)):
         _refuse("run repository identity differs")
     actor = run.get("actor") or {}
-    if (actor.get("login"), str(actor.get("id")), actor.get("type")) != (
+    if not isinstance(actor, dict) or (
+            actor.get("login"), str(actor.get("id")), actor.get("type")) != (
             fr.ACTOR, fr.ACTOR_ID, fr.ACTOR_TYPE):
         _refuse("run actor is not the reviewed original operator")
+    fr.check_workflow_calls(run.get("referenced_workflows"), head=source_sha,
+                            ref=REHEARSAL_REF, shared_pin=fr.SHARED_PIN)
 
 
 def check_carriers(arts: list, *, build_id: str, source_sha: str) -> None:
@@ -201,7 +208,8 @@ def check_all(*, run: dict, artifacts: list, jobs: list, plan: dict,
               version: str, source_sha: str, tree_sha: str,
               upstream: dict | None = None, tag_commit: str | None = None,
               main_commit: str | None = None,
-              workflow_sha: str | None = None) -> dict:
+              workflow_sha: str | None = None,
+              workflow: dict | None = None) -> dict:
     check_run_identity(run, build_id=build_id, build_attempt=build_attempt,
                        source_sha=source_sha)
     check_carriers(artifacts, build_id=build_id, source_sha=source_sha)
@@ -213,6 +221,9 @@ def check_all(*, run: dict, artifacts: list, jobs: list, plan: dict,
                       build_id=build_id, build_attempt=build_attempt,
                       upstream=upstream, tag_commit=tag_commit,
                       main_commit=main_commit, workflow_sha=workflow_sha)
+    if fr.release_shared_pin(workflow, main=True) != plan["source"]["shared-pin"] \
+            or workflow["sha"] != workflow_sha:
+        _refuse("plan differs from the M-anchored workflow declaration")
     check_lite_provenance(provenance, version=version, source_sha=source_sha, tree_sha=tree_sha,
                           build_id=build_id, build_attempt=build_attempt)
     return {"scope": SCOPE, "event": EVENT, "path": WORKFLOW_PATH,

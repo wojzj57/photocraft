@@ -190,7 +190,7 @@ def _source_from_plan(src: dict, *, version: str, source_sha: str,
         run_id=run_id, run_attempt=run_attempt,
         workflow_path=fr.WORKFLOW_PATH, workflow_id=fr.WORKFLOW_ID,
         workflow_sha=src["workflow-sha"], actor=fr.ACTOR,
-        shared_pin=fr.SHARED_PIN, published_at=str(src["published_at"]),
+        shared_pin=src["shared-pin"], published_at=str(src["published_at"]),
         enabled_since=enabled_since,
         excluded_history=(),
         verdicts=fr.REHEARSAL_JOB_SET.verdicts,
@@ -302,6 +302,8 @@ def recover_callers(client, *, build_id: str, build_attempt: str,
     _sha(F, "plan F"); _sha(Y, "plan Y")
     if run.get("head_sha") != F:
         _refuse("run read-back differs from the build-time F/R/B")
+    fr.check_workflow_calls(run.get("referenced_workflows"), head=F,
+                            ref="refs/tags/v" + version, shared_pin=fr.SHARED_PIN)
     # The commit read-back must reproduce the plan's tree SHA.
     commit = client.get(f"{ga.REPO}/git/commits/{F}", "form-producer-commit")
     if not isinstance(commit, dict) or str(commit.get("sha")) != F \

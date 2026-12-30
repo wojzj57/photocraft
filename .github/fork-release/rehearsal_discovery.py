@@ -28,8 +28,6 @@ fact refuses with a short desensitised reason (never full API content).
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -190,48 +188,11 @@ def discover_m(main_ref: dict, main_commit: dict) -> str:
 
 def verify_workflow_blob(contents: dict, m: str) -> str:
     """The discovered workflow blob SHA, bound to the real decoded bytes."""
-    if not isinstance(contents, dict) or contents.get("path") != fr.WORKFLOW_PATH:
-        _refuse("workflow contents is not the reviewed path")
-    sha = contents.get("sha")
-    if not isinstance(sha, str) or not fr.SHA1_RE.fullmatch(sha):
-        _refuse("workflow contents has no real blob SHA")
-    if contents.get("encoding") != "base64" \
-            or not isinstance(contents.get("content"), str):
-        _refuse("workflow contents has no reviewed base64 content")
-    # The real contents GET does NOT return a top-level `ref`; the anchor
-    # comes from the VERIFIED request path/parameter checked by
-    # check_contents_get below, never from response self-reporting.
-    if "ref" in contents:
-        _refuse("workflow contents carries an invented top-level ref")
-    size = contents.get("size")
-    if contents.get("type") != "file" or type(size) is not int or size <= 0:
-        _refuse("workflow contents must declare a file with a positive byte size")
-
-    # The Contents API wraps at 60 columns and terminates every line with LF.
-    # Accept compact Base64 too, but never discard other whitespace.
-    encoded = contents["content"]
-    if "\n" in encoded:
-        if not encoded.endswith("\n"):
-            _refuse("workflow contents base64 has no final LF")
-        lines = encoded[:-1].split("\n")
-        if not 1 <= len(lines[-1]) <= 60 or any(len(line) != 60 for line in lines[:-1]):
-            _refuse("workflow contents base64 has invalid line lengths")
-        encoded = "".join(lines)
     try:
-        blob = base64.b64decode(encoded, validate=True)
-    except ValueError:
-        _refuse("workflow contents base64 is malformed")
-    # Strict decoding alone can accept nonzero pad bits or redundant padding.
-    if base64.b64encode(blob).decode("ascii") != encoded:
-        _refuse("workflow contents base64 is not canonical")
-    if len(blob) != size:
-        _refuse("workflow contents byte count differs from its declared size")
-    h = hashlib.sha1()
-    h.update(b"blob " + str(len(blob)).encode() + b"\0")
-    h.update(blob)
-    if not blob or h.hexdigest() != sha:
-        _refuse("workflow contents blob bytes differ from its SHA")
-    return sha
+        fr.workflow_bytes(contents)
+    except fr.Refuse as exc:
+        _refuse(str(exc))
+    return contents["sha"]
 
 
 def main(argv=None) -> int:

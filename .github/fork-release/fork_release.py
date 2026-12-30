@@ -27,6 +27,7 @@ adapter is defined in this file. See test_fork_release.py and README.md.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -61,7 +62,14 @@ DRAFT_AUTHOR = "github-actions[bot]"  # GITHUB_TOKEN installation identity
 DRAFT_AUTHOR_ID = "41898282"
 DRAFT_AUTHOR_TYPE = "Bot"
 CONSUMER_COMMIT = "28abc4eda40322866b55efbfd4f17d4e26c61f5e"
-SHARED_PIN = "1754016e67ca9b74dfa4cf4678b2ac3548e9840f"
+# Reviewed craft-common-actions workflow revision. It does not identify
+# the two local callees, which resolve to the caller's own commit.
+SHARED_PIN = "88148a57ef09ef407d73c0f385e04cc7f4c2720a"
+SHARED_WORKFLOWS = "storytold/craft-common-actions/.github/workflows/"
+# Separate reviewed LF definitions for the rehearsal's main anchor and
+# the tag's own caller. A move of either file needs a new review.
+MAIN_SHARED_LAYOUT = "50fca23391caf8adb8e575d605cfd2c1067fdb5200be9c19da34d3944b288ee9"
+LOCAL_PLATFORM_LAYOUT = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
 PRODUCTION_ATTEMPT = "1"  # B is always 1; retries may only repeat the draft job
 EVENT = "workflow_dispatch"
 
@@ -283,6 +291,83 @@ PARITY_REQUIRED_ASSERTIONS = PARITY_ASSERTIONS + PARITY_EXTRA_ASSERTIONS
 
 class Refuse(Exception):
     """A check failed: stop, keep existing remote state, write nothing."""
+
+
+def workflow_bytes(contents: dict) -> bytes:
+    """Decode and bind the exact fork-release.yml returned by a pinned GET."""
+    if not isinstance(contents, dict) or contents.get("path") != WORKFLOW_PATH:
+        raise Refuse("workflow contents is not the reviewed path")
+    sha = contents.get("sha")
+    if not isinstance(sha, str) or not SHA1_RE.fullmatch(sha):
+        raise Refuse("workflow contents has no real blob SHA")
+    if contents.get("encoding") != "base64" \
+            or not isinstance(contents.get("content"), str):
+        raise Refuse("workflow contents has no reviewed base64 content")
+    # The ref belongs to the verified GET request, never its response.
+    if "ref" in contents:
+        raise Refuse("workflow contents carries an invented top-level ref")
+    size = contents.get("size")
+    if contents.get("type") != "file" or type(size) is not int or size <= 0:
+        raise Refuse("workflow contents must declare a file with a positive byte size")
+
+    # The Contents API wraps at 60 columns and terminates every line with LF.
+    # Accept compact Base64 too, but never discard other whitespace.
+    encoded = contents["content"]
+    if "\n" in encoded:
+        if not encoded.endswith("\n"):
+            raise Refuse("workflow contents base64 has no final LF")
+        lines = encoded[:-1].split("\n")
+        if not 1 <= len(lines[-1]) <= 60 or any(len(line) != 60 for line in lines[:-1]):
+            raise Refuse("workflow contents base64 has invalid line lengths")
+        encoded = "".join(lines)
+    try:
+        blob = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise Refuse("workflow contents base64 is malformed")
+    # Strict decoding alone can accept nonzero pad bits or redundant padding.
+    if base64.b64encode(blob).decode("ascii") != encoded:
+        raise Refuse("workflow contents base64 is not canonical")
+    if len(blob) != size:
+        raise Refuse("workflow contents byte count differs from its declared size")
+    h = hashlib.sha1()
+    h.update(b"blob " + str(len(blob)).encode() + b"\0")
+    h.update(blob)
+    if not blob or h.hexdigest() != sha:
+        raise Refuse("workflow contents blob bytes differ from its SHA")
+    return blob
+
+
+def release_shared_pin(contents: dict, *, main: bool) -> str:
+    """Check the entire reviewed declaration, then each job-level uses target."""
+    blob = workflow_bytes(contents)
+    digest = hashlib.sha256(blob).hexdigest()
+    if main and digest == MAIN_SHARED_LAYOUT:
+        platform = SHARED_WORKFLOWS + "release.yml@" + SHARED_PIN
+    elif not main and digest == LOCAL_PLATFORM_LAYOUT:
+        platform = "./.github/workflows/fork-platforms.yml"
+    else:
+        raise Refuse("unreviewed fork release workflow definition")
+    # The full-file pin above fixes job boundaries and order. Do not
+    # interpret arbitrary YAML or count a step-level action as a workflow.
+    calls = re.findall(r"^    uses: (.+)$", blob.decode("utf-8"), re.MULTILINE)
+    if calls != [SHARED_WORKFLOWS + "refresh-contributors.yml@" + SHARED_PIN,
+                 platform, "./.github/workflows/lite.yml"]:
+        raise Refuse("release workflow calls differ from the reviewed roles")
+    return calls[0].rsplit("@", 1)[1]
+
+
+def check_workflow_calls(rows, *, head: str, ref: str, shared_pin: str) -> None:
+    """The current attempt must resolve exactly credits, platforms and Lite."""
+    _check_sha(head)
+    if shared_pin != SHARED_PIN or not isinstance(rows, list) or len(rows) != 3:
+        raise Refuse("missing or unreviewed reusable workflow evidence")
+    expected = [{"path": SHARED_WORKFLOWS + "refresh-contributors.yml@" + shared_pin,
+                 "sha": shared_pin}]
+    for name in ("fork-platforms.yml", "lite.yml"):
+        expected.append({"path": f"{REPOSITORY}/.github/workflows/{name}@{head}",
+                         "sha": head, "ref": ref})
+    if any(row not in rows for row in expected):
+        raise Refuse("referenced workflows differ from the reviewed roles or revisions")
 
 
 def _check_version(v) -> None:
@@ -984,6 +1069,12 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
         raise Refuse("trailers do not match U/tag/T/M exactly once")
     if r.get("tree_sha") != s.tree_sha or r.get("workflow_sha") != s.workflow_sha:
         raise Refuse("candidate tree Y or workflow SHA mismatch")
+    definition = r.get("workflow_contents")
+    if release_shared_pin(definition, main=False) != s.shared_pin \
+            or definition["sha"] != s.workflow_sha:
+        raise Refuse("tag workflow declaration differs from the approved source")
+    check_workflow_calls(r.get("referenced_workflows"), head=s.source_sha,
+                         ref=s.ref, shared_pin=s.shared_pin)
     if r.get("ref_type") not in (None, "tag") or r.get("prerelease") is not s.prerelease:
         raise Refuse("run ref type or prerelease mismatch")
 

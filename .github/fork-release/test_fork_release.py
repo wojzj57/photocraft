@@ -21,13 +21,15 @@ import zipfile
 import zlib
 
 fr = SourceFileLoader("fork_release", str(Path(__file__).with_name("fork_release.py"))).load_module()
+sim = SourceFileLoader("offline_simulator", str(Path(__file__).with_name("offline_simulator.py"))).load_module()
 
 V = "0.24.7"
 T = "a" * 40
 M = "b" * 40
 F = "c" * 40
 Y = "d" * 40
-WSHA = "e" * 40
+WORKFLOW = sim.workflow_contents(main=False)
+WSHA = WORKFLOW["sha"]
 R = "51000000001"
 B = "1"
 U = "477390301"
@@ -39,6 +41,14 @@ SUMS_SHA = "2" * 64
 PARITY_SHA = "3" * 64
 ZIP_SHA = "9" * 64  # replaced by the real fixture ZIP digest
 LITE_ID = "16470000002"
+
+
+def workflow_refs(ref=REF):
+    pin = "88148a57ef09ef407d73c0f385e04cc7f4c2720a"
+    return [{"path": "storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@"
+                     + pin, "sha": pin},
+            *[{"path": f"{fr.REPOSITORY}/.github/workflows/{name}@{F}", "sha": F, "ref": ref}
+              for name in ("fork-platforms.yml", "lite.yml")]]
 
 
 def zip_bytes(members: dict[str, bytes], *, stored=False, comment=b"") -> bytes:
@@ -379,6 +389,7 @@ class Base(unittest.TestCase):
                     "run_attempt": B, "triggering_actor": fr.ACTOR, "actor": fr.ACTOR,
                     "actor_id": fr.ACTOR_ID, "actor_type": fr.ACTOR_TYPE,
                     "status": "completed", "conclusion": "success",
+                    "workflow_contents": WORKFLOW, "referenced_workflows": workflow_refs(),
                     "upstream_release_id": U, "tree_sha": Y, "workflow_sha": WSHA,
                     "ref_type": "tag", "prerelease": False,
                     "trailers": {"Upstream-Release-ID": U, "Upstream-Tag": TAG,
@@ -475,6 +486,14 @@ class TestSourceBinding(Base):
         snap = json.loads(json.dumps(self.snapshot))
         snap[section][key] = value
         return snap
+
+    def test_tag_run_requires_the_reviewed_declaration_and_actual_calls(self):
+        fr.validate_source(self.source, self.snapshot)
+        for key, value in (("workflow_contents", None), ("referenced_workflows", None),
+                           ("referenced_workflows", workflow_refs("refs/heads/main")),
+                           ("referenced_workflows", workflow_refs()[:-1])):
+            with self.subTest(key=key), self.assertRaises(fr.Refuse):
+                fr.validate_source(self.source, self.change("run", key, value))
 
     def test_wrong_repository_event_or_tag_is_refused(self):
         bad = [("event", "pull_request"), ("ref_type", "branch"), ("ref", "refs/heads/main"),
@@ -1579,7 +1598,8 @@ class TestRehearsalProducts(Base):
         return ro.build(self.rows, self.jobs, {k: v for k, v in env.items() if v is not None},
                         self.root)
 
-    def read_back(self, identity, originals, *, inventory_zip=zip_bytes):
+    def read_back(self, identity, originals, *, inventory_zip=zip_bytes,
+                  run_fields=None, observed_workflow=None):
         import form_rehearsal as form
         import github_api as ga
         import rehearsal_inventory as ri
@@ -1591,9 +1611,12 @@ class TestRehearsalProducts(Base):
             path.write_text(json.dumps(value), encoding="utf-8")
             return path
 
-        source = {**identity, "U": U, "T": T, "M": M, "workflow-sha": WSHA,
+        main = sim.workflow_contents(main=True)
+        source = {**identity, "U": U, "T": T, "M": M, "workflow-sha": main["sha"],
+                  "workflow-contents": main,
                   "workflow-path": fr.WORKFLOW_PATH, "workflow-id": fr.WORKFLOW_ID,
                   "shared-pin": fr.SHARED_PIN, "published_at": self.source.published_at,
+                  "referenced-workflows": workflow_refs(rr.REHEARSAL_REF),
                   "tag": TAG, "prerelease": False}
         result = ri.compose(identity=document("identity", identity),
                             originals=document("originals", originals),
@@ -1605,20 +1628,26 @@ class TestRehearsalProducts(Base):
         for job in self.jobs:
             job.update(status="completed", conclusion="success")
         base = ga.REPO + "/actions/runs/" + R
-        repo = {"id": fr.REPOSITORY_ID}
+        repo = {"id": fr.REPOSITORY_ID, "full_name": fr.REPOSITORY}
         responses = {
             base: dict(id=R, workflow_id=rr.WORKFLOW_ID, name=rr.WORKFLOW_NAME,
                        event="push", path=rr.WORKFLOW_PATH, head_branch=rr.HEAD_BRANCH,
                        head_sha=F, run_attempt=B, status="completed", conclusion="success",
                        actor=dict(id=fr.ACTOR_ID, login=fr.ACTOR, type=fr.ACTOR_TYPE),
+                       referenced_workflows=workflow_refs(rr.REHEARSAL_REF),
                        repository=repo, head_repository=repo),
             base + "/artifacts": dict(artifacts=self.rows, total_count=len(self.rows)),
             base + "/attempts/1/jobs": dict(jobs=self.jobs, total_count=len(self.jobs)),
             ga.UPSTREAM + "/releases/" + U: dict(self.snapshot["upstream"], name=V, body="test"),
             ga.UPSTREAM + "/git/ref/tags/" + TAG: dict(ref=REF, object=dict(type="commit", sha=T)),
             ga.REPO + "/git/commits/" + M: dict(sha=M),
-            ga.REPO + "/contents/" + fr.WORKFLOW_PATH: dict(sha=WSHA, ref=M),
+            ga.REPO + "/contents/" + fr.WORKFLOW_PATH: main,
         }
+
+        if run_fields is not None:
+            responses[base].update(run_fields)
+        if observed_workflow is not None:
+            responses[ga.REPO + "/contents/" + fr.WORKFLOW_PATH] = observed_workflow
 
         def get(req):
             self.assertEqual(req.method, "GET")
@@ -1673,6 +1702,24 @@ class TestRehearsalProducts(Base):
 
     def test_inventory_accepts_stored_files_without_unix_type_bits(self):
         self.assertTrue(self.read_inventory_modes().handles_verified)
+
+    def test_completed_read_requires_fresh_call_evidence(self):
+        with self.assertRaisesRegex(fr.Refuse, "workflow evidence"):
+            self.read_back(*self.collect(), run_fields={"referenced_workflows": None})
+
+    def test_completed_read_refuses_a_shared_platform_substitution(self):
+        import rehearsal_readback as rr
+        rows = workflow_refs(rr.REHEARSAL_REF)
+        rows[1] = {"path": fr.SHARED_WORKFLOWS + "release.yml@" + fr.SHARED_PIN,
+                   "sha": fr.SHARED_PIN}
+        with self.assertRaisesRegex(fr.Refuse, "referenced workflows"):
+            self.read_back(*self.collect(), run_fields={"referenced_workflows": rows})
+
+    def test_completed_read_recomputes_the_declared_workflow_blob(self):
+        main = sim.workflow_contents(main=True)
+        with self.assertRaisesRegex(fr.Refuse, "blob bytes"):
+            self.read_back(*self.collect(), observed_workflow=dict(main, content=(
+                "A" + main["content"][1:])))
 
     def test_inventory_accepts_dos_archive_files(self):
         self.assertTrue(self.read_inventory_modes(dos_attrs={}).handles_verified)

@@ -173,6 +173,12 @@ def run_obj(attempt=ATTEMPT):
            "created_at": "2026-12-20T09:59:00Z",
            "updated_at": "2026-12-20T10:05:00Z",
            "run_started_at": "2026-12-20T10:00:00Z"}
+    raw["referenced_workflows"] = [
+        {"path": "storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@"
+                 + POLICY.shared_pin, "sha": POLICY.shared_pin},
+        *[{"path": f"{POLICY.repository}/.github/workflows/{name}@{raw['head_sha']}",
+           "sha": raw["head_sha"], "ref": "refs/tags/" + POLICY.tag}
+          for name in ("fork-platforms.yml", "lite.yml")]]
     return _full(raw, RUN_KEYS)
 
 
@@ -1041,6 +1047,13 @@ class ApprovalTests(unittest.TestCase):
         self.assertFalse(hasattr(ap, "main"))
         for name in ("urllib", "requests", "subprocess", "http", "socket"):
             self.assertNotIn(name, sys.modules.get("approval").__dict__)
+
+    def test_run_requires_resolved_workflows_for_review_and_writer(self):
+        for phase in ("review", "writer"):
+            fx = Fixture() if phase == "review" else self.writer_pair()[0]
+            fx.github.run["referenced_workflows"][0]["sha"] = "a" * 40
+            with self.subTest(phase=phase), self.assertRaisesRegex(ap.Refuse, "referenced workflows"):
+                fx.verify()
 
     def test_requires_and_necessary_condition_scope(self):
         fx, v = self.ok()

@@ -18,6 +18,7 @@ Inputs (all from reviewed read-only GETs of the SAME run/version):
                    published_at, draft, prerelease, name, body);
   * `--tag-ref`  : the reviewed `git/ref/tags/v<V>` GET (real tag -> T);
   * `--fork-main`: the reviewed fork main Git commit GET (real M);
+  * `--run`      : current run GET including its resolved reusable workflows;
   * `--workflow` : the reviewed workflow file GET (real workflow-sha);
   * `--out`      : fresh `source.json` for rehearsal_inventory.
 
@@ -45,6 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fork_release as fr  # noqa: E402
 import github_api as ga  # noqa: E402
 import rehearsal_inventory as ri  # noqa: E402
+import rehearsal_readback as rr  # noqa: E402
 
 SCOPE = ri.SCOPE
 
@@ -105,7 +107,7 @@ class _LocalUpstreamClient:
 
 def build(identity: dict, upstream: dict, tag_ref: dict,
           fork_main: dict, workflow: dict, *,
-          tag_objects: dict | None = None) -> dict:
+          run: dict, tag_objects: dict | None = None) -> dict:
     """Bind the real GET facts into an explicitly read-only source view."""
     if identity.get("scope") != SCOPE:
         _refuse("identity is not the fixed rehearsal collection scope")
@@ -119,6 +121,8 @@ def build(identity: dict, upstream: dict, tag_ref: dict,
     run_id = identity.get("run-id")
     if not isinstance(run_id, str) or not fr.DECIMAL_RE.fullmatch(run_id):
         _refuse("identity run-id is not a real external ID")
+    rr.check_run_identity(run, build_id=run_id, build_attempt=identity.get("run-attempt"),
+                          source_sha=head, collecting=True)
     arts = identity.get("artifacts")
     jobs = identity.get("jobs")
     if not isinstance(arts, list) or len(arts) != 15 \
@@ -169,10 +173,8 @@ def build(identity: dict, upstream: dict, tag_ref: dict,
             or not fr.SHA1_RE.fullmatch(str(fork_main["tree"].get("sha", ""))):
         _refuse("fork main commit has no real tree")
     # Real workflow file GET -> workflow-sha (the reviewed pinned content).
-    wsha = workflow.get("sha")
-    _sha(wsha, "workflow-sha")
-    if workflow.get("path") != fr.WORKFLOW_PATH:
-        _refuse("workflow GET is not the reviewed workflow path")
+    shared_pin = fr.release_shared_pin(workflow, main=True)
+    wsha = workflow["sha"]
     # Cross-verify with the EXISTING reviewed pure upstream contract. Its
     # frozen Source is used ONLY as a value holder for the real GET facts;
     # no production tag/ref/event claim is made for R itself.
@@ -180,7 +182,7 @@ def build(identity: dict, upstream: dict, tag_ref: dict,
                   version=v, source_sha=head, tree_sha=tree, run_id=run_id,
                   run_attempt="1", tag=tag, prerelease=False,
                   upstream_release_id=U, upstream_commit=T,
-                  fork_main_commit=M, workflow_sha=wsha,
+                  fork_main_commit=M, workflow_sha=wsha, shared_pin=shared_pin,
                   workflow_path=fr.WORKFLOW_PATH, workflow_id=fr.WORKFLOW_ID,
                   published_at=published,
                   enabled_since="19700101T000000Z",
@@ -198,12 +200,17 @@ def build(identity: dict, upstream: dict, tag_ref: dict,
             "U": U, "T": T, "M": M, "workflow-sha": wsha,
             "published_at": published, "prerelease": False,
             "workflow-path": fr.WORKFLOW_PATH, "workflow-id": fr.WORKFLOW_ID,
-            "shared-pin": fr.SHARED_PIN, "tag": tag}
+            "shared-pin": shared_pin, "tag": tag,
+            # Internal only. The finalizer checks the evidence again. Do not
+            # carry REST links, run details or source text into the plan.
+            "workflow-contents": {k: workflow[k] for k in
+                                  ("path", "sha", "content", "encoding", "type", "size")},
+            "referenced-workflows": run["referenced_workflows"]}
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="read-only rehearsal source view")
-    for k in ("identity", "upstream", "tag-ref", "fork-main", "workflow", "out"):
+    for k in ("identity", "run", "upstream", "tag-ref", "fork-main", "workflow", "out"):
         ap.add_argument("--" + k, dest=k.replace("-", "_"), required=True)
     ap.add_argument("--tag-objects", dest="tag_objects", default=None)
     a = ap.parse_args(argv)
@@ -214,7 +221,7 @@ def main(argv=None) -> int:
                               object_pairs_hook=_no_dup)
         view = build(_load(Path(a.identity)), _load(Path(a.upstream)),
                      _load(Path(a.tag_ref)), _load(Path(a.fork_main)),
-                     _load(Path(a.workflow)), tag_objects=objs)
+                     _load(Path(a.workflow)), run=_load(Path(a.run)), tag_objects=objs)
         out = Path(a.out)
         if out.exists() or out.is_symlink():
             _refuse("output already exists")

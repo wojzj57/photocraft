@@ -181,7 +181,7 @@ def read_rehearsal(client, *, build_id: str, build_attempt: str,
                  build_attempt=build_attempt, version=version,
                  source_sha=F, tree_sha=Y, upstream=upstream,
                  tag_commit=tag_commit, main_commit=main_commit,
-                 workflow_sha=workflow_sha)
+                 workflow_sha=workflow_sha, workflow=contents)
     # 3. Download the 12 platform groups + parity by immutable ID and
     #    stream every publishable member ONCE with its real SHA256.
     groups = fr.expected_groups(version)
@@ -250,7 +250,7 @@ def read_rehearsal(client, *, build_id: str, build_attempt: str,
                       run_attempt=build_attempt, tag=tag, prerelease=False,
                       workflow_path=fr.WORKFLOW_PATH,
                       workflow_id=fr.WORKFLOW_ID,
-                      shared_pin=fr.SHARED_PIN,
+                      shared_pin=src["shared-pin"],
                       verdicts=fr.REHEARSAL_JOB_SET.verdicts),
             got, lite_outputs, declared_sizes=declared)
         if got["ci-provenance.json"] != fp._member(lite_path, "ci-provenance.json"):

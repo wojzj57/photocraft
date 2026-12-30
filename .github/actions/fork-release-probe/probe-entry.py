@@ -26,8 +26,8 @@ assert W.is_absolute() and W.name == "fork-release", "reviewed fixed path only"
 # parity_evidence.py: pin all four actually imported files. If W changes, every
 # one of these four values must be replaced together.
 FROZEN = {
-    "fork_release.py": "f9555cae34915e3bb097106592f45063b0666d4e33935293443448aed0bcb9c2",
-    "github_api.py": "e1f0f8464c8d6c8975d3d96a08121b804e940ca2d3d615d445bf7df342c73a9f",
+    "fork_release.py": "fa41ba08d39df06e02ee339414a0602a764624a6287406aa9fc6e22c6b47c024",
+    "github_api.py": "fdeb4b75f72a4ecc116877435bb9f0114bdd090ece52b16f2c441c95fd6bbcc4",
     "receipt.py": "ce906e03680650cb74faa6692a64cfebeffe9c8e998eafd9ab82f9b895b413d6",
     "parity_evidence.py": "9c761b017f32d7b0315bcb394a52dacd411fd4f53bb8b10d4488134502a86791",
 }
