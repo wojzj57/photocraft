@@ -453,6 +453,12 @@ const AUDITED_IO_PAIRS: &[(&str, [&str; 2], [&str; 2])] = &[
         ["crates/io/Cargo.toml", "crates/io/src/lib.rs"],
         ["9a9e68399b1c56cc7b5ebf98639cf0a606486eab543a30a71247818081fdc131", "907eda471499e07341b80515afa9e9463451bd75de4205fd12dcef2b1ab5d3f1"],
     ),
+    // The v0.25.0 upstream-plus-Fork tree: the front images of the fifth audited recipe.
+    (
+        "fork-v0.25.0-upstream-plus-rgb8",
+        ["crates/io/Cargo.toml", "crates/io/src/lib.rs"],
+        ["b78e45296deff26f92a9a7f41e65b60ce968fc2f7435b1f150498d46b5e6041e", "7d1ed803084549d2c64fdb5bbde6d45a16fa9ba9dbb74d044473be10c3c447b4"],
+    ),
 ];
 
 /// Recognise exactly one whole, matching io pair from the audited recipe data. No single blob,
@@ -473,8 +479,8 @@ fn audited_io_family(digests: &[&str; 2]) -> Option<&'static str> {
 }
 
 const AUDITED_PRODUCT_BLOBS: &[(&str, &str)] = &[
-    ("crates/io/Cargo.toml", "0f671417dc94ddee3874c7faee356608c87d179564a468a172409b46acda82d8"),
-    ("crates/io/src/lib.rs", "64c315458d44b46639edd9a31c91343185a6645c3dae9f6654b883ac36b6cb70"),
+    ("crates/io/Cargo.toml", "b78e45296deff26f92a9a7f41e65b60ce968fc2f7435b1f150498d46b5e6041e"),
+    ("crates/io/src/lib.rs", "7d1ed803084549d2c64fdb5bbde6d45a16fa9ba9dbb74d044473be10c3c447b4"),
 ];
 
 /// The independently audited product identity: these two front-image blobs are recorded in
