@@ -517,7 +517,12 @@ fn product_tree(root: &std::path::Path) -> Option<(String, Vec<support::FileItem
         return None;
     }
     let top = String::from_utf8(git_bytes(root, &["rev-parse", "--show-toplevel"])).ok()?;
-    if std::path::Path::new(top.trim()) != support::absolute(root).ok()? {
+    // Git prints its top level with the drive/directory case it was invoked with,
+    // while `absolute()` keeps the caller's spelling. On Windows these can differ
+    // in case and separator without being different directories; canonicalize
+    // both (read-only) before comparing, and keep the exact top-level check.
+    let same_top = std::fs::canonicalize(top.trim()).ok()? == std::fs::canonicalize(support::absolute(root).ok()?).ok()?;
+    if !same_top {
         return None;
     }
     let head = String::from_utf8(git_bytes(root, &["rev-parse", "HEAD"])).ok()?;
