@@ -15,7 +15,7 @@ use std::sync::Mutex;
 
 use wasm_bindgen::prelude::*;
 
-use crate::{BandRenderer, ExportOptions, ImportOptions, ImportResult, PsdFile, checked_export_stages, checked_import, flat, import_psd};
+use crate::{BandRenderer, ExportOptions, ImportOptions, ImportResult, PsdFile, checked_export_stages_v025 as checked_export_stages, checked_import, flat, import_psd};
 use photocraft_doc::LayerContent;
 use photocraft_doc::layer_tree::LayerTree;
 

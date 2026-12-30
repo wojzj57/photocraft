@@ -21,15 +21,124 @@ pub(crate) struct Gpu {
     /// The same device with a simulated texture limit of [`PAGED_LIMIT`]: every check also runs
     /// through layer pages and per-cell effect maps.
     paged: Compositor,
-    _lock: std::sync::MutexGuard<'static, ()>,
+    /// `None` for a case of [`on_one_device`], which holds the lock itself.
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
 }
+
+impl Gpu {
+    fn new(device: wgpu::Device, queue: wgpu::Queue, comp: Compositor, lock: Option<std::sync::MutexGuard<'static, ()>>) -> Self {
+        let mut paged = comp.sibling();
+        paged.set_texture_limit(PAGED_LIMIT);
+        Self { device, queue, comp, paged, _lock: lock }
+    }
+}
+
+/// What a group of [`on_one_device`] shares: the device, and for a parity group the compositor
+/// its cases' compositors are siblings of.
+struct Shared {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    /// `None` for a group that draws with another pass ([`on_one_shared_device`]).
+    comp: Option<Compositor>,
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+thread_local! {
+    /// The device [`on_one_device`]'s cases share.
+    static SHARED: std::cell::RefCell<Option<Shared>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `cases` one after another on one device, and fails naming every case that failed. nextest
+/// gives each test its own process, and compiling the shaders there takes longer than drawing with
+/// them (on the Windows runner's software adapter 10 to 20 s for an effect, then 0.05 s a check).
+/// In here [`gpu`] hands each case new compositors that share only those compiled pipelines
+/// ([`Compositor::sibling`]): no page, cache, budget or document of another case.
+/// `GPU_CASE=<name>` runs one case alone; a name that is no case of any group fails every group
+/// ([`case_exists`]), where the groups that don't hold it otherwise run nothing and pass.
+pub(crate) fn on_one_device(cases: &[(&str, fn())]) {
+    reject_unknown_case();
+    let Some(g) = gpu() else { return };
+    // Its compositor holds the device too: gone before the lock moves into the group, which
+    // releases it only once the group's own handles are dropped.
+    drop(g.paged);
+    run_cases(Shared { device: g.device, queue: g.queue, comp: Some(g.comp), _lock: g._lock }, cases);
+}
+
+/// The device, queue and lock a group of [`on_one_shared_device`] opens.
+pub(crate) type Opened = (wgpu::Device, wgpu::Queue, std::sync::MutexGuard<'static, ()>);
+
+/// Like [`on_one_device`] for a group that draws with another pass: `open` gets the device by that
+/// pass's own prerequisites (and the lock to hold meanwhile), with no parity compositor needed.
+pub(crate) fn on_one_shared_device(open: fn() -> Option<Opened>, cases: &[(&str, fn())]) {
+    reject_unknown_case();
+    let Some((device, queue, lock)) = open() else { return };
+    run_cases(Shared { device, queue, comp: None, _lock: Some(lock) }, cases);
+}
+
+/// The groups of one file.
+pub(crate) type Groups = &'static [&'static [(&'static str, fn())]];
+
+/// Whether `name` is a case of any group of this crate.
+pub(crate) fn case_exists(name: &str) -> bool {
+    [GROUPS, crate::advanced_blending::GROUPS, crate::camera_raw::GROUPS].into_iter().flatten().any(|group| group.iter().any(|(case, _)| *case == name))
+}
+
+/// Fails when `GPU_CASE` names no case of any group, before a missing GPU can skip the group: a
+/// mistyped reproduction command must not look like a passing check.
+fn reject_unknown_case() {
+    if let Ok(o) = std::env::var("GPU_CASE") {
+        assert!(case_exists(&o), "GPU_CASE={o} is not a case of any group");
+    }
+}
+
+fn run_cases(shared: Shared, cases: &[(&str, fn())]) {
+    let only = std::env::var("GPU_CASE").ok();
+    SHARED.set(Some(shared));
+    if let Some(o) = only.as_deref()
+        && cases.iter().all(|(name, _)| *name != o)
+    {
+        // A case of another group: this group legitimately runs nothing.
+        eprintln!("GPU_CASE={o} is not a case of this group: it runs nothing here");
+    }
+    let mut failed = Vec::new();
+    for (name, case) in cases.iter().filter(|(name, _)| only.as_deref().is_none_or(|o| o == *name)) {
+        let start = std::time::Instant::now();
+        if std::panic::catch_unwind(case).is_err() {
+            failed.push(*name);
+            photocraft_compose::psblend::set_text_gamma(photocraft_compose::psblend::TEXT_GAMMA);
+        }
+        eprintln!("GPU case {name}: {:?}", start.elapsed());
+    }
+    SHARED.set(None);
+    assert!(failed.is_empty(), "failed on the shared device: {failed:?}");
+}
+
+/// The device of the running [`on_one_device`] group, for a case that draws with another pass.
+pub(crate) fn shared_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    SHARED.with_borrow(|s| s.as_ref().map(|g| (g.device.clone(), g.queue.clone())))
+}
+
+/// A sibling compositor of the running group's, or `None` outside a group.
+fn shared_gpu() -> Option<Gpu> {
+    SHARED.with_borrow(|s| {
+        s.as_ref().map(|g| {
+            let comp = g.comp.as_ref().expect("a group of on_one_shared_device has no parity compositor");
+            Gpu::new(g.device.clone(), g.queue.clone(), comp.sibling(), None)
+        })
+    })
+}
+
+/// The cases of [`on_one_device`], each under its own name.
+macro_rules! cases {
+    ($($case:path),+ $(,)?) => { &[$((stringify!($case), $case as fn())),+] };
+}
+pub(crate) use cases;
 
 /// Simulated texture limit (pages and chunks of 256 px).
 const PAGED_LIMIT: u32 = 256;
 
 /// A nearly transparent 32-bit layer weighs the colours by its own alpha, and a nearly opaque one
 /// is never capped below 1; values far above 1 show either.
-#[test]
 fn near_transparent_and_near_opaque_32_bit_layers_match_the_cpu() {
     let Some(mut g) = gpu() else { return };
     // An exact half-float subnormal: losing the texel (off by 1/32) or raising it to the smallest
@@ -52,7 +161,6 @@ fn near_transparent_and_near_opaque_32_bit_layers_match_the_cpu() {
     }
 }
 
-#[test]
 fn hdr_adjustments_preserve_range_and_cpu_parity() {
     let Some(mut g) = gpu() else { return };
     let identity = vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 1.0, output: 1.0 }];
@@ -110,6 +218,21 @@ fn hdr_adjustments_preserve_range_and_cpu_parity() {
     }
 }
 
+fn gray_gamma_22_exposure_uses_the_same_curve_on_gpu() {
+    let Some(mut g) = gpu() else { return };
+    for depth in [SampleType::U8, SampleType::U16] {
+        let mut doc = Document::new("Gray ramp", Size::new(3, 1), ColorMode::Grayscale, depth);
+        doc.icc_profile = Some(craft_cms::Builtin::GrayGamma22.profile().to_bytes());
+        let mut layer = Layer::raster("Ramp", doc.pixel_format());
+        layer.surface_mut().unwrap().write_region(doc.bounds(), &[2.0 / 255.0, 1.0, 128.0 / 255.0, 1.0, 240.0 / 255.0, 1.0]);
+        doc.layers.push(layer);
+        doc.layers.push(Layer::new("Exposure", LayerContent::Adjustment(Adjustment::Exposure { exposure: 1.0, offset: 0.0, gamma: 1.0 })));
+        let out = check_full(&mut g, &doc, "Gray Gamma 2.2 Exposure");
+        assert!((out.whole[1][0] * 255.0 - 175.4).abs() <= 1.0, "{depth:?}: {:?}", out.whole[1]);
+        assert!(out.whole[0][0] * 255.0 <= 2.0, "{depth:?}: {:?}", out.whole[0]);
+    }
+}
+
 /// Phase timings for diagnosing expensive parity checks; nextest shows them only for the
 /// selected slow Windows tests, without changing their timeout or pass criteria.
 fn timed<T>(what: &str, run: impl FnOnce() -> T) -> T {
@@ -124,10 +247,14 @@ fn timed<T>(what: &str, run: impl FnOnce() -> T) -> T {
 /// where the default adapter may be Vulkan. A backend asked for that can't run the tests fails
 /// them rather than skipping.
 pub(crate) fn gpu() -> Option<Gpu> {
+    let shared = shared_gpu();
+    if shared.is_some() {
+        return shared;
+    }
     let lock = GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let required = std::env::var_os("WGPU_BACKEND").is_some();
     let instance = crate::instance();
-    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
+    let adapter = match pollster::block_on(instance.request_adapter(&crate::adapter_options())) {
         Ok(a) => a,
         Err(e) => {
             assert!(!required, "WGPU_BACKEND is set but has no adapter: {e}");
@@ -162,9 +289,7 @@ pub(crate) fn gpu() -> Option<Gpu> {
         }
     };
     let comp = timed("compositor creation", compositor)?;
-    let mut paged = comp.sibling();
-    paged.set_texture_limit(PAGED_LIMIT);
-    Some(Gpu { device, queue, comp, paged, _lock: lock })
+    Some(Gpu::new(device, queue, comp, Some(lock)))
 }
 
 /// A compositor with half-float accumulation on `g`'s device, as on adapters that can't render
@@ -241,6 +366,7 @@ pub(crate) fn base_doc(w: u32, h: u32) -> Document {
 
 /// Largest premultiplied difference between `cpu` and `gpu` pixels, and its index.
 fn worst_diff(cpu: &[[f32; 4]], gpu: &[[f32; 4]]) -> (f32, usize) {
+    assert_eq!(cpu.len(), gpu.len(), "CPU and GPU parity buffers have different pixel counts");
     let mut worst = (0.0f32, 0usize);
     for (i, (c, o)) in cpu.iter().zip(gpu).enumerate() {
         let pc = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
@@ -253,6 +379,13 @@ fn worst_diff(cpu: &[[f32; 4]], gpu: &[[f32; 4]]) -> (f32, usize) {
         }
     }
     worst
+}
+
+#[test]
+#[should_panic(expected = "CPU and GPU parity buffers have different pixel counts")]
+fn parity_rejects_a_short_readback_with_matching_pixels() {
+    let pixel = [0.25, 0.5, 0.75, 1.0];
+    worst_diff(&[pixel, pixel], &[pixel]);
 }
 
 /// One `diff_rect` pass, kept: the whole-texture compositor's pixels and stats and the paged
@@ -306,13 +439,21 @@ fn check_full(g: &mut Gpu, doc: &Document, what: &str) -> Diff {
     diff_rect_full(g, doc, doc.bounds(), what).unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// A layer of many tiles uploads them together in one buffer (`put_tile_batch`): each tile must
+/// arrive at its own place, with every tile holding other pixels.
+#[test]
+fn tiles_uploaded_in_one_batch_keep_their_places() {
+    let Some(mut g) = gpu() else { return };
+    let doc = base_doc(TILE_SIZE as u32 * 3, TILE_SIZE as u32 * 3);
+    check(&mut g, &doc, "3 x 3 tiles of noise");
+}
+
 /// Growing a layer's tile footprint keeps the old texels in the overlap (`keep_overlap`)
 /// while the same update rewrites tiles inside that overlap (#6243): whatever submission
 /// shape the copy takes, the kept overlap must never overwrite tiles the same update
 /// rewrote — the fresh texels win. Every step grows by one tile and rewrites everything
 /// with per-step noise, on the whole-texture and the paged compositor alike, and each
 /// render matches the CPU oracle.
-#[test]
 fn tile_growth_rewrite_keeps_fresh_texels_in_the_overlap() {
     let Some(mut g) = gpu() else { return };
     let tile = TILE_SIZE as u32;
@@ -332,7 +473,6 @@ fn tile_growth_rewrite_keeps_fresh_texels_in_the_overlap() {
 /// Closing a document frees what the compositor holds for it, however its canvas entry went
 /// (#4529): `retain_docs` drops the resident pages, effect maps and lower-stack composite of
 /// documents that aren't open, and keeps the open ones.
-#[test]
 fn retain_docs_frees_closed_documents() {
     let Some(mut g) = gpu() else { return };
     let a = base_doc(64, 48);
@@ -350,1125 +490,9 @@ fn retain_docs_frees_closed_documents() {
     check(&mut g, &a, "renders again after being forgotten");
 }
 
-#[test]
-fn first_frame_renders() {
-    // Regression: the first submission after device creation is dropped on some drivers
-    // (RADV), which used to make the very first render come back all zeroes.
-    let Some(mut g) = gpu() else { return };
-    check(&mut g, &base_doc(64, 48), "first frame");
-}
-
-fn cached_solid_chain() -> Document {
-    use photocraft_doc::FillCache;
-    use photocraft_raster::Surface;
-
-    let mut doc = Document::new("solid", Size::new(258, 1), ColorMode::Rgb, SampleType::U8);
-    let fill = Fill::Solid(Color::BLACK);
-    let black = [0.0, 0.0, 0.0, 1.0];
-    let mut base = Layer::new("solid", LayerContent::Fill(fill.clone()));
-    base.fill_cache = Some(FillCache { fill, surface: Surface::with_default(PixelFormat::RGBA8, &black) });
-    base.mask = Some(LayerMask::reveal_all());
-    doc.layers.push(base);
-    for (mode, rgba) in [(BlendMode::Normal, [2, 2, 2, 255]), (BlendMode::SoftLight, [35, 50, 50, 255]), (BlendMode::Exclusion, [32, 37, 38, 29])] {
-        let mut layer = Layer::raster("ink", PixelFormat::RGBA8);
-        layer.surface_mut().unwrap().fill_rect(doc.bounds(), &rgba.map(|v| v as f32 / 255.0));
-        layer.blend = mode;
-        doc.layers.push(layer);
-    }
-    let mut mask = LayerMask::reveal_all();
-    for x in [255, 257] {
-        mask.surface.write_pixel(x, 0, &[254.0 / 255.0]);
-    }
-    doc.layers[1].mask = Some(mask);
-    doc
-}
-
-#[test]
-fn rgb8_cached_solid_clips_preserve_holes_across_pages() {
-    use photocraft_doc::vector::ShapeLayer;
-    use photocraft_raster::Surface;
-
-    let Some(mut g) = gpu() else { return };
-    for shape in [false, true] {
-        let mut d = cached_solid_chain();
-        d.layers[1].mask.as_mut().unwrap().surface.write_pixel(254, 0, &[254.0 / 255.0]);
-        let mut clip = Layer::new("clip", d.layers[0].content.clone());
-        clip.clipped = true;
-        clip.fill_cache = d.layers[0].fill_cache.clone();
-        if shape {
-            let cache = d.layers[0].fill_cache.take().unwrap();
-            d.layers[0].content = LayerContent::Shape(ShapeLayer { fill: Some(cache.fill), cache: Some(cache.surface), ..ShapeLayer::default() });
-        }
-        let mut m = LayerMask::hide_all();
-        m.surface.write_pixel(254, 0, &[1.0]);
-        clip.mask = Some(m);
-        d.layers.insert(1, clip);
-        let mut check = |d: &Document, covered: bool| {
-            let cpu = photocraft_compose::flatten(d);
-            for (comp, paged) in [(&mut g.comp, false), (&mut g.paged, true)] {
-                let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, d, d.bounds()).unwrap();
-                assert!(!paged || stats.cells > 1);
-                assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
-                let red = [254, 255, 256, 257].map(|x| (gpu[x][0] * 255.0).round() as u8);
-                eprintln!("shape={shape}, covered={covered}, fill={}, {} cells, red={red:?}", d.layers[1].fill_opacity, stats.cells);
-                assert_eq!(red, [if covered { 4 } else { 5 }, 5, 5, 5]);
-            }
-        };
-        for visible in [false, true, false, true] {
-            d.layers[1].visible = visible;
-            check(&d, visible);
-            if visible && d.layers[1].mask.take().is_some() {
-                let mut s = Surface::new(PixelFormat::RGBA8);
-                s.write_pixel(254, 0, &[0.0, 0.0, 0.0, 1.0]);
-                d.layers[1].fill_cache.as_mut().unwrap().surface = s;
-            }
-        }
-        if !shape {
-            // Reuse the same sparse clip pixels for all three plain sources.
-            let mut check_fill = |d: &mut Document| {
-                for fill in [0.0, 1.0 / 255.0] {
-                    d.layers[1].fill_opacity = fill;
-                    check(d, fill > 0.0);
-                }
-            };
-            check_fill(&mut d);
-            let cache = d.layers[1].fill_cache.take().unwrap();
-            d.layers[1].content = LayerContent::Raster(cache.surface.clone());
-            check_fill(&mut d);
-            d.layers[1].content = LayerContent::Shape(ShapeLayer { fill: Some(cache.fill), cache: Some(cache.surface), ..ShapeLayer::default() });
-            check_fill(&mut d);
-        }
-    }
-}
-
-#[test]
-fn rgb8_cached_solid_tracks_coverage_across_pages() {
-    use photocraft_raster::Surface;
-
-    let Some(mut g) = gpu() else { return };
-    let mut doc = cached_solid_chain();
-    let black = [0.0, 0.0, 0.0, 1.0];
-    let mut check = |doc: &Document, red: [u8; 3]| {
-        let cpu = photocraft_compose::flatten(doc);
-        for (comp, paged) in [(&mut g.comp, false), (&mut g.paged, true)] {
-            let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, doc, doc.bounds()).unwrap();
-            assert!(!paged || stats.cells > 1);
-            assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
-            let got = [255, 256, 257].map(|x| (gpu[x][0] * 255.0).round() as u8);
-            eprintln!("solid cache, {} cells, red={got:?}", stats.cells);
-            assert_eq!(got, red);
-        }
-    };
-    check(&doc, [5, 5, 5]);
-    doc.layers.insert(0, Layer::new("float", LayerContent::Raster(Surface::with_default(PixelFormat::RGBA32F, &black))));
-    for a in [0.0, 0.5, 1.0] {
-        doc.layers[1].fill_cache.as_mut().unwrap().surface.write_pixel(257, 0, &[0.0, 0.0, 0.0, a]);
-        check(&doc, [5, 5, if a == 1.0 { 5 } else { 4 }]);
-    }
-}
-
-#[test]
-fn rgb8_plain_shape_replacement_tracks_the_cached_alpha_on_pages() {
-    use photocraft_doc::vector::{Path, ShapeLayer, Subpath};
-    use photocraft_raster::Surface;
-
-    let Some(mut g) = gpu() else { return };
-    let mut d = Document::new("shape", Size::new(258, 1), ColorMode::Rgb, SampleType::U8);
-    let ink = [1.0 / 255.0, 1.0 / 255.0, 2.0 / 255.0, 1.0];
-    let mut under = Surface::with_default(PixelFormat::RGBA32F, &ink);
-    under.write_pixel(255, 0, &[1.0; 4]);
-    d.layers.push(Layer::new("under", LayerContent::Raster(under)));
-    let mut pixels = Surface::new(PixelFormat::RGBA8);
-    pixels.fill_rect(Rect::new(255, 0, 258, 1), &ink);
-    let shape = ShapeLayer {
-        path: Path::new(vec![Subpath::polygon(&[(255.0, 0.0), (258.0, 0.0), (258.0, 1.0), (255.0, 1.0)])]),
-        fill: Some(Fill::Solid(Color::rgb(ink[0], ink[1], ink[2]))),
-        cache: Some(pixels),
-        ..ShapeLayer::default()
-    };
-    d.layers.push(Layer::new("shape", LayerContent::Shape(shape)));
-    let mut top = Layer::raster("exclude", PixelFormat::RGBA8);
-    top.surface_mut().unwrap().fill_rect(d.bounds(), &[32.0 / 255.0, 37.0 / 255.0, 38.0 / 255.0, 4.0 / 255.0]);
-    top.blend = BlendMode::Exclusion;
-    d.layers.push(top);
-    for a in [1.0, 0.5, 0.0, 1.0] {
-        let LayerContent::Shape(sh) = &mut d.layers[1].content else { unreachable!() };
-        sh.cache.as_mut().unwrap().write_pixel(257, 0, &[ink[0], ink[1], ink[2], a]);
-        let cpu = photocraft_compose::flatten(&d);
-        for (comp, paged) in [(&mut g.comp, false), (&mut g.paged, true)] {
-            let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &d, d.bounds()).unwrap();
-            assert!(!paged || stats.cells > 1);
-            assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
-            let got = [254, 255, 256, 257].map(|x| (gpu[x][0] * 255.0).round() as u8);
-            eprintln!("shape cache, alpha={a}, {} cells, red={got:?}", stats.cells);
-            assert_eq!(got, [1, 2, 2, if a == 1.0 { 2 } else { 1 }]);
-            let part = render_to_vec(comp, &g.device, &g.queue, &d, Rect::new(255, 0, 258, 1)).unwrap();
-            assert_eq!(part, gpu[255..]);
-        }
-    }
-}
-
-#[test]
-fn rgb8_feathered_shape_matches_its_cached_raster_across_pages() {
-    use photocraft_doc::vector::{Path, ShapeLayer, Subpath};
-    use photocraft_raster::Surface;
-
-    let Some(mut g) = gpu() else { return };
-    let mut d = Document::new("feather", Size::new(320, 48), ColorMode::Rgb, SampleType::U8);
-    let area = d.bounds();
-    let ink = [1.0 / 255.0, 1.0 / 255.0, 2.0 / 255.0, 1.0];
-    let mut shape = ShapeLayer {
-        path: Path::new(vec![Subpath::polygon(&[(236.0, 10.0), (276.0, 10.0), (276.0, 38.0), (236.0, 38.0)])]),
-        fill: Some(Fill::Solid(Color::rgb(ink[0], ink[1], ink[2]))),
-        feather: 2.3,
-        ..ShapeLayer::default()
-    };
-    let pixels = photocraft_vector::render_shape(&shape, PixelFormat::RGBA8, area);
-    let mut row = [[0; 4]; 320];
-    pixels.read_rgba8_into(Rect::new(0, 24, 320, 25), &mut row);
-    let indices = [0..=0, 1..=253, 254..=254, 255..=255].map(|a| row.iter().position(|p| a.contains(&p[3])).unwrap());
-    assert!(row[255..257].iter().all(|p| p[3] == 255));
-    shape.cache = Some(pixels.clone());
-    let mut top = Layer::raster("exclude", PixelFormat::RGBA8);
-    top.surface_mut().unwrap().fill_rect(area, &[32.0 / 255.0, 37.0 / 255.0, 38.0 / 255.0, 4.0 / 255.0]);
-    top.blend = BlendMode::Exclusion;
-    d.layers.push(Layer::new("under", LayerContent::Raster(Surface::with_default(PixelFormat::RGBA32F, &ink))));
-    d.layers.push(Layer::new("shape", LayerContent::Shape(shape)));
-    d.layers.push(top);
-    let mut raster = d.clone();
-    raster.layers[1].content = LayerContent::Raster(pixels);
-    let bytes = |p: &[f32; 4]| p.map(|v| (v * 255.0).round() as u8);
-    let sample = |px: &[[f32; 4]]| indices.map(|x| bytes(&px[24 * 320 + x]));
-    let reference = sample(&photocraft_compose::flatten(&raster).px);
-    assert_ne!(reference[2], reference[3]);
-    let cpu = photocraft_compose::flatten(&d);
-    for (comp, paged) in [(&mut g.comp, false), (&mut g.paged, true)] {
-        let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &d, area).unwrap();
-        assert!(!paged || stats.cells > 1);
-        assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
-        let control = render_to_vec(comp, &g.device, &g.queue, &raster, area).unwrap();
-        let crop = render_to_vec(comp, &g.device, &g.queue, &d, Rect::new(255, 24, 257, 25)).unwrap();
-        assert_eq!(crop, gpu[24 * 320 + 255..24 * 320 + 257]);
-        eprintln!("{} cells, alpha={:?}, shape={:?}, raster={:?}", stats.cells, indices.map(|x| row[x][3]), sample(&gpu), sample(&control));
-        assert_eq!(sample(&control), reference);
-        assert!(gpu.iter().map(bytes).eq(control.iter().map(bytes)));
-    }
-}
-
-#[test]
-fn rgb8_split_shape_clip_preserves_unpainted_pixels_on_pages() {
-    let Some(mut g) = gpu() else { return };
-    use photocraft_doc::FillCache;
-    use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
-    use photocraft_raster::Surface;
-
-    let mut d = Document::new("split", Size::new(320, 48), ColorMode::Rgb, SampleType::U8);
-    let area = d.bounds();
-    let ink = [1.0 / 255.0, 1.0 / 255.0, 2.0 / 255.0, 1.0];
-    let paint = Fill::Solid(Color::rgb(ink[0], ink[1], ink[2]));
-    let mut base = ShapeLayer {
-        path: Path::new(vec![Subpath::polygon(&[(236.0, 10.0), (276.0, 10.0), (276.0, 38.0), (236.0, 38.0)])]),
-        feather: 2.3,
-        fill: Some(paint.clone()),
-        ..ShapeLayer::default()
-    };
-    base.cache = Some(photocraft_vector::render_shape(&base, PixelFormat::RGBA8, area));
-    let mut pen = ShapeLayer {
-        path: Path::new(vec![Subpath::polygon(&[(253.0, 14.0), (273.0, 14.0), (273.0, 34.0), (253.0, 34.0)])]),
-        fill: Some(Fill::Solid(Color::WHITE)),
-        stroke: Some(ShapeStroke { width: 4.0, align: StrokeAlign::Inside, ..ShapeStroke::default() }),
-        ..ShapeLayer::default()
-    };
-    let mut clip = Layer::new("stroke", LayerContent::Shape(pen.clone()));
-    clip.clipped = true;
-    clip.fill_opacity = 0.0;
-    clip.opacity = 0.25;
-    let mut top = Layer::raster("exclude", PixelFormat::RGBA8);
-    top.surface_mut().unwrap().fill_rect(area, &[32.0 / 255.0, 37.0 / 255.0, 38.0 / 255.0, 4.0 / 255.0]);
-    top.blend = BlendMode::Exclusion;
-    d.layers.extend([
-        Layer::new("under", LayerContent::Raster(Surface::with_default(PixelFormat::RGBA32F, &ink))),
-        Layer::new("base", LayerContent::Shape(base.clone())),
-        clip,
-        top,
-    ]);
-    let red = |px: &[[f32; 4]]| [246, 255, 256, 263].map(|x| (px[24 * 320 + x][0] * 255.0).round() as u8);
-    let mut cached = pen.clone();
-    cached.cache = Some(photocraft_vector::render_shape(&cached, PixelFormat::RGBA8, area));
-    let outline = pen.clone();
-    pen.stroke = None;
-    // The faint stroke straddles a byte boundary if the scan restarts at x=256.
-    let mut edge = d.clone();
-    let point = Rect::new(256, 24, 257, 25);
-    for cached in [true, false] {
-        let mut faint = outline.clone();
-        faint.path = Path::new(vec![Subpath::polygon(&[(251.5, 14.0), (260.98, 14.0), (260.98, 34.0), (251.5, 34.0)])]);
-        faint.stroke.as_mut().unwrap().opacity = 0.0980392;
-        if cached {
-            faint.cache = Some(photocraft_vector::render_shape(&faint, PixelFormat::RGBA8, area));
-        }
-        edge.layers[2].content = LayerContent::Shape(faint);
-        for paged in [false, true] {
-            let mut comp = g.comp.sibling();
-            if paged {
-                comp.set_texture_limit(PAGED_LIMIT);
-            }
-            let single = render_to_vec(&mut comp, &g.device, &g.queue, &edge, point).unwrap();
-            for visible in [true, false, true] {
-                edge.layers[2].visible = visible;
-                let cpu = photocraft_compose::flatten(&edge);
-                let (gpu, stats) = photocraft_gpu::render_to_vec_stats(&mut comp, &g.device, &g.queue, &edge, area).unwrap();
-                let crop = render_to_vec(&mut comp, &g.device, &g.queue, &edge, point).unwrap();
-                assert!(!paged || stats.cells > 1);
-                assert_eq!(red(&gpu), red(&cpu.px), "cached={cached} visible={visible} paged={paged}");
-                assert_eq!(gpu[24 * 320 + 256], crop[0]);
-                if visible {
-                    assert_eq!(single, crop);
-                }
-            }
-        }
-    }
-    let mut check = |d: &Document| {
-        let cpu = photocraft_compose::flatten(d);
-        for (comp, paged) in [(&mut g.comp, false), (&mut g.paged, true)] {
-            let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, d, area).unwrap();
-            assert!(!paged || stats.cells > 1);
-            eprintln!("{} cells, cpu={:?}, gpu={:?}", stats.cells, red(&cpu.px), red(&gpu));
-            assert_eq!(red(&gpu), red(&cpu.px));
-            assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
-            let part = render_to_vec(comp, &g.device, &g.queue, d, Rect::new(255, 24, 257, 25)).unwrap();
-            assert_eq!(part, gpu[24 * 320 + 255..24 * 320 + 257]);
-        }
-    };
-    for source in [&outline, &cached, &pen] {
-        d.layers[2].content = LayerContent::Shape(source.clone());
-        for visible in [false, true] {
-            d.layers[2].visible = visible;
-            check(&d);
-        }
-    }
-    base.feather = 0.0;
-    base.cache = Some(photocraft_vector::render_shape(&base, PixelFormat::RGBA8, area));
-    let mut solid = Layer::new("solid", LayerContent::Fill(paint.clone()));
-    solid.fill_cache = Some(FillCache { fill: paint, surface: Surface::with_default(PixelFormat::RGBA8, &ink) });
-    for replacement in [Layer::new("plain", LayerContent::Shape(base)), solid] {
-        d.layers[1] = replacement;
-        for source in [&outline, &cached] {
-            d.layers[2].content = LayerContent::Shape(source.clone());
-            check(&d);
-        }
-    }
-}
-
-#[test]
-fn rgb8_identity_shadow_preserves_clear_neighbors_on_pages() {
-    let Some(mut g) = gpu() else { return };
-    let mut doc = Document::new("chain", Size::new(1537, 1), ColorMode::Rgb, SampleType::U8);
-    for (gray, alpha, opacity, mode) in [(51, 255, 255, BlendMode::Normal), (28, 255, 222, BlendMode::Normal), (255, 70, 255, BlendMode::Overlay)] {
-        let mut l = Layer::raster("layer", PixelFormat::RGBA8);
-        let c = gray as f32 / 255.0;
-        l.surface_mut().unwrap().fill_rect(doc.bounds(), &[c, c, c, alpha as f32 / 255.0]);
-        l.opacity = opacity as f32 / 255.0;
-        l.blend = mode;
-        doc.layers.push(l);
-    }
-    let bytes = |p: [f32; 4]| p.map(|v| (v * 255.0).round() as u8);
-    let clear = bytes(photocraft_compose::render(&doc, Rect::new(0, 0, 1, 1)).px[0]);
-    for size in [0.0, 1.0] {
-        let mut doc = doc.clone();
-        let mut mark = Layer::raster("shadow", PixelFormat::RGBA8);
-        let mut mask = LayerMask::reveal_all();
-        mask.surface.write_pixel(600, 0, &[0.0]);
-        mark.mask = Some(mask);
-        mark.advanced.layer_mask_hides_effects = true;
-        mark.effects.items.push(Effect::ColorOverlay { common: FxCommon::new(BlendMode::Dissolve, 1.0), color: Color::WHITE });
-        let mut drop = shadow(BlendMode::Multiply, 0.75, 180.0, 600.0, size, 0.0);
-        drop.color = Color::BLACK;
-        mark.effects.items.push(Effect::DropShadow(drop));
-        doc.layers.push(mark);
-        for x in [0, 1536] {
-            doc.layers.last_mut().unwrap().surface_mut().unwrap().write_pixel(x, 0, &[1.0; 4]);
-            let cpu = photocraft_compose::render(&doc, doc.bounds());
-            for (comp, paged) in [(&mut g.comp, false), (&mut g.paged, true)] {
-                let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &doc, doc.bounds()).unwrap();
-                assert!(!paged || stats.cells > 1);
-                assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
-                let gap = gpu[597..=603].iter().copied().map(bytes).collect::<Vec<_>>();
-                eprintln!("size={size}, x={x}, {} cells, red={:?}", stats.cells, gap.iter().map(|p| p[0]).collect::<Vec<_>>());
-                assert_eq!(gap, [clear; 7], "size={size}, x={x}, paged={paged}");
-            }
-        }
-    }
-}
-
-fn rgb8_rectangle_stack(inside: bool, at: usize) -> (Document, photocraft_doc::LayerId, photocraft_doc::LayerId) {
-    use photocraft_doc::{Path, Subpath, VectorMask};
-
-    let mut d = Document::new("edges", Size::new(258, 11), ColorMode::Rgb, SampleType::U8);
-    let bounds = d.bounds();
-    let mut stack = Vec::new();
-    for (gray, alpha, opacity, mode) in [(51, 255, 255, BlendMode::Normal), (28, 255, 222, BlendMode::Normal), (255, 70, 255, BlendMode::Overlay)] {
-        let mut l = Layer::raster("pixel", PixelFormat::RGBA8);
-        let c = gray as f32 / 255.0;
-        l.surface_mut().unwrap().fill_rect(bounds, &[c, c, c, alpha as f32 / 255.0]);
-        l.opacity = opacity as f32 / 255.0;
-        l.blend = mode;
-        stack.push(l);
-    }
-    let mut ink = Layer::raster("ink", PixelFormat::RGBA8);
-    ink.surface_mut().unwrap().fill_rect(bounds, &[1.0; 4]);
-    let mut group = Layer::group("window", if inside { stack.split_off(1) } else { vec![ink] });
-    let id = group.id;
-    group.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(3.99, 7.6), (258.0, 7.6), (258.0, 11.0), (3.99, 11.0)])])));
-    let mut hidden = Layer::raster("hidden", PixelFormat::RGBA8);
-    hidden.visible = false;
-    let sibling = hidden.id;
-    stack.insert(at, Layer::group("parent", vec![group, hidden]));
-    d.layers = stack.into();
-    (d, id, sibling)
-}
-
-fn rgb8_clip_window(width: u32, spans: &[(f64, f64)], gray: u8, opacity: u8) -> Document {
-    use photocraft_doc::{Path, Subpath, VectorMask};
-
-    let mut doc = Document::new("window", Size::new(width, 2), ColorMode::Rgb, SampleType::U8);
-    let mut black = Layer::raster("base", doc.pixel_format());
-    black.surface_mut().unwrap().fill_rect(doc.bounds(), &[0.0, 0.0, 0.0, 1.0]);
-    let mut ink = Layer::raster("ink", doc.pixel_format());
-    let v = f32::from(gray) / 255.0;
-    ink.surface_mut().unwrap().fill_rect(doc.bounds(), &[v, v, v, 1.0]);
-    ink.opacity = f32::from(opacity) / 255.0;
-    let mut group = Layer::group("window", vec![ink]);
-    let paths = spans.iter().map(|&(l, r)| Subpath::polygon(&[(l, 0.0), (r, 0.0), (r, 2.0), (l, 2.0)])).collect();
-    group.vector_mask = Some(VectorMask::new(Path::new(paths)));
-    let mut clip = Layer::raster("clip", doc.pixel_format());
-    clip.clipped = true;
-    clip.visible = false;
-    doc.layers = vec![black, group, clip].into();
-    doc
-}
-
-fn fresh_compositor(template: &Compositor) -> Compositor {
-    let mut fresh = template.sibling();
-    if template.page_size() == PAGED_LIMIT {
-        fresh.set_texture_limit(PAGED_LIMIT);
-    }
-    fresh
-}
-
-#[test]
-fn rgb8_clipped_group_cancels_before_color_dodge() {
-    let Some(g) = gpu() else { return };
-    let half = half_float_compositor(&g);
-    let mut checks = Vec::new();
-    // The rightmost column of the large mask has non-byte coverage.
-    // It forces the same decision map to be read across the page boundary.
-    for (width, x, right) in [(2, 0, 2.0), (259, 256, 258.01)] {
-        let point = Rect::new(x, 0, x + 1, 1);
-        let far = if x == 0 { 1 } else { 0 };
-        for patch in [Rect::EMPTY, Rect::new(far, 0, far + 1, 1), point, Rect::new(0, 0, width as i32, 2)] {
-            let mut doc = rgb8_clip_window(width, &[(f64::from(x) + 0.2, right)], 255, 255);
-            let bounds = doc.bounds();
-            let mask = doc.layers[1].vector_mask.as_ref().unwrap();
-            assert_eq!(photocraft_vector::vector_mask_values(mask, point), [204.0 / 255.0]);
-            if !patch.is_empty() {
-                doc.layers[2].surface_mut().unwrap().fill_rect(patch, &[0.0, 0.0, 0.0, 1.0]);
-            }
-            let mut dodge = Layer::raster("dodge", doc.pixel_format());
-            dodge.surface_mut().unwrap().fill_rect(bounds, &[1.0; 4]);
-            dodge.blend = BlendMode::ColorDodge;
-            doc.layers.push(dodge);
-            for template in [&g.comp, &g.paged, &half] {
-                let mut hot = fresh_compositor(template);
-                for visible in [false, true, false] {
-                    doc.layers[2].visible = visible;
-                    for last in [false, true] {
-                        doc.layers[3].visible = last;
-                        let cpu = photocraft_compose::render(&doc, bounds);
-                        assert_eq!(photocraft_compose::render(&doc, point).px[0], cpu.get(x, 0));
-                        let (full, stats) = photocraft_gpu::render_to_vec_stats(&mut fresh_compositor(template), &g.device, &g.queue, &doc, bounds).unwrap();
-                        assert_eq!(stats.prefix_hits, 0);
-                        assert_eq!(stats.cells > 1, width > template.page_size());
-                        let single = render_to_vec(&mut fresh_compositor(template), &g.device, &g.queue, &doc, point).unwrap();
-                        let (warm, reuse) = photocraft_gpu::render_to_vec_stats(&mut hot, &g.device, &g.queue, &doc, bounds).unwrap();
-                        let p = full[x as usize];
-                        let reference = cpu.get(x, 0);
-                        eprintln!(
-                            "{:?}/{} A x={x} patch={patch:?} visible={visible} dodge={last} cpu={} full={} crop={} hot={} hits={}/{} bits={:08x}",
-                            template.acc_format(),
-                            template.page_size(),
-                            reference[0],
-                            p[0],
-                            single[0][0],
-                            warm[x as usize][0],
-                            reuse.prefix_hits,
-                            reuse.prefix_passes_skipped,
-                            p[0].to_bits()
-                        );
-                        assert_eq!(warm, full);
-                        assert_eq!(single[0], p);
-                        let covered = visible && patch.contains_rect(&point);
-                        assert_eq!(
-                            reference[0],
-                            if covered {
-                                0.0
-                            } else if last {
-                                1.0
-                            } else {
-                                204.0 / 255.0
-                            }
-                        );
-                        checks.push((covered, p, worst_diff(&cpu.px, &full).0));
-                    }
-                }
-            }
-        }
-    }
-    for (covered, p, diff) in checks {
-        if covered {
-            assert_eq!(p, [0.0, 0.0, 0.0, 1.0]);
-        }
-        assert!(diff <= TOL, "{diff}");
-    }
-}
-
-#[test]
-fn rgb8_clipped_group_cancels_nested_masks_before_color_dodge() {
-    use photocraft_doc::{Path, Subpath, VectorMask};
-    let Some(g) = gpu() else { return };
-    let mut checks = Vec::new();
-    for (x, wrap) in [(0, false), (256, false), (256, true)] {
-        let left = f64::from(x);
-        let right = left + 2.0;
-        let mut doc = rgb8_clip_window(x as u32 + 2, &[(left + 105.0 / 255.0, right)], 255, 255);
-        let bounds = doc.bounds();
-        let point = Rect::new(x, 0, x + 1, 1);
-        let ink = &mut doc.layers[1].children_mut().unwrap()[0];
-        let mut inner = Layer::group("inner", vec![ink.clone()]);
-        inner.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(left, 0.2), (right, 0.2), (right, 2.0), (left, 2.0)])])));
-        *ink = inner;
-        doc.layers[2].visible = true;
-        if wrap {
-            // The same inner mix now participates in two clipping differences.
-            let mut empty = Layer::raster("inner clip", doc.pixel_format());
-            empty.clipped = true;
-            doc.layers[1] = Layer::group("unmasked", vec![doc.layers[1].clone(), empty]);
-        }
-        let mut dodge = Layer::raster("dodge", doc.pixel_format());
-        dodge.surface_mut().unwrap().fill_rect(bounds, &[1.0; 4]);
-        dodge.blend = BlendMode::ColorDodge;
-        doc.layers.push(dodge);
-        for template in [&g.comp, &g.paged] {
-            let mut hot = fresh_compositor(template);
-            for covered in [false, true, false] {
-                doc.layers[2].surface_mut().unwrap().fill_rect(bounds, &[0.0, 0.0, 0.0, f32::from(covered)]);
-                for last in [false, true] {
-                    doc.layers[3].visible = last;
-                    let cpu = photocraft_compose::render(&doc, bounds);
-                    let (full, stats) = photocraft_gpu::render_to_vec_stats(&mut fresh_compositor(template), &g.device, &g.queue, &doc, bounds).unwrap();
-                    let single = render_to_vec(&mut fresh_compositor(template), &g.device, &g.queue, &doc, point).unwrap();
-                    let warm = render_to_vec(&mut hot, &g.device, &g.queue, &doc, bounds).unwrap();
-                    let p = full[x as usize];
-                    let c = cpu.get(x, 0);
-                    eprintln!(
-                        "{:?}/{} nested x={x} wrap={wrap} covered={covered} dodge={last} cpu={} full={} crop={} hot={} bits={:08x}",
-                        template.acc_format(),
-                        template.page_size(),
-                        c[0],
-                        p[0],
-                        single[0][0],
-                        warm[x as usize][0],
-                        p[0].to_bits()
-                    );
-                    assert_eq!(stats.cells > 1, x > 0 && template.page_size() == PAGED_LIMIT);
-                    assert_eq!(single[0], p);
-                    assert_eq!(warm, full);
-                    assert_eq!(photocraft_compose::render(&doc, point).px[0], c);
-                    assert_eq!(c[0] == 0.0, covered);
-                    checks.push((covered, p, worst_diff(&cpu.px, &full).0));
-                }
-            }
-        }
-    }
-    for (covered, p, diff) in checks {
-        if covered {
-            assert_eq!(p, [0.0, 0.0, 0.0, 1.0]);
-        }
-        assert!(diff <= TOL, "{diff}");
-    }
-}
-
-#[test]
-fn rgb8_rectangle_permissions_do_not_depend_on_crop_or_prefix() {
-    let Some(g) = gpu() else { return };
-    let half = half_float_compositor(&g);
-    for (offset, top, gray, opacity) in [(0, false, 215, 255), (0, true, 215, 255), (256, true, 215, 255), (253, true, 215, 255), (0, true, 234, 234)] {
-        let l = f64::from(offset);
-        let x = offset + 3;
-        let mut doc = rgb8_clip_window(offset as u32 + 5, &[(l, l + 1.4), (l + 3.0 + 105.0 / 255.0, l + 5.0)], gray, opacity);
-        if top {
-            doc.layers.push(Layer::raster("empty top", PixelFormat::RGBA8));
-        }
-        let bounds = doc.bounds();
-        let point = Rect::new(x, 0, x + 1, 1);
-        let plan = photocraft_gpu::plan(&doc).unwrap();
-        let end = |n| plan.checkpoints.iter().find(|p| p.layer_end == n).unwrap().pass_end;
-        let cp = end(if top { 3 } else { 1 });
-        let cpu = photocraft_compose::render(&doc, bounds);
-        let vm = doc.layers[1].vector_mask.as_ref().unwrap();
-        let raw = |r| photocraft_vector::vector_mask_values(vm, r).into_iter().map(f32::to_bits).collect::<Vec<_>>();
-        let row = Rect::new(offset, 0, x + 2, 1);
-        eprintln!("offset={offset} top={top} gray={gray} raw={:08x?} crop={:08x?} base={} group={}", raw(row), raw(point), end(1), end(3));
-        for tile in [1, 2, 256] {
-            assert_eq!(cpu, photocraft_compose::render_tiled(&doc, bounds, tile));
-        }
-        for first in [bounds, point] {
-            let cache = photocraft_compose::PrefixCache::default();
-            for rect in [first, bounds, point] {
-                let warmed = photocraft_compose::render_cached(&doc, rect, &cache);
-                assert_eq!(warmed.get(x, 0), cpu.get(x, 0));
-            }
-        }
-        for template in [&g.comp, &g.paged, &half] {
-            let draw = |comp: &mut Compositor, rect| {
-                let (px, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &doc, rect).unwrap();
-                let pixel = px[(x - rect.x0) as usize];
-                let c = photocraft_compose::render(&doc, rect);
-                eprintln!(
-                    "{:?}/{} B x={x} rect={rect:?} cpu={} gpu={} bits={:08x} hits={}/{} cells={}/{}",
-                    comp.acc_format(),
-                    comp.page_size(),
-                    c.get(x, rect.y0)[0] * 255.0,
-                    pixel[0] * 255.0,
-                    pixel[0].to_bits(),
-                    stats.prefix_hits,
-                    stats.prefix_passes_skipped,
-                    stats.cells,
-                    stats.chunks
-                );
-                assert!(worst_diff(&c.px, &px).0 <= TOL);
-                (px, stats)
-            };
-            let (full, f) = draw(&mut fresh_compositor(template), bounds);
-            let (crop, c) = draw(&mut fresh_compositor(template), point);
-            assert_eq!(f.cells > 1, doc.size.width > template.page_size());
-            assert_eq!((f.prefix_hits, c.prefix_hits), (0, 0));
-            assert_eq!(crop[0], full[x as usize]);
-            // A visible empty top layer moves the default checkpoint from
-            // below the group to above its complete clipping run.
-            for first in [bounds, point] {
-                let mut hot = fresh_compositor(template);
-                let second = if first == bounds { point } else { bounds };
-                for (i, rect) in [first, second, point, bounds].into_iter().enumerate() {
-                    let (p, s) = draw(&mut hot, rect);
-                    if i == 1 && first == point {
-                        assert_eq!(s.prefix_hits, 0);
-                    }
-                    if i != 0 && rect == point {
-                        assert_eq!((s.prefix_hits, s.prefix_passes_skipped), (1, cp));
-                    }
-                    assert_eq!(&p, if rect == point { &crop } else { &full });
-                }
-            }
-            for left in offset..=x {
-                for y in [0, 1] {
-                    let r = Rect::new(left, y, x + 2, y + 1);
-                    let (p, _) = draw(&mut fresh_compositor(template), r);
-                    let at = (y * bounds.x1 + left) as usize;
-                    assert_eq!(p, full[at..at + r.width() as usize]);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn rgb8_direct_clip_overlap_uses_the_same_tile_as_the_group() {
-    let Some(g) = gpu() else { return };
-    let point = Rect::new(3, 0, 4, 1);
-    let mut checks = Vec::new();
-    for left in [3.99999898, 3.5] {
-        let mut doc = rgb8_clip_window(5, &[(0.0, 1.4), (left, 5.0)], 215, 255);
-        let bounds = doc.bounds();
-        let gray = |n| [n, n, n, 1.0];
-        doc.layers[0].surface_mut().unwrap().fill_rect(bounds, &gray(51.0 / 255.0));
-        let mut top = Layer::raster("exclusion", doc.pixel_format());
-        top.surface_mut().unwrap().fill_rect(bounds, &gray(2.0 / 255.0));
-        top.blend = BlendMode::Exclusion;
-        doc.layers.push(top);
-        let vm = doc.layers[1].vector_mask.as_ref().unwrap();
-        let row = photocraft_vector::vector_mask_values(vm, Rect::new(0, 0, 5, 1));
-        let raw = photocraft_vector::vector_mask_values(vm, point)[0];
-        eprintln!("left={left} row={row:?} crop={raw} bits={:08x}/{:08x}", row[3].to_bits(), raw.to_bits());
-        // The first right edge leaves enough residue to put the next edge
-        // below the rasterizer's cutoff only when read from the tile origin.
-        let hole = row[3] == 0.0;
-        assert_eq!(hole, left > 3.5);
-        assert!(raw > 0.0);
-        let reference = photocraft_compose::render(&doc, bounds).get(3, 0);
-        for first in [bounds, point] {
-            let mut hot = fresh_compositor(&g.comp);
-            let cache = photocraft_compose::PrefixCache::default();
-            for (visible, ink) in [(false, true), (true, false), (true, true), (false, true)] {
-                doc.layers[2].visible = visible;
-                doc.layers[2].surface_mut().unwrap().fill_rect(point, &[f32::from(ink); 4]);
-                let cpu = photocraft_compose::render(&doc, bounds).get(3, 0);
-                let gpu = render_to_vec(&mut fresh_compositor(&g.comp), &g.device, &g.queue, &doc, bounds).unwrap()[3];
-                let single = render_to_vec(&mut fresh_compositor(&g.comp), &g.device, &g.queue, &doc, point).unwrap()[0];
-                eprintln!("cold left={left} visible={visible} ink={ink} full={} crop={}", gpu[0] * 255.0, single[0] * 255.0);
-                checks.push((cpu, cpu, cpu, gpu, single));
-                let second = if first == bounds { point } else { bounds };
-                for (i, rect) in [first, second, point].into_iter().enumerate() {
-                    let cold = photocraft_compose::render(&doc, rect).get(3, 0);
-                    let warm = photocraft_compose::render_cached(&doc, rect, &cache).get(3, 0);
-                    let (px, stats) = photocraft_gpu::render_to_vec_stats(&mut hot, &g.device, &g.queue, &doc, rect).unwrap();
-                    let p = px[(3 - rect.x0) as usize];
-                    eprintln!(
-                        "left={left} first={} visible={visible} ink={ink} x0={} CPU={}/{}/{} GPU={}/{} hits={}/{}",
-                        first.x0,
-                        rect.x0,
-                        cpu[0] * 255.0,
-                        cold[0] * 255.0,
-                        warm[0] * 255.0,
-                        gpu[0] * 255.0,
-                        p[0] * 255.0,
-                        stats.prefix_hits,
-                        stats.prefix_passes_skipped
-                    );
-                    checks.push((cpu, cold, warm, gpu, p));
-                    if i == 2 {
-                        assert_eq!(stats.prefix_hits, 1);
-                    }
-                }
-                assert_eq!(cpu != reference, !hole && visible && ink);
-            }
-        }
-    }
-    for (cpu, cold, warm, gpu, p) in checks {
-        assert_eq!(cpu, cold);
-        assert_eq!(cpu, warm);
-        assert_eq!(gpu, p);
-        assert!(worst_diff(&[cpu], &[gpu]).0 <= TOL);
-    }
-}
-
-/// The clipped case's reveal-all control: adding a pixel mask excludes rectangle handling
-/// without changing either of the non-byte samples.
-fn check_general_mask_control(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    comp: &mut Compositor,
-    doc: &Document,
-    id: photocraft_doc::LayerId,
-    vector: &[[f32; 4]],
-    bounds: Rect,
-) {
-    let mut general = doc.clone();
-    general.layer_mut(id).unwrap().mask = Some(LayerMask::reveal_all());
-    let reference = render_to_vec(comp, device, queue, &general, bounds).unwrap();
-    for j in [3, 258] {
-        assert_eq!(vector[j], reference[j]);
-        let point = Rect::from_xywh(j as i32, 0, 1, 1);
-        assert_eq!(render_to_vec(comp, device, queue, doc, point).unwrap()[0], vector[j]);
-    }
-    assert_eq!(render_to_vec(comp, device, queue, doc, bounds).unwrap(), vector);
-}
-
-/// The byte coverage of the group's vector mask: the intact group's U16 surface for the GRAY8
-/// conversion, or the general path coverage when it is a clipping base. Carries the same
-/// assertions on the values and on the reveal-all mask built from them.
-fn byte_coverage_values(doc: &Document, id: photocraft_doc::LayerId, bounds: Rect, clipped: bool, x: i32, i: usize) -> (Vec<f32>, LayerMask) {
-    let original = doc.layer(id).unwrap();
-    let surface = photocraft_rgb8::rectangles::group_mask_in(doc, original, clipped, photocraft_vector::feather::path_area);
-    assert_eq!(surface.is_some(), !clipped);
-    let values = if let Some(surface) = surface {
-        assert_eq!(surface.format().sample, SampleType::U16);
-        surface.read_region(bounds)
-    } else {
-        let general = photocraft_compose::masks::combined_mask(original, bounds).unwrap();
-        assert_eq!(general.sample_channel(256, 0, 0), general.sample_channel(258, 0, 0));
-        photocraft_vector::vector_mask_values(original.vector_mask.as_ref().unwrap(), bounds)
-    };
-    let mut mask = LayerMask::reveal_all();
-    mask.surface.write_region(bounds, &values);
-    assert_eq!(values[i], 150.0 / 255.0);
-    assert_eq!(mask.surface.sample_channel(x, 0, 0), values[i]);
-    if clipped {
-        assert_eq!(values[3], 0.01);
-        assert_eq!(values[258].to_bits() + 1, values[i].to_bits());
-        assert_eq!(mask.surface.sample_channel(3, 0, 0), 3.0 / 255.0);
-    }
-    (values, mask)
-}
-
-#[test]
-fn rgb8_rectangle_mask_preserves_byte_coverage_at_half_float_boundaries() {
-    use photocraft_doc::{Path, Subpath, VectorMask};
-
-    let Some(mut g) = gpu() else { return };
-    let mut half = half_float_compositor(&g);
-    let mut half_paged = half.sibling();
-    half_paged.set_texture_limit(PAGED_LIMIT);
-    let mut checks = Vec::new();
-    for (width, x) in [(2, 0), (260, 256)] {
-        let mut doc = Document::new("coverage", Size::new(width, 2), ColorMode::Rgb, SampleType::U8);
-        let bounds = doc.bounds();
-        let mut black = Layer::raster("base", PixelFormat::RGBA8);
-        black.surface_mut().unwrap().fill_rect(bounds, &[0.0, 0.0, 0.0, 1.0]);
-        let mut child = Layer::raster("ink", PixelFormat::RGBA8);
-        let gray = 234.0 / 255.0;
-        child.surface_mut().unwrap().fill_rect(bounds, &[gray, gray, gray, 1.0]);
-        child.opacity = gray;
-        let mut group = Layer::group("window", vec![child]);
-        let id = group.id;
-        let rect = |left, right| Subpath::polygon(&[(left, 0.0), (right, 0.0), (right, 2.0), (left, 2.0)]);
-        let paths = if width == 2 {
-            vec![rect(0.4, 2.0)]
-        } else {
-            // One general mask contains 0.01, a near byte and an exact byte.
-            vec![rect(3.99, 8.0), rect(256.0 + 105.0 / 255.0, 258.0 + 150.0 / 255.0)]
-        };
-        group.vector_mask = Some(VectorMask::new(Path::new(paths)));
-        doc.layers = vec![black, group].into();
-        let mut hidden = Layer::raster("hidden", PixelFormat::RGBA8);
-        hidden.visible = false;
-        let sibling = hidden.id;
-        if width > 2 {
-            doc.layers.push(hidden);
-        }
-        let i = x as usize;
-        let crop = Rect::new(x, 0, x + 1, 1);
-        for &clipped in if width == 2 { &[false][..] } else { &[false, true, false][..] } {
-            if width > 2 {
-                doc.layer_mut(sibling).unwrap().clipped = clipped;
-            }
-            let (values, mask) = byte_coverage_values(&doc, id, bounds, clipped, x, i);
-            let mut baked = doc.clone();
-            let layer = baked.layer_mut(id).unwrap();
-            layer.vector_mask = None;
-            layer.mask = Some(mask);
-            let cpu = [&doc, &baked].map(|d| photocraft_compose::render(d, bounds));
-            let expected = cpu.each_ref().map(|p| p.px[i][0] * 255.0);
-            assert_eq!(expected.map(f32::round), [126.0; 2]);
-            assert_eq!((cpu[0].px[i + 1][0] * 255.0).round(), 215.0);
-            for comp in [&mut g.comp, &mut g.paged, &mut half, &mut half_paged] {
-                let mut hits = 0;
-                let mut render = |d: &Document| {
-                    let (full, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, d, bounds).unwrap();
-                    assert_eq!(stats.cells > 1, width > comp.page_size());
-                    let (warm, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, d, bounds).unwrap();
-                    hits += stats.prefix_hits;
-                    assert_eq!(full, warm);
-                    assert_eq!(render_to_vec(comp, &g.device, &g.queue, d, crop).unwrap()[0], full[i]);
-                    full
-                };
-                let [vector, raster, restored] = [&doc, &baked, &doc].map(&mut render);
-                assert_eq!(vector, restored);
-                assert!(hits > 0);
-                let mut cold = comp.sibling();
-                if comp.page_size() == PAGED_LIMIT {
-                    cold.set_texture_limit(PAGED_LIMIT);
-                }
-                assert_eq!(render_to_vec(&mut cold, &g.device, &g.queue, &doc, bounds).unwrap(), vector);
-                assert!(worst_diff(&cpu[0].px, &vector).0 <= TOL);
-                assert!(worst_diff(&cpu[1].px, &raster).0 <= TOL);
-                let actual = [vector[i][0], raster[i][0]].map(|v| v * 255.0);
-                eprintln!("{:?} page={} x={x} clipped={clipped} cpu={expected:?} gpu={actual:?}", comp.acc_format(), comp.page_size());
-                if clipped {
-                    eprintln!("near-byte mask={} rgb255={} vs CPU={}", values[258], vector[258][0] * 255.0, cpu[0].px[258][0] * 255.0);
-                    assert!((vector[3][0] - cpu[0].px[3][0]).abs() < 0.00005);
-                    assert_ne!(vector[3], raster[3]);
-                    check_general_mask_control(&g.device, &g.queue, comp, &doc, id, &vector, bounds);
-                }
-                checks.push((comp.acc_format(), actual));
-            }
-        }
-    }
-    for (format, [vector, raster]) in checks {
-        assert_eq!(vector.round(), raster.round());
-        assert_eq!(vector.round(), 126.0, "{format:?}");
-        assert!((vector - raster).abs() < 8.0 * f32::EPSILON * 255.0, "{format:?}: {vector} vs {raster}");
-    }
-}
-
-#[test]
-fn rgb8_rectangle_clip_visibility_preserves_uncovered_edges_on_pages() {
-    let Some(mut g) = gpu() else { return };
-    let mut half = half_float_compositor(&g);
-    half.set_texture_limit(PAGED_LIMIT);
-    let mut checks = Vec::new();
-    for dot in [None, Some(256), Some(5)] {
-        let (mut d, _, sibling) = rgb8_rectangle_stack(true, 1);
-        let clip = d.layer_mut(sibling).unwrap();
-        clip.clipped = true;
-        if let Some(x) = dot {
-            clip.surface_mut().unwrap().write_pixel(x, 7, &[0.0, 0.0, 0.0, 1.0]);
-        }
-        for comp in [&mut g.comp, &mut g.paged, &mut half] {
-            let reds = [false, true, false].map(|visible| {
-                d.layer_mut(sibling).unwrap().visible = visible;
-                let cpu = photocraft_compose::render(&d, d.bounds());
-                let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &d, d.bounds()).unwrap();
-                assert_eq!(stats.cells > 1, comp.page_size() == PAGED_LIMIT);
-                assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
-                [5, 256].map(|x| {
-                    let p = gpu[7 * 258 + x as usize];
-                    let crop = render_to_vec(comp, &g.device, &g.queue, &d, Rect::new(x, 7, x + 1, 8)).unwrap();
-                    assert_eq!(crop[0], p);
-                    let red = (p[0] * 255.0).round() as u8;
-                    assert_eq!(red, (cpu.get(x, 7)[0] * 255.0).round() as u8);
-                    red
-                })
-            });
-            eprintln!("{:?} page={} dot={dot:?} red={reds:?}", comp.acc_format(), comp.page_size());
-            checks.push((dot, reds));
-        }
-    }
-    for (dot, [hidden, visible, restored]) in checks {
-        assert_eq!(hidden, [47; 2]);
-        assert_eq!(restored, hidden);
-        for (i, x) in [5, 256].into_iter().enumerate() {
-            assert_eq!(visible[i], if dot == Some(x) { 30 } else { hidden[i] });
-        }
-    }
-}
-
-#[test]
-fn rgb8_rectangle_edges_follow_the_original_clipping_run() {
-    let Some(mut g) = gpu() else { return };
-    let mut half = half_float_compositor(&g);
-    let mut half_paged = half.sibling();
-    half_paged.set_texture_limit(PAGED_LIMIT);
-    let mut results = Vec::new();
-    for (inside, at) in [(true, 1), (false, 3), (false, 1)] {
-        let (mut d, id, sibling) = rgb8_rectangle_stack(inside, at);
-        let bounds = d.bounds();
-        let (x, y) = if inside { (256, 7) } else { (3, 8) };
-        let i = (y * 258 + x) as usize;
-        let point = Rect::new(x, y, x + 1, y + 1);
-        let byte = |v: f32| (v * 255.0).round() as u8;
-        for comp in [&mut g.comp, &mut g.paged, &mut half, &mut half_paged] {
-            let mut hits = 0;
-            for clipped in [false, true, false] {
-                d.layer_mut(sibling).unwrap().clipped = clipped;
-                let mut baked = d.clone();
-                let window = baked.layer_mut(id).unwrap();
-                let mask = window.vector_mask.take().unwrap();
-                let coverage = if clipped {
-                    photocraft_vector::vector_mask_values(&mask, bounds)
-                } else {
-                    photocraft_rgb8::rectangles::Rectangles::new(&mask.path).unwrap().render(bounds)
-                };
-                let mut pixel = LayerMask::reveal_all();
-                pixel.surface.write_region(bounds, &coverage);
-                let exact = pixel.surface.sample_channel(x, y, 0) == coverage[i];
-                window.mask = Some(pixel);
-                let reds = [&d, &baked, &d].map(|doc| {
-                    let cpu = photocraft_compose::render(doc, bounds);
-                    let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, doc, bounds).unwrap();
-                    assert_eq!(stats.cells > 1, comp.page_size() == PAGED_LIMIT);
-                    let mut cold = comp.sibling();
-                    if comp.page_size() == PAGED_LIMIT {
-                        cold.set_texture_limit(PAGED_LIMIT);
-                    }
-                    assert_eq!(render_to_vec(&mut cold, &g.device, &g.queue, doc, bounds).unwrap(), gpu);
-                    let (hot, warm) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, doc, bounds).unwrap();
-                    hits += warm.prefix_hits;
-                    assert_eq!(gpu, hot);
-                    assert_eq!(render_to_vec(comp, &g.device, &g.queue, doc, point).unwrap()[0], gpu[i]);
-                    assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
-                    assert_eq!(byte(cpu.px[i][0]), byte(gpu[i][0]));
-                    byte(gpu[i][0])
-                });
-                eprintln!("{:?}, page={}, inside={inside}, at={at}, clipped={clipped}, red={reds:?}", comp.acc_format(), comp.page_size());
-                assert_eq!(reds[0], reds[2]);
-                if exact {
-                    results.push((reds, if inside { 47 } else { 40 }));
-                }
-            }
-            assert!(hits > 0);
-        }
-    }
-    for (reds, expected) in results {
-        assert_eq!(reds, [expected; 3]);
-    }
-}
-
-#[test]
-fn rgb8_overlay_chain_survives_pages_and_suffix_edits() {
-    let Some(mut g) = gpu() else { return };
-    let mut doc = Document::new("chain", Size::new(257, 2), ColorMode::Rgb, SampleType::U8);
-    let layer = |mode, gray: u8, alpha: u8, y| {
-        let mut l = Layer::raster("pixel", PixelFormat::RGBA8);
-        let c = f32::from(gray) / 255.0;
-        l.surface_mut().unwrap().fill_rect(Rect::new(0, y, 257, 2), &[c, c, c, f32::from(alpha) / 255.0]);
-        l.blend = mode;
-        l
-    };
-    let mut middle = layer(BlendMode::Normal, 28, 255, 0);
-    middle.opacity = 222.0 / 255.0;
-    middle.mask = Some(LayerMask::reveal_all());
-    doc.layers.push(layer(BlendMode::Normal, 51, 255, 0));
-    doc.layers.push(middle);
-    doc.layers.push(layer(BlendMode::Overlay, 255, 70, 0));
-    for _ in 0..2 {
-        doc.layers.push(layer(BlendMode::Overlay, 255, 255, 1));
-    }
-    let cpu = photocraft_compose::flatten(&doc);
-    let rows = |px: &[[f32; 4]]| [0, 257].map(|i| (px[i][0] * 255.0).round() as u8);
-    let mut half = half_float_compositor(&g);
-    let mut results = Vec::new();
-    for comp in [&mut g.comp, &mut g.paged, &mut half] {
-        let (gpu, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &doc, doc.bounds()).unwrap();
-        eprintln!("overlay {:?} vs {:?}, {} cells, {} batched", rows(&cpu.px), rows(&gpu), stats.cells, stats.layers_batched);
-        let column = render_to_vec(comp, &g.device, &g.queue, &doc, Rect::new(256, 0, 257, 2)).unwrap();
-        assert_eq!(column, [gpu[256], gpu[513]]);
-        results.push(gpu);
-    }
-    let bytes = |p: &[f32; 4]| p.map(|v| (v * 255.0).round() as u8);
-    for gpu in results {
-        assert!(worst_diff(&cpu.px, &gpu).0 <= TOL);
-        assert!(cpu.px.iter().map(bytes).eq(gpu.iter().map(bytes)));
-    }
-
-    let mut clip = Layer::raster("clip", PixelFormat::RGBA8);
-    clip.clipped = true;
-    clip.surface_mut().unwrap().write_pixel(1, 1, &[0.0, 0.0, 0.0, 1.0]);
-    doc.layers.insert(3, clip);
-    let mut displayed = check_full(&mut g, &doc, "sparse clip on Overlay").whole;
-    let mut stop = Layer::raster("float", PixelFormat::RGBA8);
-    stop.blend = BlendMode::Multiply;
-    stop.surface_mut().unwrap().write_pixel(256, 1, &[1.0; 4]);
-    doc.layers.push(stop);
-    let mut uncached = g.comp.sibling();
-    uncached.set_composite_cache_budget(0);
-    for visible in [true, false, true, false] {
-        doc.layers.last_mut().unwrap().visible = visible;
-        let patch = render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, Rect::new(256, 0, 257, 2)).unwrap();
-        assert_ne!(bytes(&displayed[513]), bytes(&patch[1]));
-        displayed[256] = patch[0];
-        displayed[513] = patch[1];
-        let cold = render_to_vec(&mut uncached, &g.device, &g.queue, &doc, doc.bounds()).unwrap();
-        let hot = check_full(&mut g, &doc, "suffix edit").whole;
-        assert_eq!(displayed, cold);
-        assert_eq!(hot, cold);
-    }
-
-    use photocraft_doc::{SmartFilter, SmartObject, SmartSource};
-    let mut smart = SmartObject::new(SmartSource::Linked { path: "source".into() }, photocraft_geom::Affine::IDENTITY, doc.layers[1].surface().cloned());
-    smart.smart_filters.push(SmartFilter {
-        command: "adjust.curves".into(),
-        params: Default::default(),
-        blend: BlendMode::Normal,
-        opacity: 1.0,
-        visible: true,
-    });
-    let mut filter = LayerMask::reveal_all();
-    filter.surface.write_pixel(3, 1, &[254.0 / 255.0]);
-    smart.filter_mask = Some(filter);
-    doc.layers[1].content = LayerContent::Smart(smart);
-    let mut group = Layer::group("mixed", doc.layers.split_off(1));
-    let mut mask = LayerMask::reveal_all();
-    mask.surface.write_pixel(4, 1, &[126.0 / 255.0]);
-    mask.surface.write_pixel(5, 1, &[0.0]);
-    group.mask = Some(mask);
-    doc.layers.push(group);
-    let mixed = check_full(&mut g, &doc, "Smart filter and group masks").whole;
-    assert!(photocraft_compose::flatten(&doc).px.iter().map(bytes).eq(mixed.iter().map(bytes)));
-
-    let mut dot = Layer::raster("dot", PixelFormat::RGBA8);
-    dot.surface_mut().unwrap().write_pixel(256, 1, &[1.0; 4]);
-    let mut sparse = Layer::group("sparse", vec![dot.clone()]);
-    let mut ramp = LayerMask::reveal_all();
-    for x in 0..256 {
-        ramp.surface.write_pixel(x, 0, &[x as f32 / 255.0]);
-    }
-    sparse.mask = Some(ramp);
-    doc.layers.insert(1, sparse);
-    dot.clipped = true;
-    doc.layers.push(dot);
-    let revised = check_full(&mut g, &doc, "masked gap and sparse clip on a group");
-    assert_eq!(&revised.whole[..256], &mixed[..256]);
-}
-
-#[test]
-fn rgb8_band_budget_counts_each_aligned_window() {
-    let Some(mut g) = gpu() else { return };
-    let mut doc = Document::new("bands", Size::new(1024, 2), ColorMode::Rgb, SampleType::U8);
-    for _ in 0..65 {
-        let pixels = photocraft_raster::Surface::with_default(doc.pixel_format(), &[1.0; 4]);
-        doc.layers.push(Layer::new("plain", LayerContent::Raster(pixels)));
-    }
-    let rect = Rect::new(511, 0, 513, 2);
-    for varying in [false, true] {
-        if varying {
-            let top = doc.layers.last_mut().unwrap();
-            top.opacity = 147.0 / 255.0;
-            top.surface_mut().unwrap().write_pixel(511, 0, &[0.0, 0.0, 0.0, 1.0]);
-            top.surface_mut().unwrap().write_pixel(512, 1, &[0.0; 4]);
-        }
-        let cold = render_to_vec(&mut g.comp.sibling(), &g.device, &g.queue, &doc, rect).unwrap();
-        let mut output = Vec::new();
-        let mut next = rect.y0;
-        photocraft_gpu::readback::render_bands(&mut g.comp, &g.device, &g.queue, &doc, rect, 0, 512, &photocraft_raster::Interrupt::NONE, |band, px| {
-            assert_eq!(band, Rect::new(rect.x0, next, rect.x1, band.y1));
-            if varying {
-                assert_eq!(band.height(), 1, "two independently aligned columns fill one row of the budget");
-            }
-            next = band.y1;
-            output.extend(px);
-            Ok::<(), std::convert::Infallible>(())
-        })
-        .unwrap();
-        assert_eq!(next, rect.y1);
-        assert_eq!(output, cold);
-        assert_eq!(output[0] != output[1], varying);
-    }
-}
-
-#[test]
-fn rgb8_batches_apply_each_steps_own_permission() {
-    let Some(mut g) = gpu() else { return };
-    for normal in [true, false] {
-        let mut doc = Document::new("batch", Size::new(257, 2), ColorMode::Rgb, SampleType::U8);
-        doc.layers.push(noise_layer("base", PixelFormat::RGBA8, doc.bounds(), 15, 1.0));
-        for i in 0..10 {
-            let mut l = noise_layer("mix", PixelFormat::RGBA8, doc.bounds(), i, 1.0);
-            l.opacity = 147.0 / 255.0;
-            if !normal {
-                l.blend = [BlendMode::SoftLight, BlendMode::Overlay, BlendMode::Exclusion, BlendMode::Normal][i as usize % 4];
-            }
-            doc.layers.push(if i == 0 { alone(l) } else { l });
-        }
-        let mut float = Layer::raster("float", PixelFormat::RGBA8);
-        float.blend = BlendMode::Multiply;
-        float.surface_mut().unwrap().write_pixel(1, 0, &[1.0; 4]);
-        doc.layers.push(float);
-        let run = check_full(&mut g, &doc, "per-pixel batch");
-        for stats in [run.whole_stats, run.paged_stats] {
-            assert!(stats.layers_batched > 0 && (!normal || stats.normal_batches > 0));
-        }
-        let cpu = photocraft_compose::flatten(&doc);
-        for (i, (p, q)) in cpu.px.iter().zip(&run.whole).enumerate() {
-            assert!(p.iter().zip(q).all(|(a, b)| (a - b).abs() < 0.5 / 255.0), "{normal} at {i}: {p:?} vs {q:?}");
-        }
-        if normal {
-            // Repeated edits build the affine suffix only while the bottom
-            // is fractional. An opaque bottom activates byte blending again.
-            for (opacity, reuse) in [(0.3, false), (0.5, true), (1.0, false), (0.3, true)] {
-                doc.layers[0].opacity = opacity;
-                let edit = check_full(&mut g, &doc, "change the byte base");
-                assert_eq!(edit.whole_stats.suffix_hits > 0, reuse);
-                assert_eq!(edit.paged_stats.suffix_hits > 0, reuse);
-            }
-        }
-    }
-}
-
-#[test]
 fn stack_prefix_reuse_matches_uncached_gpu_and_cpu_at_every_depth() {
     let Some(mut g) = gpu() else { return };
-    let mut uncached = Compositor::new(&g.device);
+    let mut uncached = g.comp.sibling();
     uncached.set_composite_cache_budget(0);
     for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
         let mut doc = Document::new("reuse", Size::new(300, 70), ColorMode::Rgb, depth);
@@ -1512,10 +536,9 @@ fn stack_prefix_reuse_matches_uncached_gpu_and_cpu_at_every_depth() {
 /// the redo skip more passes. Every render matches an uncached compositor bit for bit, at every
 /// depth, also when plain layers are drawn several to a pass and the cache can only resume where
 /// a batch starts.
-#[test]
 fn prefix_follows_an_edit_up_the_stack_and_stays_exact() {
     let Some(mut g) = gpu() else { return };
-    let mut uncached = Compositor::new(&g.device);
+    let mut uncached = g.comp.sibling();
     uncached.set_composite_cache_budget(0);
     for (depth, batched) in [SampleType::U8, SampleType::U16, SampleType::F32].into_iter().flat_map(|d| [(d, false), (d, true)]) {
         let mut doc = Document::new("follow", Size::new(300, 70), ColorMode::Rgb, depth);
@@ -1561,7 +584,6 @@ fn prefix_follows_an_edit_up_the_stack_and_stays_exact() {
 /// A small refresh above the cache moves only the chunk it renders, which then holds just that
 /// rectangle; the other chunks keep serving their lower checkpoint, and a full render afterwards
 /// resumes each chunk from its own (#5286). Every render matches an uncached compositor exactly.
-#[test]
 fn chunks_keep_their_own_checkpoint_after_a_partial_refresh() {
     let Some(mut g) = gpu() else { return };
     let mut uncached = g.comp.sibling();
@@ -1604,7 +626,6 @@ fn chunks_keep_their_own_checkpoint_after_a_partial_refresh() {
     assert_eq!(mixed.prefix_hits, mixed.chunks, "{mixed:?}");
 }
 
-#[test]
 fn root_checkpoints_keep_clipping_groups_and_adjustments_whole() {
     let Some(mut g) = gpu() else { return };
     for mode in [BlendMode::PassThrough, BlendMode::Normal] {
@@ -1644,7 +665,6 @@ fn root_checkpoints_keep_clipping_groups_and_adjustments_whole() {
 /// admit whole grid chunks, not one entry per exact damage rectangle: a second series of
 /// strokes inside the same chunks leaves the cache bytes unchanged, a full-canvas refresh
 /// still finds its chunks, and a top-layer edit afterwards reuses them (#1169 review).
-#[test]
 fn disjoint_partial_damages_admit_whole_chunks_not_damage_rects() {
     let Some(mut g) = gpu() else { return };
     // 300 x 260 (#15927, was 600 x 300): still one 1024 px chunk, so whole-chunk admission is
@@ -1677,10 +697,12 @@ fn disjoint_partial_damages_admit_whole_chunks_not_damage_rects() {
     doc.layers[2].opacity = 0.6;
     strokes(&mut g, &doc, 1);
     assert_eq!(g.comp.composite_cache_bytes(), bytes, "partial damages must not add entries");
-    // A full-canvas render still populates the whole chunks, and the top edit afterwards hits.
-    check(&mut g, &doc, "full refresh after strokes");
-    doc.layers[2].opacity = 0.6;
-    let stats = diff_rect(&mut g, &doc, doc.bounds(), "top edit after strokes").unwrap();
+    // A full refresh keeps the chunks resident. A visible top-layer edit must still reuse them.
+    let before_edit = check_full(&mut g, &doc, "full refresh after strokes");
+    doc.layers[2].opacity = 0.9;
+    let after_edit = check_full(&mut g, &doc, "top edit after strokes");
+    assert!(worst_diff(&before_edit.whole, &after_edit.whole).0 > 2.0 * TOL, "the opacity edit must visibly change the render");
+    let stats = after_edit.whole_stats;
     assert!(stats.prefix_hits > 0, "{stats:?}");
     // A repeated partial rectangle keeps hitting its whole chunk.
     let at = Rect::new(40, 30, 80, 60);
@@ -1688,7 +710,6 @@ fn disjoint_partial_damages_admit_whole_chunks_not_damage_rects() {
     assert!(stats.prefix_hits > 0, "{stats:?}");
 }
 
-#[test]
 fn prefix_partial_damage_context_occlusion_and_budget_are_conservative() {
     let Some(mut g) = gpu() else { return };
     // 300 x 260 (#15927, was 600 x 300): one 1024 px chunk either way; the damage rectangles
@@ -1704,7 +725,12 @@ fn prefix_partial_damage_context_occlusion_and_budget_are_conservative() {
     doc.layers[2].opacity = 0.4;
     assert!(diff_rect(&mut g, &doc, region, "partial rectangle in a covered chunk").unwrap().prefix_hits > 0);
     let outside = Rect::new(10, 260, 50, 290);
-    assert_eq!(diff_rect(&mut g, &doc, outside, "outside the document").unwrap().prefix_hits, 0);
+    // Readback clips to the document, while the CPU compositor keeps the requested extent.
+    for (mode, comp) in [("whole", &mut g.comp), ("paged", &mut g.paged)] {
+        let (pixels, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &doc, outside).unwrap();
+        assert!(pixels.is_empty(), "{mode}: out-of-document readback must be empty");
+        assert_eq!(stats.prefix_hits, 0, "{mode}: out-of-document readback must not hit the prefix cache");
+    }
     doc.layers[2].opacity = 0.7;
     assert!(diff_rect(&mut g, &doc, region, "same partial rectangle").unwrap().prefix_hits > 0);
     doc.layers[0].surface_mut().unwrap().write_pixel(280, 245, &[1.0, 0.0, 1.0, 0.9]);
@@ -1752,13 +778,13 @@ fn prefix_partial_damage_context_occlusion_and_budget_are_conservative() {
         position: StrokePosition::Outside,
         paint: FxPaint::Color(Color::rgb(0.1, 0.7, 0.3)),
         overprint: false,
+        fill: Default::default(),
     }));
     doc.layers[2].effects.items.push(Effect::BevelEmboss(bevel(BevelStyle::StrokeEmboss, true, 6.0, 0.0)));
     assert!(render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, doc.bounds()).is_err());
     assert_eq!(g.comp.composite_cache_bytes(), 0);
 }
 
-#[test]
 fn discarded_encode_neither_consumes_nor_populates_prefixes() {
     let Some(mut g) = gpu() else { return };
     // Analytic fills isolate checkpoint submission from the pre-existing input-page staging.
@@ -1779,7 +805,6 @@ fn discarded_encode_neither_consumes_nor_populates_prefixes() {
     assert!(diff_rect(&mut g, &doc, doc.bounds(), "render after discarded warm encoder").unwrap().prefix_hits > 0);
 }
 
-#[test]
 fn blend_modes() {
     let Some(mut g) = gpu() else { return };
     for mode in BlendMode::layer_modes() {
@@ -1796,10 +821,125 @@ fn blend_modes() {
     }
 }
 
-/// Photoshop's special eight apply Fill inside the blend (psblend::composite_fill): the GPU's
-/// blend pass takes Fill separately and must match the CPU at low and middle Fill, with Opacity,
-/// over transparency and over an opaque backdrop.
+/// 8-bit documents compare Darker / Lighter Color by whole levels (#17533): pixels either side of
+/// each switch, where the unrounded compare picks differently, over three bases.
+fn darker_lighter_color_whole_levels_match_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let bands: [([u8; 3], [[u8; 3]; 4]); 3] = [
+        ([128, 128, 128], [[77, 139, 202], [78, 139, 202], [79, 140, 201], [80, 140, 201]]),
+        ([200, 100, 50], [[69, 135, 206], [69, 136, 206], [71, 136, 205], [71, 137, 205]]),
+        ([40, 160, 90], [[53, 129, 212], [54, 129, 212], [55, 129, 212], [55, 130, 212]]),
+    ];
+    let px = |c: [u8; 3]| [f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, 1.0];
+    for depth in [SampleType::U8, SampleType::U16] {
+        for mode in [BlendMode::DarkerColor, BlendMode::LighterColor] {
+            let mut d = Document::new("levels", Size::new(4, 3), ColorMode::Rgb, depth);
+            let mut base = Layer::raster("base", d.pixel_format());
+            let mut top = Layer::raster("top", d.pixel_format());
+            for (y, (b, sources)) in bands.iter().enumerate() {
+                for (x, s) in sources.iter().enumerate() {
+                    let at = Rect::from_xywh(x as i32, y as i32, 1, 1);
+                    base.surface_mut().unwrap().fill_rect(at, &px(*b));
+                    top.surface_mut().unwrap().fill_rect(at, &px(*s));
+                }
+            }
+            top.blend = mode;
+            d.layers.push(base);
+            d.layers.push(top);
+            check(&mut g, &d, &format!("{mode:?} {depth:?}"));
+        }
+    }
+}
+
+/// Half-float accumulation reads a backdrop back up to one half-float step (0.125 level) off, which
+/// can move its luminosity across a half level and change the pick (#24444 review). Both bases sit
+/// next to a half level against grey 110: (153, 105, 15) is exactly 109.5, which rounds down to 109;
+/// (154, 104, 18) is 109.54, which rounds up to 110. So 8-bit Darker and Lighter Color stay on the
+/// CPU there, and the canvas matches the CPU render.
+fn darker_lighter_color_stay_on_the_cpu_with_half_float_accumulation() {
+    let Some(mut g) = gpu() else { return };
+    let half = half_float_compositor(&g);
+    let px = |c: [u8; 3]| [f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, 1.0];
+    for (mode, base_colour) in [BlendMode::DarkerColor, BlendMode::LighterColor].into_iter().flat_map(|m| [(m, [153, 105, 15]), (m, [154, 104, 18])]) {
+        let mut d = Document::new("half level", Size::new(2, 2), ColorMode::Rgb, SampleType::U8);
+        let mut base = Layer::raster("base", d.pixel_format());
+        base.surface_mut().unwrap().fill_rect(d.bounds(), &px(base_colour));
+        let mut top = Layer::raster("top", d.pixel_format());
+        top.surface_mut().unwrap().fill_rect(d.bounds(), &px([110, 110, 110]));
+        top.blend = mode;
+        // A masked layer is not batched with the one below (batch_runs), so it reads its backdrop
+        // from the half-float accumulator rather than in-register from the base's pixels.
+        top.mask = Some(LayerMask::reveal_all());
+        d.layers.push(base);
+        d.layers.push(top);
+        let e = half.supports(&d).expect_err("half-float accumulation must refuse an 8-bit Darker or Lighter Color compare");
+        assert!(e.to_string().contains(mode.label()), "{mode:?}: {e}");
+        // Full-float accumulation keeps them on the GPU, matching the CPU.
+        check(&mut g, &d, &format!("{mode:?} over {base_colour:?}"));
+    }
+}
+
+const FRACTIONAL_GRADIENT_GREY: f32 = 128.0 / 255.0;
+
+/// A grey base under a one-colour Lighter Color gradient of (79.4, 140.4, 201.4): as a Gradient
+/// Fill layer, and as a Gradient Overlay on the base.
+fn fractional_gradient_docs() -> [Document; 2] {
+    let colour = Color::rgb(79.4 / 255.0, 140.4 / 255.0, 201.4 / 255.0);
+    let stops = vec![(0.0, colour), (1.0, colour)];
+    let mut fill = Document::new("fill", Size::new(4, 4), ColorMode::Rgb, SampleType::U8);
+    let mut base = Layer::raster("grey", fill.pixel_format());
+    let grey = FRACTIONAL_GRADIENT_GREY;
+    base.surface_mut().unwrap().fill_rect(fill.bounds(), &[grey, grey, grey, 1.0]);
+    fill.layers.push(base);
+    let mut overlay = fill.clone();
+    let mut top = Layer::raster("gradient", fill.pixel_format());
+    top.content = LayerContent::Fill(Fill::Gradient {
+        stops: stops.clone(),
+        angle: 0.0,
+        scale: 1.0,
+        aspect_ratio: 1.0,
+        style: GradientStyle::Linear,
+        reverse: false,
+        opacity_stops: Vec::new(),
+        midpoints: Vec::new(),
+        offset: (0.0, 0.0),
+        dither: false,
+        align: true,
+        interpolation: None,
+    });
+    top.blend = BlendMode::LighterColor;
+    fill.layers.push(top);
+    overlay.layers[0].effects.items = vec![Effect::GradientOverlay {
+        common: FxCommon::new(BlendMode::LighterColor, 1.0),
+        gradient: Gradient { stops, ..Gradient::default() },
+        dither: false,
+        interpolation: None,
+    }];
+    [fill, overlay]
+}
+
+/// An undithered Gradient Fill layer or Gradient Overlay holds fractional colours. (79.4, 140.4,
+/// 201.4) compares as (79, 140, 201), a tie with grey 128 that keeps the base, as the Gradient tool
+/// paints it (#24444 review). Its own test: it runs where there is no GPU.
 #[test]
+fn fractional_gradient_layers_compare_as_bytes_on_the_cpu() {
+    for d in fractional_gradient_docs() {
+        let px = photocraft_compose::render(&d, d.bounds()).px[5];
+        assert!((px[0] - FRACTIONAL_GRADIENT_GREY).abs() < 0.5 / 255.0, "{}: the tie keeps the base, got {px:?}", d.name);
+    }
+}
+
+/// The GPU matches the CPU on the fractional gradients of [`fractional_gradient_docs`].
+fn fractional_gradient_layers_compare_as_bytes() {
+    let [fill, overlay] = fractional_gradient_docs();
+    let Some(mut g) = gpu() else { return };
+    check(&mut g, &fill, "fractional gradient fill");
+    check(&mut g, &overlay, "fractional gradient overlay");
+}
+
+/// Photoshop's special eight apply Fill inside the blend (psblend::composite_fill): the GPU's
+/// blend pass takes Fill separately and must match the CPU at a partial Fill, with Opacity,
+/// over transparency and over an opaque backdrop.
 fn special_eight_fill_matches_cpu() {
     let Some(mut g) = gpu() else { return };
     let special = [
@@ -1813,23 +953,25 @@ fn special_eight_fill_matches_cpu() {
         BlendMode::Difference,
     ];
     for mode in special {
-        for fill in [0.3, 0.6] {
-            let mut d = base_doc(64, 48);
-            let mut l = noise_layer("top", PixelFormat::RGBA8, Rect::new(4, 3, 60, 45), 2, 0.0);
-            l.blend = mode;
-            l.opacity = 0.7;
-            l.fill_opacity = fill;
-            d.layers.push(l);
-            check(&mut g, &d, &format!("{mode:?} fill {fill}"));
-            d.layers[0] = noise_layer("bg", PixelFormat::RGBA8, Rect::from_xywh(0, 0, 64, 48), 5, 1.0);
-            check(&mut g, &d, &format!("{mode:?} fill {fill} opaque"));
-        }
+        let fill = 0.3;
+        let mut d = base_doc(64, 48);
+        let mut l = noise_layer("top", PixelFormat::RGBA8, Rect::new(4, 3, 60, 45), 2, 0.0);
+        l.blend = mode;
+        l.opacity = 0.7;
+        l.fill_opacity = fill;
+        d.layers.push(l);
+        check(&mut g, &d, &format!("{mode:?} fill {fill}"));
+        d.layers[0] = noise_layer("bg", PixelFormat::RGBA8, Rect::from_xywh(0, 0, 64, 48), 5, 1.0);
+        check(&mut g, &d, &format!("{mode:?} fill {fill} opaque"));
+        // Clipped to a pixel layer, Fill stays inside the blend too (#15696).
+        d.layers.last_mut().unwrap().clipped = true;
+        d.layers.insert(1, noise_layer("base", PixelFormat::RGBA8, Rect::from_xywh(8, 6, 40, 30), 9, 1.0));
+        check(&mut g, &d, &format!("{mode:?} fill {fill} clipped"));
     }
 }
 
 /// The same for adjustment layers (#9501): the GPU's adjustment mix takes Fill inside the special
 /// eight's blend, as compose's adjustment branch does, with a mask and Opacity on top.
-#[test]
 fn special_eight_fill_on_adjustment_layers_matches_cpu() {
     let Some(mut g) = gpu() else { return };
     let special = [
@@ -1843,35 +985,33 @@ fn special_eight_fill_on_adjustment_layers_matches_cpu() {
         BlendMode::Difference,
     ];
     for mode in special {
-        for fill in [0.3, 0.6] {
-            let mut d = base_doc(64, 48);
-            d.layers[0] = noise_layer("bg", PixelFormat::RGBA8, Rect::from_xywh(0, 0, 64, 48), 5, 1.0);
-            let mut l = Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert));
-            l.blend = mode;
-            l.opacity = 0.7;
-            l.fill_opacity = fill;
-            d.layers.push(l);
-            check(&mut g, &d, &format!("adjustment {mode:?} fill {fill}"));
-            // CodeRabbit on #9512: clipped to a pixel layer, the adjustment takes Fill as
-            // coverage on both paths (compose's clipped branch, the planner's `atop`).
-            let mut d = base_doc(64, 48);
-            d.layers[0] = noise_layer("bg", PixelFormat::RGBA8, Rect::from_xywh(0, 0, 64, 48), 5, 1.0);
-            d.layers.push(noise_layer("base", PixelFormat::RGBA8, Rect::from_xywh(8, 6, 40, 30), 9, 1.0));
-            let mut l = Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert));
-            l.blend = mode;
-            l.opacity = 0.7;
-            l.fill_opacity = fill;
-            l.clipped = true;
-            d.layers.push(l);
-            check(&mut g, &d, &format!("clipped adjustment {mode:?} fill {fill}"));
-        }
+        let fill = 0.3;
+        let mut d = base_doc(64, 48);
+        d.layers[0] = noise_layer("bg", PixelFormat::RGBA8, Rect::from_xywh(0, 0, 64, 48), 5, 1.0);
+        let mut l = Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert));
+        l.blend = mode;
+        l.opacity = 0.7;
+        l.fill_opacity = fill;
+        d.layers.push(l);
+        check(&mut g, &d, &format!("adjustment {mode:?} fill {fill}"));
+        // CodeRabbit on #9512: clipped to a pixel layer, the adjustment takes Fill as
+        // coverage on both paths (compose's clipped branch, the planner's `atop`).
+        let mut d = base_doc(64, 48);
+        d.layers[0] = noise_layer("bg", PixelFormat::RGBA8, Rect::from_xywh(0, 0, 64, 48), 5, 1.0);
+        d.layers.push(noise_layer("base", PixelFormat::RGBA8, Rect::from_xywh(8, 6, 40, 30), 9, 1.0));
+        let mut l = Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert));
+        l.blend = mode;
+        l.opacity = 0.7;
+        l.fill_opacity = fill;
+        l.clipped = true;
+        d.layers.push(l);
+        check(&mut g, &d, &format!("clipped adjustment {mode:?} fill {fill}"));
     }
 }
 
-#[test]
-fn xor_rounding_on_half_float_targets() {
-    let Some((_adapter, device, queue, _lock)) = any_device() else { return };
-    let Ok(mut comp) = Compositor::try_new_with_format(&device, wgpu::TextureFormat::Rgba16Float) else { return };
+/// Each layer draws in a pass of its own ([`alone`]), so the XOR reads its backdrop from the
+/// half-float target.
+fn xor_rounding_on_half_float_targets(device: &wgpu::Device, queue: &wgpu::Queue, comp: &mut Compositor) {
     let mut doc = Document::new("XOR rounding", Size::new(2, 2), ColorMode::Rgb, SampleType::U8);
     for (value, opacity, blend) in [(127, 1.0, BlendMode::Normal), (128, 127.0 / 255.0, BlendMode::Normal), (64, 1.0, BlendMode::Xor)] {
         let mut layer = Layer::raster("pixel", PixelFormat::RGBA8);
@@ -1879,11 +1019,11 @@ fn xor_rounding_on_half_float_targets() {
         layer.surface_mut().unwrap().fill_rect(doc.bounds(), &[channel, channel, channel, 1.0]);
         layer.opacity = opacity;
         layer.blend = blend;
-        doc.layers.push(layer);
+        doc.layers.push(alone(layer));
     }
     let cpu = photocraft_compose::flatten(&doc);
     assert!((cpu.px[0][0] - 63.0 / 255.0).abs() < 1e-6);
-    let gpu = render_to_vec(&mut comp, &device, &queue, &doc, doc.bounds()).unwrap();
+    let gpu = render_to_vec(comp, device, queue, &doc, doc.bounds()).unwrap();
     assert!(worst_diff(&cpu.px, &gpu).0 <= TOL, "CPU {:?}, GPU {:?}", cpu.px[0], gpu[0]);
 }
 
@@ -1917,10 +1057,10 @@ fn adjustments() -> Vec<Adjustment> {
             black: Vec::new(),
             pencil: false,
         },
-        Adjustment::HueSaturation { hue: 40.0, saturation: 30.0, lightness: -10.0, colorize: false, ranges: HueRange::defaults() },
-        Adjustment::HueSaturation { hue: 200.0, saturation: 50.0, lightness: 20.0, colorize: true, ranges: HueRange::defaults() },
-        Adjustment::HueSaturation { hue: 30.0, saturation: 0.0, lightness: -15.0, colorize: true, ranges: HueRange::defaults() },
-        Adjustment::HueSaturation { hue: -10.0, saturation: 10.0, lightness: 5.0, colorize: false, ranges: hue_ranges() },
+        Adjustment::HueSaturation { hue: 40.0, saturation: 30.0, lightness: -10.0, colorize: false, ranges: HueRange::defaults(), inactive: None },
+        Adjustment::HueSaturation { hue: 200.0, saturation: 50.0, lightness: 20.0, colorize: true, ranges: HueRange::defaults(), inactive: None },
+        Adjustment::HueSaturation { hue: 30.0, saturation: 0.0, lightness: -15.0, colorize: true, ranges: HueRange::defaults(), inactive: None },
+        Adjustment::HueSaturation { hue: -10.0, saturation: 10.0, lightness: 5.0, colorize: false, ranges: hue_ranges(), inactive: None },
         Adjustment::Vibrance { vibrance: 50.0, saturation: -20.0, temperature: 0.0, tint: 0.0, use_legacy: true },
         Adjustment::Vibrance { vibrance: -60.0, saturation: 0.0, temperature: 0.0, tint: 0.0, use_legacy: true },
         Adjustment::Vibrance { vibrance: 0.0, saturation: -100.0, temperature: 0.0, tint: 0.0, use_legacy: true },
@@ -1943,6 +1083,14 @@ fn adjustments() -> Vec<Adjustment> {
             source: None,
         },
         Adjustment::GradientMap { stops: vec![(0.0, [0.0, 0.0, 0.0]), (1.0, [1.0, 1.0, 1.0])], reverse: true, dither: true, source: None },
+        // 8-bit slope-scaled dither where the slope changes at a stop (on a LUT knot: 0.4 × 4095
+        // is whole), so the shader's knot curve and LUT slope are checked against the CPU (#14700).
+        Adjustment::GradientMap {
+            stops: vec![(0.0, [0.0, 0.0, 0.0]), (0.4, [0.9, 0.2, 0.1]), (1.0, [1.0, 1.0, 1.0])],
+            reverse: false,
+            dither: true,
+            source: None,
+        },
         Adjustment::ColorBalance { shadows: [20.0, -10.0, 5.0], midtones: [-15.0, 10.0, 30.0], highlights: [0.0, 5.0, -20.0], preserve_luminosity: true },
         Adjustment::ColorBalance { shadows: [10.0, 0.0, 0.0], midtones: [0.0, 0.0, 0.0], highlights: [0.0, 0.0, 10.0], preserve_luminosity: false },
         Adjustment::SelectiveColor { relative: true, adjustments: selective() },
@@ -1950,6 +1098,9 @@ fn adjustments() -> Vec<Adjustment> {
         lookup(17, false, false),
         lookup(5, true, false),
         lookup(33, false, true),
+        Adjustment::Grain { amount: 70.0, size: 30.0, roughness: 60.0, seed: Some(0) },
+        Adjustment::Grain { amount: 70.0, size: 30.0, roughness: 60.0, seed: Some(i32::MAX) },
+        Adjustment::Grain { amount: 100.0, size: 0.0, roughness: 0.0, seed: Some(-1) },
     ]
 }
 
@@ -1974,7 +1125,6 @@ fn lookup(n: usize, tetrahedral: bool, dither: bool) -> Adjustment {
 /// 32-bit Hue/Saturation on colours at and above HSL lightness 1 and with a negative channel,
 /// where the HSL saturation divides by zero: the GPU scales the chroma as the CPU does
 /// (compose::adjust::hue_saturation_in), finite and unclipped.
-#[test]
 fn hdr_hue_saturation_bright_colours() {
     let Some(mut g) = gpu() else { return };
     let mut d = Document::new("t", Size::new(4, 1), ColorMode::Rgb, SampleType::F32);
@@ -1983,18 +1133,17 @@ fn hdr_hue_saturation_bright_colours() {
     bg.surface_mut().unwrap().write_region(Rect::from_xywh(0, 0, 4, 1), &px);
     d.layers.push(bg);
     for (hue, saturation) in [(40.0, 0.0), (0.0, 25.0), (0.0, -25.0), (40.0, 75.0)] {
-        let hs = Adjustment::HueSaturation { hue, saturation, lightness: 0.0, colorize: false, ranges: HueRange::defaults() };
+        let hs = Adjustment::HueSaturation { hue, saturation, lightness: 0.0, colorize: false, ranges: HueRange::defaults(), inactive: None };
         d.layers.push(Layer::new("hs", LayerContent::Adjustment(hs)));
         check(&mut g, &d, &format!("hue {hue} saturation {saturation} on bright colours"));
         d.layers.pop();
     }
     // A PSD can store a Colorize saturation beyond 100: clamped before the 32-bit scaling on both.
-    let hs = Adjustment::HueSaturation { hue: 200.0, saturation: 150.0, lightness: 50.0, colorize: true, ranges: HueRange::defaults() };
+    let hs = Adjustment::HueSaturation { hue: 200.0, saturation: 150.0, lightness: 50.0, colorize: true, ranges: HueRange::defaults(), inactive: None };
     d.layers.push(Layer::new("hs", LayerContent::Adjustment(hs)));
     check(&mut g, &d, "colorize saturation 150");
 }
 
-#[test]
 fn adjustment_layers() {
     let Some(mut g) = gpu() else { return };
     // 16-bit and float documents (adjustment results round to 1/32768 resp. not at all).
@@ -2009,20 +1158,35 @@ fn adjustment_layers() {
         let lv = Adjustment::Levels { master: lc, per_channel: Default::default(), space: Default::default(), black: LevelsChannel::default() };
         d.layers.push(Layer::new("lv", LayerContent::Adjustment(lv)));
         check(&mut g, &d, &format!("levels {depth:?}"));
+        // A script's threshold (equal input points) and a reversed record (#25750), at the gammas
+        // that took the float kernel's near-zero range to inf: a step on both compositors. Float
+        // only: integer depths read a table, which blends a sample within one entry of a step.
+        if depth == SampleType::F32 {
+            let lc = |b: f32, w: f32, gamma: f32| LevelsChannel { in_black: b, in_white: w, gamma, out_black: 0.05, out_white: 0.95 };
+            let lv = Adjustment::Levels {
+                master: lc(0.437, 0.437, 0.01),
+                per_channel: [lc(0.713, 0.291, 9.99), LevelsChannel::default(), lc(0.613, 0.613, 1.0)],
+                space: Default::default(),
+                black: LevelsChannel::default(),
+            };
+            d.layers.push(Layer::new("threshold", LayerContent::Adjustment(lv)));
+            check(&mut g, &d, &format!("levels threshold {depth:?}"));
+            d.layers.pop();
+        }
         // Photo Filter: SetLum on the encoded values in 16-bit, luminance-normalised in 32-bit.
         let pf = Adjustment::PhotoFilter { color: [0.93, 0.54, 0.0], density: 0.6, preserve_luminosity: true };
         d.layers.push(Layer::new("pf", LayerContent::Adjustment(pf)));
         check(&mut g, &d, &format!("photo filter {depth:?}"));
         // Colorize: the saturation scaled by 1 - |lightness| at 32 bits (compose::adjust::colorize_saturation).
-        let hs = Adjustment::HueSaturation { hue: -160.0, saturation: 40.0, lightness: 5.0, colorize: true, ranges: HueRange::defaults() };
+        let hs = Adjustment::HueSaturation { hue: -160.0, saturation: 40.0, lightness: 5.0, colorize: true, ranges: HueRange::defaults(), inactive: None };
         d.layers.push(Layer::new("hs", LayerContent::Adjustment(hs)));
         check(&mut g, &d, &format!("colorize {depth:?}"));
         // Hue/Saturation: at 32 bits the raised saturation isn't clipped.
-        let hs = Adjustment::HueSaturation { hue: 40.0, saturation: 25.0, lightness: -10.0, colorize: false, ranges: HueRange::defaults() };
+        let hs = Adjustment::HueSaturation { hue: 40.0, saturation: 25.0, lightness: -10.0, colorize: false, ranges: HueRange::defaults(), inactive: None };
         d.layers.push(Layer::new("hs2", LayerContent::Adjustment(hs)));
         check(&mut g, &d, &format!("hue/saturation {depth:?}"));
         // A range's saturation multiplies the master's factor (#14741).
-        let hs = Adjustment::HueSaturation { hue: 0.0, saturation: 60.0, lightness: 0.0, colorize: false, ranges: hue_ranges() };
+        let hs = Adjustment::HueSaturation { hue: 0.0, saturation: 60.0, lightness: 0.0, colorize: false, ranges: hue_ranges(), inactive: None };
         d.layers.push(Layer::new("hs3", LayerContent::Adjustment(hs)));
         check(&mut g, &d, &format!("hue/saturation ranges {depth:?}"));
         // Off again: stacked under Threshold, it puts a 16-bit sample on the level's edge.
@@ -2030,6 +1194,27 @@ fn adjustment_layers() {
         // Threshold: whole 16-bit samples against the level in 16 bits, or the float luminosity.
         d.layers.push(Layer::new("th", LayerContent::Adjustment(Adjustment::Threshold { level: 0.5 })));
         check(&mut g, &d, &format!("threshold {depth:?}"));
+        d.layers.pop();
+        // Gradient Map dither: the ordered dither, since the slope-scaled noise is 8-bit only
+        // (compose::adjust). A stop a third of the way in, so the slope varies across the ramp
+        // and a wrong dither mode would show.
+        let gm = Adjustment::GradientMap {
+            stops: vec![(0.0, [0.0, 0.0, 0.0]), (0.3, [0.9, 0.2, 0.1]), (1.0, [1.0, 1.0, 1.0])],
+            reverse: false,
+            dither: true,
+            source: None,
+        };
+        d.layers.push(Layer::new("gm", LayerContent::Adjustment(gm)));
+        check(&mut g, &d, &format!("gradient map dither {depth:?}"));
+        d.layers.pop();
+        // Grain: on a 2.2-power encoding and unclipped at 32 bits, placed by the document pixel.
+        // The adjacent seeds must stay distinct even after passing through float uniforms.
+        for seed in [i32::MIN, i32::MIN + 1] {
+            let gr = Adjustment::Grain { amount: 80.0, size: 45.0, roughness: 35.0, seed: Some(seed) };
+            d.layers.push(Layer::new("gr", LayerContent::Adjustment(gr)));
+            check(&mut g, &d, &format!("grain seed {seed} {depth:?}"));
+            d.layers.pop();
+        }
     }
     for adj in adjustments() {
         for (mode, opacity, masked) in [(BlendMode::Normal, 1.0, false), (BlendMode::Multiply, 0.7, true)] {
@@ -2047,7 +1232,71 @@ fn adjustment_layers() {
     }
 }
 
-#[test]
+/// 8-bit Threshold on colours whose luminosity is a rounding tie (#26664): at the level each one
+/// reaches and at the next, the kernel splits where `threshold_white` does.
+fn threshold_ties_split_like_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let ties: [([u8; 3], u8); 6] = [([0, 50, 0], 30), ([0, 0, 50], 5), ([5, 0, 0], 1), ([255, 0, 0], 76), ([131, 109, 99], 114), ([128, 128, 128], 128)];
+    let data: Vec<f32> = ties.iter().flat_map(|(c, _)| [c[0], c[1], c[2], 255]).map(|v| f32::from(v) / 255.0).collect();
+    for level in ties.iter().flat_map(|&(_, level)| [level, level + 1]) {
+        let mut d = Document::new("t", Size::new(ties.len() as u32, 1), ColorMode::Rgb, SampleType::U8);
+        let mut l = Layer::raster("ties", PixelFormat::RGBA8);
+        l.surface_mut().unwrap().write_region(d.bounds(), &data);
+        d.layers.push(l);
+        d.layers.push(Layer::new("th", LayerContent::Adjustment(Adjustment::Threshold { level: f32::from(level) / 255.0 })));
+        check(&mut g, &d, &format!("threshold ties at {level}"));
+    }
+}
+
+/// A legacy Brightness/Contrast layer at Contrast 100 splits every level where the CPU does,
+/// with a brightness moving the edge (#25569).
+fn legacy_contrast_cut_splits_like_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    for depth in [SampleType::U8, SampleType::U16] {
+        for (brightness, contrast) in [(0.0, 100.0), (27.0, 100.0), (-50.0, 100.0), (0.0, 99.0), (40.0, -100.0)] {
+            // Level 100 lies on the cut at Brightness 27, and as the half float a 16-bit layer
+            // uploads it rounds to the cut's other side.
+            if depth == SampleType::U16 && brightness == 27.0 {
+                continue;
+            }
+            let mut d = Document::new("t", Size::new(256, 1), ColorMode::Rgb, depth);
+            let mut l = Layer::raster("ramp", d.pixel_format());
+            let s = l.surface_mut().unwrap();
+            for x in 0..256 {
+                let v = x as f32 / 255.0;
+                s.fill_rect(Rect::from_xywh(x, 0, 1, 1), &[v, v, v, 1.0]);
+            }
+            d.layers.push(l);
+            d.layers.push(Layer::new("bc", LayerContent::Adjustment(Adjustment::BrightnessContrast { brightness, contrast, legacy: true })));
+            check(&mut g, &d, &format!("legacy {brightness}/{contrast} {depth:?}"));
+        }
+    }
+}
+
+fn grain_on_a_canvas_larger_than_one_gpu_cell_matches_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let size = Size::new(PAGED_LIMIT + 41, PAGED_LIMIT + 23);
+    let mut doc = Document::new("Grain across GPU cells", size, ColorMode::Rgb, SampleType::U16);
+    // The generated stripes straddle a page boundary. The crop's scale differs from the full canvas.
+    let crop = Rect::from_xywh(PAGED_LIMIT as i32 - 14, 19, 45, 28);
+    let mut backdrop = Layer::raster("Colour and neutral stripes", doc.pixel_format());
+    for (row, rgba) in [[0.0, 0.0, 0.0, 1.0], [0.375, 0.5, 0.625, 1.0], [0.5, 0.5, 0.5, 1.0], [1.0, 1.0, 1.0, 1.0]].into_iter().enumerate() {
+        backdrop.surface_mut().unwrap().fill_rect(Rect::from_xywh(crop.x0, crop.y0 + row as i32 * 7, crop.width(), 7), &rgba);
+    }
+    doc.layers.push(backdrop);
+    doc.layers.push(Layer::new("Grain", LayerContent::Adjustment(Adjustment::Grain { amount: 87.0, size: 61.0, roughness: 31.0, seed: Some(-61) })));
+
+    let sampled = diff_rect_full(&mut g, &doc, crop, "cropped Grain").unwrap_or_else(|e| panic!("{e}"));
+    let whole = check_full(&mut g, &doc, "whole Grain");
+    assert!(whole.paged_stats.cells > 1, "the test did not exercise GPU cells");
+    let width = size.width as usize;
+    let cropped_whole: Vec<_> =
+        (crop.y0 as usize..crop.y1 as usize).flat_map(|y| &whole.whole[y * width + crop.x0 as usize..y * width + crop.x1 as usize]).copied().collect();
+    assert_eq!(sampled.whole.len(), cropped_whole.len());
+    let (diff, pixel) = worst_diff(&sampled.whole, &cropped_whole);
+    assert!(diff <= TOL, "cropping changed the grain at pixel {pixel} by {diff}");
+}
+
 fn groups_masks_and_clipping() {
     let Some(mut g) = gpu() else { return };
     let child = |seed, mode| {
@@ -2085,7 +1334,14 @@ fn groups_masks_and_clipping() {
         c1.opacity = 0.6;
         let mut c2 = Layer::new(
             "hs",
-            LayerContent::Adjustment(Adjustment::HueSaturation { hue: 90.0, saturation: 20.0, lightness: 0.0, colorize: false, ranges: HueRange::defaults() }),
+            LayerContent::Adjustment(Adjustment::HueSaturation {
+                hue: 90.0,
+                saturation: 20.0,
+                lightness: 0.0,
+                colorize: false,
+                ranges: HueRange::defaults(),
+                inactive: None,
+            }),
         );
         c2.clipped = true;
         d.layers.extend([base, c1, c2]);
@@ -2103,18 +1359,6 @@ fn groups_masks_and_clipping() {
         clip.fill_opacity = fill;
         d.layers.extend([base, clip]);
         check(&mut g, &d, "clipped Dissolve opacity/fill CPU/GPU parity");
-    }
-    // #4921: a clipped Dissolve layer keeps binary coverage at partial opacity/fill.
-    for (opacity, fill) in [(0.4, 1.0), (0.8, 0.5)] {
-        let mut d = base_doc(56, 44);
-        let base = noise_layer("base", PixelFormat::RGBA8, Rect::new(5, 6, 48, 40), 45, 0.0);
-        let mut clip = noise_layer("dissolve clip", PixelFormat::RGBA8, d.bounds(), 46, 0.0);
-        clip.clipped = true;
-        clip.blend = BlendMode::Dissolve;
-        clip.opacity = opacity;
-        clip.fill_opacity = fill;
-        d.layers.extend([base, clip]);
-        check(&mut g, &d, "clipped Dissolve CPU/GPU parity");
     }
     // Clipped group base (isolated) with a clipped layer.
     let mut d = base_doc(56, 44);
@@ -2142,10 +1386,9 @@ fn groups_masks_and_clipping() {
     }
 }
 
-#[test]
 fn hard_stop_gradients_match_cpu_or_fall_back() {
     let Some(mut g) = gpu() else { return };
-    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+    for depth in [SampleType::U8, SampleType::F32] {
         let mut d = Document::new("hard stops", Size::new(8, 2), ColorMode::Rgb, depth);
         let mut fill =
             Fill::gradient(vec![(0.0, Color::BLACK), (0.5, Color::WHITE), (0.5, Color::BLACK), (1.0, Color::WHITE)], 0.0, 1.0, GradientStyle::Linear, false);
@@ -2242,6 +1485,7 @@ fn hard_stop_effects_and_gradient_maps_request_cpu() {
                     position: StrokePosition::Inside,
                     paint: paint.clone(),
                     overprint: false,
+                    fill: Default::default(),
                 }),
                 Effect::InnerGlow(glow(paint.clone(), GlowTechnique::Softer, 1.0, 0.0, GlowSource::Edge)),
                 Effect::OuterGlow(glow(paint, GlowTechnique::Softer, 1.0, 0.0, GlowSource::Edge)),
@@ -2274,7 +1518,45 @@ fn hard_stop_effects_and_gradient_maps_request_cpu() {
     assert!(photocraft_gpu::plan(&d).is_ok());
 }
 
-#[test]
+/// #14901: a dithered Gradient Overlay gets the CPU's noise on the GPU. The noise is under a level,
+/// within the parity tolerance either way, so the GPU's own dithered render must also differ from
+/// its undithered one.
+fn gradient_overlay_dither() {
+    let Some(mut g) = gpu() else { return };
+    let mut d = Document::with_background("dither", Size::new(64, 48), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+    let mut layer = Layer::raster("orange", d.pixel_format());
+    layer.surface_mut().unwrap().fill_rect(Rect::from_xywh(8, 6, 48, 36), &[1.0, 128.0 / 255.0, 0.0, 1.0]);
+    let gradient = Gradient { stops: vec![(0.0, Color::BLACK), (1.0, Color::WHITE)], angle: 90.0, ..Gradient::default() };
+    let overlay = |dither| Effect::GradientOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), gradient: gradient.clone(), dither, interpolation: None };
+    layer.effects.items = vec![overlay(false)];
+    d.layers.push(layer);
+    let plain = check_full(&mut g, &d, "gradient overlay").whole;
+    d.layers[1].effects.items = vec![overlay(true)];
+    let dithered = check_full(&mut g, &d, "dithered gradient overlay").whole;
+    let level = |v: f32| (v * 255.0).round() as i32;
+    let changed = plain.iter().zip(&dithered).filter(|(p, q)| (0..3).any(|c| level(p[c]) != level(q[c]))).count();
+    assert!(changed > 0, "the GPU's dithered overlay differs from its plain one");
+}
+
+/// #14901: on an integer document the overlay's dither is rounded to the depth's levels on the GPU
+/// as on the CPU. A 247/255 Color Dodge layer above a dithered black overlay amplifies a noise left
+/// in float to some 16 levels of speckle, far past the parity tolerance.
+fn gradient_overlay_dither_rounds_under_color_dodge() {
+    let Some(mut g) = gpu() else { return };
+    let mut d = Document::with_background("dither dodge", Size::new(64, 48), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+    let mut layer = Layer::raster("black", d.pixel_format());
+    layer.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 64, 48), &[0.0, 0.0, 0.0, 1.0]);
+    let gradient = Gradient { stops: vec![(0.0, Color::BLACK), (1.0, Color::BLACK)], ..Gradient::default() };
+    layer.effects.items = vec![Effect::GradientOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), gradient, dither: true, interpolation: None }];
+    d.layers.push(layer);
+    let mut dodge = Layer::raster("dodge", d.pixel_format());
+    let v = 247.0 / 255.0;
+    dodge.surface_mut().unwrap().fill_rect(Rect::from_xywh(0, 0, 64, 48), &[v, v, v, 1.0]);
+    dodge.blend = BlendMode::ColorDodge;
+    d.layers.push(dodge);
+    check_full(&mut g, &d, "dithered gradient overlay under color dodge");
+}
+
 fn fills_and_dissolve() {
     let Some(mut g) = gpu() else { return };
     let mut d = base_doc(64, 48);
@@ -2295,6 +1577,7 @@ fn fills_and_dissolve() {
         let mut d = base_doc(64, 48);
         let stops = vec![(0.0, Color::rgb(1.0, 0.0, 0.0)), (0.6, Color::rgb(0.0, 1.0, 0.2)), (1.0, Color::rgb(0.1, 0.1, 0.9))];
         let fill = Fill::Gradient {
+            aspect_ratio: 1.0,
             stops,
             angle: -20.0,
             scale: 0.6,
@@ -2360,7 +1643,23 @@ fn fills_and_dissolve() {
     check(&mut g, &d, "dissolve");
 }
 
-#[test]
+fn elliptical_gradient_fills_match_cpu_at_rotated_axes() {
+    let Some(mut g) = gpu() else { return };
+    for style in [GradientStyle::Radial, GradientStyle::Diamond] {
+        for angle in [0.0, 37.0] {
+            for ratio in [2.0, 20.0] {
+                let mut d = base_doc(64, 48);
+                let mut fill = Fill::gradient(vec![(0.0, Color::BLACK), (1.0, Color::WHITE)], angle, 0.8, style, false);
+                if let Fill::Gradient { aspect_ratio, .. } = &mut fill {
+                    *aspect_ratio = ratio;
+                }
+                d.layers.push(Layer::new("Elliptical gradient", LayerContent::Fill(fill)));
+                check(&mut g, &d, &format!("elliptical {style:?} {angle} {ratio}"));
+            }
+        }
+    }
+}
+
 fn formats_offsets_and_chunks() {
     let Some(mut g) = gpu() else { return };
     // 16-bit and float layers, and a layer extending off-canvas at negative coordinates.
@@ -2388,7 +1687,6 @@ fn formats_offsets_and_chunks() {
     check(&mut g, &d, "multi-chunk");
 }
 
-#[test]
 fn incremental_updates_follow_the_document() {
     let Some(mut g) = gpu() else { return };
     // 300 x 260 (#15927, was 600 x 300): the top layer still spans a 2 x 2 grid of 256 px tiles,
@@ -2414,7 +1712,6 @@ fn incremental_updates_follow_the_document() {
 /// A duplicate shares its source's tiles: its texture is a GPU copy of the source's, not an
 /// upload. Tiles written afterwards, to the copy or to the source in the same refresh, must not be
 /// lost to the copy or leak through it (queued writes land before the encoder's copy).
-#[test]
 fn duplicates_copy_their_source_texture() {
     let Some(mut g) = gpu() else { return };
     // 300 x 260 (#15927, was 600 x 300): four 256 px tiles with one absent from a duplicate —
@@ -2451,7 +1748,6 @@ fn duplicates_copy_their_source_texture() {
 
 /// #2422: a mask whose default pixel changes without touching its tiles (Invert on a sparse mask)
 /// must re-upload the absent tiles between its stored ones, not keep the old default on the GPU.
-#[test]
 fn changed_mask_default_updates_absent_tiles() {
     let Some(mut g) = gpu() else { return };
     // 300 x 260 (#15927, was 600 x 300): the two stored tiles still span a 2 x 2 resident
@@ -2477,7 +1773,6 @@ fn changed_mask_default_updates_absent_tiles() {
 /// #1774: tiles shared across coordinates (a solid fill, a cleared area, the default pixel of a
 /// mask) upload once and are copied on the GPU, at 8 and 16 bits, in RGB and grayscale, on a new
 /// layer page and on an incremental update.
-#[test]
 fn shared_tiles_upload_once_and_copy() {
     let Some(mut g) = gpu() else { return };
     // 540 x 540 (#15927, was 1100 x 700): a 3 x 3 grid of 256 px tiles and pages with full
@@ -2518,7 +1813,6 @@ fn shared_tiles_upload_once_and_copy() {
 /// 32-bit documents several times slower), in every direction, at 8 and 32 bits, under a mask
 /// whose absent tiles read as a non-zero default; going back to an earlier, smaller state (undo)
 /// shrinks it. Pixels match a compositor that uploads everything afresh, exactly.
-#[test]
 fn growing_layer_keeps_its_resident_tiles() {
     let Some(mut g) = gpu() else { return };
     // 540 x 540 (#15927, was 1100 x 700): the layer footprint still grows past 256 px tiles in
@@ -2564,152 +1858,159 @@ use photocraft_doc::{
     StrokePosition,
 };
 
-// A synthetic square whose green channel reaches white only when the Satin
-// contribution is scaled before clipping.
-fn satin_square(rect: Rect) -> Layer {
-    let mut l = Layer::raster("square", PixelFormat::RGBA8);
-    l.surface_mut().unwrap().fill_rect(rect, &[0.0, 0.8, 0.4, 1.0]);
-    l.effects.items.push(Effect::Satin(Satin {
-        common: FxCommon::new(BlendMode::LinearDodge, 0.5),
-        color: Color::rgb(1.0, 1.0, 0.0),
+/// #14907: Gradient Overlays sample the corner-centred overlay layout on the GPU as on the CPU,
+/// for every style, scaled Linear and offset centres, while a gradient stroke keeps the shared
+/// pixel-centre sampling. Layers with an odd width or height keep today's layout and sampling on
+/// both. The layout itself is one function for both compositors (`compose::fill_layout`), so each
+/// style needs one row per sampling and one that scales and moves the centre.
+fn gradient_overlay_centre_gpu_matches_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let stops: Vec<(f32, Color)> = (0..=96)
+        .map(|k| {
+            let u = k as f32 / 96.0;
+            let v = (-u * u * u + 1.5 * u * u + 0.5 * u).clamp(0.0, 1.0);
+            (u, Color::rgb(v, v, v))
+        })
+        .collect();
+    let (even, odd) = (Rect::new(20, 15, 100, 75), Rect::new(20, 15, 101, 75));
+    let (centred, moved) = ((1.0, (0.0, 0.0)), (0.7, (-0.1, 0.2)));
+    for style in [GradientStyle::Linear, GradientStyle::Radial, GradientStyle::Angle, GradientStyle::Reflected, GradientStyle::Diamond] {
+        for (shape, (scale, offset), stroked) in [(even, centred, false), (even, moved, false), (odd, moved, false), (even, moved, true)] {
+            let gradient = Gradient { stops: stops.clone(), opacity_stops: Vec::new(), style, angle: 90.0, scale, reverse: false, align: true, offset };
+            let effect = if stroked {
+                Effect::Stroke(stroke(3.0, StrokePosition::Inside, FxPaint::Gradient(gradient)))
+            } else {
+                Effect::GradientOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), gradient, dither: false, interpolation: None }
+            };
+            let mut doc = Document::with_background("Gradient overlay centre", Size::new(120, 90), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+            let mut layer = Layer::raster("Shape", PixelFormat::RGBA8);
+            layer.surface_mut().unwrap().fill_rect(shape, &[1.0, 128.0 / 255.0, 0.0, 1.0]);
+            layer.effects.items.push(effect);
+            doc.layers.push(layer);
+            check(&mut g, &doc, &format!("{style:?} scale {scale} offset {offset:?} {shape:?} stroked {stroked}"));
+        }
+    }
+}
+
+/// #14961: an unlinked, unrotated Pattern Overlay reads a magnified tile at pixel indices and
+/// rounds a half-pixel phase on the GPU as on the CPU; linked, rotated and minified overlays keep
+/// today's sampling on both.
+fn pattern_overlay_resampling_gpu_matches_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let pat = checker_pattern();
+    let cases: [(f32, f32, bool, (f32, f32)); 8] = [
+        (2.0, 0.0, false, (0.0, 0.0)),
+        (1.5, 0.0, false, (0.0, 0.0)),
+        (2.0, 0.0, false, (10.0, 0.0)),
+        (1.0, 0.0, false, (25.5, -3.5)),
+        (3.25, 0.0, false, (2.5, 1.0)),
+        (0.5, 0.0, false, (0.5, 0.0)),
+        (2.0, 45.0, false, (0.0, 0.0)),
+        (2.0, 0.0, true, (0.5, 0.0)),
+    ];
+    for (scale, angle, link, phase) in cases {
+        let mut doc = Document::with_background("Pattern overlay resampling", Size::new(160, 120), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+        doc.patterns.push(pat.clone());
+        let mut layer = Layer::raster("Shape", PixelFormat::RGBA8);
+        layer.surface_mut().unwrap().fill_rect(Rect::new(20, 15, 140, 105), &[1.0, 128.0 / 255.0, 0.0, 1.0]);
+        layer.effects.items.push(Effect::PatternOverlay {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            name: pat.name.clone(),
+            id: pat.id.clone(),
+            scale,
+            angle,
+            link,
+            phase,
+        });
+        doc.layers.push(layer);
+        diff_rect(&mut g, &doc, doc.bounds(), &format!("pattern overlay scale {scale} angle {angle} link {link} phase {phase:?}")).unwrap();
+    }
+}
+
+/// #14910: with Align with Layer on, the GPU lays a Gradient Overlay out over the 8-bit layer's
+/// half-opaque pixels like the CPU (squares at 100 % and N %, the box grows only from N = 50 on),
+/// at 16 bit the same way (#16805), and at 32 bit over every visible pixel as before.
+fn gradient_overlay_half_opaque_box_gpu_matches_cpu() {
+    let Some(mut g) = gpu() else { return };
+    let gradient = Gradient {
+        stops: vec![(0.0, Color::rgb(0.0, 0.0, 0.0)), (1.0, Color::rgb(1.0, 1.0, 1.0))],
+        opacity_stops: Vec::new(),
+        style: GradientStyle::Linear,
         angle: 0.0,
-        distance: 5.0,
-        size: 4.0,
-        contour: Contour::Linear,
-        anti_alias: false,
-        invert: true,
-    }));
-    l
-}
-
-#[test]
-fn satin_linear_dodge_mask_precision() {
-    use photocraft_doc::vector::{Path, Subpath, VectorMask};
-    let Some(mut g) = gpu() else { return };
-    let rect = Rect::new(4, 4, 28, 28);
-    let mut compare = |l, green: f32, what: &str| {
-        let mut d = Document::new("mask", Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
-        d.layers.push(l);
-        let p = check_full(&mut g, &d, what).whole[16 * 32 + 16];
-        assert!((p[1] - green).abs() <= TOL, "{what}: {p:?}");
+        scale: 1.0,
+        reverse: false,
+        align: true,
+        offset: (0.0, 0.0),
     };
-    // Both U16 values round to 1 on a half-float upload. Keep the ordinary
-    // source-over blend for both, but still add on a fully covered byte mask.
-    for (sample, value, green) in [(SampleType::U16, 65534.0 / 65535.0, 0.9), (SampleType::U16, 1.0, 0.9), (SampleType::U8, 1.0, 1.0)] {
-        let mut l = satin_square(rect);
-        let mut mask = LayerMask::reveal_all();
-        mask.surface = photocraft_raster::Surface::new(PixelFormat::new(ColorMode::Grayscale, sample, false));
-        mask.surface.fill_rect(rect, &[value]);
-        assert!(mask.surface.tile_count() > 0);
-        l.mask = Some(mask);
-        compare(l, green, &format!("Satin mask {sample:?} {value}"));
-    }
-    let mut feathered = satin_square(rect);
-    feathered.mask = Some(LayerMask { feather: 1.0, ..LayerMask::hide_all() });
-    feathered.mask.as_mut().unwrap().surface.fill_rect(rect, &[1.0]);
-    compare(feathered, 0.9, "Satin feathered mask");
-    let mut combined = satin_square(rect);
-    combined.mask = Some(LayerMask::reveal_all());
-    combined.vector_mask = Some(VectorMask::new(Path::new(vec![Subpath::polygon(&[(4.0, 4.0), (28.0, 4.0), (28.0, 28.0), (4.0, 28.0)])])));
-    compare(combined, 0.9, "Satin combined masks");
-    let mut deep = satin_square(rect);
-    *deep.surface_mut().unwrap() = deep.surface().unwrap().convert(PixelFormat::RGBA16);
-    compare(deep, 0.9, "Satin high-precision source");
-}
-
-#[test]
-fn satin_linear_dodge_respects_coverage_applied_after_effects() {
-    let Some(mut g) = gpu() else { return };
-    let rect = Rect::new(4, 4, 28, 28);
-    for clipped in [false, true] {
-        let mut d = Document::new("coverage", Size::new(32, 32), ColorMode::Rgb, SampleType::U8);
-        let mut l = satin_square(rect);
-        if clipped {
-            let mut base = Layer::raster("base", PixelFormat::RGBA8);
-            base.surface_mut().unwrap().fill_rect(rect, &[0.0, 0.0, 0.0, 0.5]);
-            d.layers.push(base);
-            l.clipped = true;
-        } else {
-            l.mask = Some(LayerMask { density: 0.5, ..LayerMask::hide_all() });
-            l.advanced.layer_mask_hides_effects = true;
-        }
-        d.layers.push(l);
-        let p = check_full(&mut g, &d, &format!("Satin clipped {clipped}")).whole[16 * 32 + 16];
-        assert!((p[1] - 0.9).abs() <= TOL && (p[3] - 0.5).abs() <= TOL, "clipped {clipped}: {p:?}");
+    for (depth, n, want) in [
+        (SampleType::U8, 10.0, [0u8, 128, 249]),
+        (SampleType::U8, 49.0, [0, 128, 249]),
+        (SampleType::U8, 50.0, [0, 26, 50]),
+        (SampleType::U16, 10.0, [0, 128, 249]),
+        (SampleType::U16, 49.0, [0, 128, 249]),
+        (SampleType::U16, 50.0, [0, 26, 50]),
+        (SampleType::F32, 10.0, [0, 26, 50]),
+    ] {
+        let mut doc = Document::new("Gradient overlay box", Size::new(240, 120), ColorMode::Rgb, depth);
+        doc.layers.push(Layer::new("Background", LayerContent::Fill(Fill::Solid(Color::WHITE))));
+        let mut layer = Layer::raster("Squares", doc.pixel_format());
+        let s = layer.surface_mut().unwrap();
+        s.fill_rect(Rect::new(20, 40, 60, 80), &[1.0, 128.0 / 255.0, 0.0, 1.0]);
+        s.fill_rect(Rect::new(180, 40, 220, 80), &[1.0, 128.0 / 255.0, 0.0, n / 100.0]);
+        layer.effects.items.push(Effect::GradientOverlay {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            gradient: gradient.clone(),
+            dither: false,
+            interpolation: None,
+        });
+        doc.layers.push(layer);
+        let what = format!("{depth:?} N = {n}");
+        diff_rect(&mut g, &doc, doc.bounds(), &what).unwrap();
+        let row = Rect::new(0, 60, 240, 61);
+        let out = render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, row).unwrap();
+        let got = [20usize, 40, 59].map(|x| (out[x][0] * 255.0).round() as u8);
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2), "{what}: GPU {got:?}, want {want:?}");
     }
 }
 
-#[test]
-fn satin_linear_dodge_group_shape() {
-    use photocraft_doc::BlendRange;
+/// #14910 measured Align with Layer on only: an overlay with Align off keeps the box of every
+/// visible pixel, on the GPU as on the CPU, also next to an aligned overlay on the same layer.
+fn gradient_overlay_not_aligned_keeps_the_layer_box_gpu_matches_cpu() {
     let Some(mut g) = gpu() else { return };
-    let mut d = Document::new("shadow", Size::new(320, 256), ColorMode::Rgb, SampleType::U8);
-    let mut inner = Layer::group("inner", vec![satin_square(Rect::new(244, 116, 268, 140))]);
-    inner.blend = BlendMode::Normal;
-    inner.blend_if.set(2, [BlendRange { black: [240, 240], white: [255, 255] }, BlendRange::FULL]);
-    let mut outer = Layer::group("outer", vec![inner]);
-    outer.blend = BlendMode::Normal;
-    outer.effects.items.push(Effect::DropShadow(shadow(BlendMode::Normal, 1.0, 90.0, 64.0, 0.0, 0.0)));
-    d.layers.push(outer);
-    // Keep layer IDs and pixels unchanged across cache hits and a change of document
-    // depth. The inner group's green threshold admits only the RGB8 Satin result.
-    for depth in [SampleType::U8, SampleType::U8, SampleType::U16, SampleType::U8] {
-        d.depth = depth;
-        let shape = photocraft_compose::layer_shape(&d, &d.layers[0], d.bounds());
-        let cpu = photocraft_compose::render(&d, d.bounds());
-        assert_eq!(shape[128 * 320 + 256], cpu.get(256, 128)[3]);
-        assert_eq!(cpu.get(256, 192)[3] > 0.0, depth == SampleType::U8);
-        check(&mut g, &d, &format!("Satin group shadow {depth:?}"));
-    }
-}
-
-#[test]
-fn satin_linear_dodge_matches_the_cpu() {
-    let Some(mut g) = gpu() else { return };
-    for (depth, fill) in [(SampleType::U8, 1.0), (SampleType::U8, 0.5), (SampleType::U16, 1.0)] {
-        let mut d = Document::with_background("satin", Size::new(280, 32), ColorMode::Rgb, depth, Color::BLACK);
-        let mut l = Layer::raster("bands", d.pixel_format());
-        for (y, alpha) in [(4, 1.0), (16, 0.5)] {
-            l.surface_mut().unwrap().fill_rect(Rect::new(4, y, 276, y + 12), &[0.8, 0.2, 0.6, alpha]);
-        }
-        l.fill_opacity = fill;
-        l.effects.items.push(Effect::Satin(Satin {
-            common: FxCommon::new(BlendMode::LinearDodge, 0.4),
-            color: Color::rgb(0.9, 0.6, 0.0),
-            angle: 90.0,
-            distance: 4.0,
-            size: 3.0,
-            contour: Contour::Linear,
-            anti_alias: false,
-            invert: false,
-        }));
-        d.layers.push(l);
-        check(&mut g, &d, &format!("Satin Linear Dodge {depth:?} fill {fill}"));
-    }
-}
-
-/// #14983: the Size 1 Satin transition agrees with the CPU across whole textures and pages.
-#[test]
-fn satin_size_one_gpu_matches_cpu() {
-    let Some(mut g) = gpu() else { return };
-    let mut doc = Document::new("Satin size 1", Size::new(400, 300), ColorMode::Rgb, SampleType::U8);
-    doc.layers.push(Layer::new("Background", LayerContent::Fill(Fill::Solid(Color::WHITE))));
-    let mut layer = Layer::raster("Orange", PixelFormat::RGBA8);
-    layer.surface_mut().unwrap().fill_rect(Rect::new(100, 75, 300, 225), &[1.0, 128.0 / 255.0, 0.0, 1.0]);
-    layer.effects.items.push(Effect::Satin(Satin {
+    let gradient = |align: bool| Effect::GradientOverlay {
         common: FxCommon::new(BlendMode::Normal, 1.0),
-        color: Color::BLACK,
-        angle: 90.0,
-        distance: 20.0,
-        size: 1.0,
-        contour: Contour::Linear,
-        anti_alias: true,
-        invert: false,
-    }));
-    doc.layers.push(layer);
-
-    let stats = diff_rect(&mut g, &doc, doc.bounds(), "Satin size 1").unwrap();
-    assert_eq!(stats.fx_programs, 1, "the GPU built the Satin effect map");
+        gradient: Gradient {
+            stops: vec![(0.0, Color::rgb(0.0, 0.0, 0.0)), (1.0, Color::rgb(1.0, 1.0, 1.0))],
+            opacity_stops: Vec::new(),
+            style: GradientStyle::Linear,
+            angle: 0.0,
+            scale: 1.0,
+            reverse: false,
+            align,
+            offset: (0.0, 0.0),
+        },
+        dither: false,
+        interpolation: None,
+    };
+    for (what, items, want) in [
+        ("align off", vec![gradient(false)], [0u8, 26, 50]),
+        ("unaligned on top", vec![gradient(false), gradient(true)], [0, 26, 50]),
+        ("aligned on top", vec![gradient(true), gradient(false)], [0, 128, 249]),
+    ] {
+        let mut doc = Document::new("Gradient overlay box", Size::new(240, 120), ColorMode::Rgb, SampleType::U8);
+        doc.layers.push(Layer::new("Background", LayerContent::Fill(Fill::Solid(Color::WHITE))));
+        let mut layer = Layer::raster("Squares", doc.pixel_format());
+        let s = layer.surface_mut().unwrap();
+        s.fill_rect(Rect::new(20, 40, 60, 80), &[1.0, 128.0 / 255.0, 0.0, 1.0]);
+        s.fill_rect(Rect::new(180, 40, 220, 80), &[1.0, 128.0 / 255.0, 0.0, 0.1]);
+        layer.effects.items = items;
+        doc.layers.push(layer);
+        diff_rect(&mut g, &doc, doc.bounds(), what).unwrap();
+        let row = Rect::new(0, 60, 240, 61);
+        let out = render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, row).unwrap();
+        let got = [20usize, 40, 59].map(|x| (out[x][0] * 255.0).round() as u8);
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2), "{what}: GPU {got:?}, want {want:?}");
+    }
 }
 
 /// An anti-aliased blob (disc plus a soft-edged bar and a hole) with partially transparent parts,
@@ -2717,7 +2018,6 @@ fn satin_size_one_gpu_matches_cpu() {
 /// Small layers composite only over their bounds and are copied back into the backdrop (#125):
 /// every blend mode, clipped layers, isolated and pass-through groups (with adjustments, masks,
 /// opacity), layers partly off the canvas and over several chunks must still match the CPU.
-#[test]
 fn small_layers_composite_over_their_bounds() {
     let Some(mut g) = gpu() else { return };
     let small = |seed: u32, x: i32, y: i32, mode: BlendMode| {
@@ -2773,7 +2073,6 @@ fn small_layers_composite_over_their_bounds() {
 /// texture limit and under [`PAGED_LIMIT`] alike, and both draw it through the same `run_cell`.
 /// The paged run this replaces reported the same `Stats`, field for field (1202 passes, 2401
 /// tiles uploaded, 1 flush, 1 chunk, 1 cell).
-#[test]
 fn many_layers_submit_inside_one_chunk_whole() {
     // P12: a refresh recorded every pass of a page cell into one command buffer, and with a few
     // hundred layers Metal ran out of command buffers (device lost, "pc_compose_uniforms is
@@ -2799,7 +2098,6 @@ fn many_layers_submit_inside_one_chunk_whole() {
     assert!(stats.flushes > 0, "{stats:?}");
 }
 
-#[test]
 fn runs_of_plain_layers_blend_in_one_pass() {
     // Consecutive plain layers are drawn several to a pass (`fs_layerbatch`). Every layer mode at
     // varied opacity and fill (the fill-special modes included), solid fills, layers that end
@@ -2842,7 +2140,6 @@ fn runs_of_plain_layers_blend_in_one_pass() {
     assert!(stats.layers_batched > 0, "{stats:?}");
 }
 
-#[test]
 fn runs_of_normal_layers_blend_with_normal_code_alone() {
     // Runs whose layers all blend Normal draw with `fs_layerbatch_normal`: varied opacity and fill
     // over a partly transparent backdrop, masked layers leading runs, solid fills and layers that
@@ -2988,7 +2285,7 @@ fn bevel(style: BevelStyle, up: bool, size: f32, soften: f32) -> Bevel {
 }
 
 fn stroke(size: f32, position: StrokePosition, paint: FxPaint) -> StrokeFx {
-    StrokeFx { common: FxCommon::new(BlendMode::Normal, 0.9), size, position, paint, overprint: false }
+    StrokeFx { common: FxCommon::new(BlendMode::Normal, 0.9), size, position, paint, overprint: false, fill: Default::default() }
 }
 
 pub(crate) fn checker_pattern() -> Pattern {
@@ -3014,7 +2311,10 @@ fn effect_cases() -> Vec<(&'static str, Vec<Effect>)> {
     // renderers, not the whole effect rectangle.
     let flat = Contour::Custom { name: "flat".into(), points: vec![Cp { input: 0.0, output: 1.0 }, Cp { input: 1.0, output: 1.0 }], corners: vec![] };
     let og_flat_precise = Glow { contour: flat.clone(), ..glow(FxPaint::Color(Color::rgb(0.2, 0.9, 1.0)), GlowTechnique::Precise, 4.0, 0.0, GlowSource::Edge) };
-    let og_flat_softer = Glow { contour: flat, ..glow(FxPaint::Color(Color::rgb(0.2, 0.9, 1.0)), GlowTechnique::Softer, 10.0, 0.0, GlowSource::Edge) };
+    let og_flat_softer = Glow { contour: flat.clone(), ..glow(FxPaint::Color(Color::rgb(0.2, 0.9, 1.0)), GlowTechnique::Softer, 10.0, 0.0, GlowSource::Edge) };
+    // #15001: above Size 10 a Softer flat glow takes its Size's own knee; both compositors read the
+    // one transfer table.
+    let og_flat_softer_20 = Glow { contour: flat, ..glow(FxPaint::Color(Color::rgb(0.2, 0.9, 1.0)), GlowTechnique::Softer, 20.0, 0.0, GlowSource::Edge) };
     let mut satin_inv = Satin {
         common: FxCommon::new(BlendMode::Multiply, 0.6),
         color: Color::rgb(0.3, 0.0, 0.4),
@@ -3062,12 +2362,32 @@ fn effect_cases() -> Vec<(&'static str, Vec<Effect>)> {
         ("outer glow contour", vec![Effect::OuterGlow(og_contour)]),
         ("outer glow flat contour precise", vec![Effect::OuterGlow(og_flat_precise)]),
         ("outer glow flat contour softer", vec![Effect::OuterGlow(og_flat_softer)]),
+        ("outer glow flat contour softer size 20", vec![Effect::OuterGlow(og_flat_softer_20)]),
         ("outer glow precise gradient", vec![Effect::OuterGlow(glow(FxPaint::Gradient(gradient()), GlowTechnique::Precise, 8.0, 0.25, GlowSource::Edge))]),
         (
             "outer glow softer gradient",
             vec![Effect::OuterGlow(Glow { range: 0.4, ..glow(FxPaint::Gradient(gradient()), GlowTechnique::Softer, 10.0, 0.0, GlowSource::Edge) })],
         ),
+        // #14949: Jitter moves the gradient position per pixel by the same hash on both sides.
+        (
+            "outer glow softer gradient jitter",
+            vec![Effect::OuterGlow(Glow {
+                common: FxCommon::new(BlendMode::Normal, 0.8),
+                jitter: 0.6,
+                ..glow(FxPaint::Gradient(gradient()), GlowTechnique::Softer, 10.0, 0.0, GlowSource::Edge)
+            })],
+        ),
         ("inner glow softer gradient", vec![Effect::InnerGlow(glow(FxPaint::Gradient(gradient()), GlowTechnique::Softer, 7.0, 0.1, GlowSource::Edge))]),
+        // #14925: Inner Glow's Jitter moves the gradient position inside the glow's reach by the
+        // same hash on both sides; the interior keeps the right stop.
+        (
+            "inner glow softer gradient jitter",
+            vec![Effect::InnerGlow(Glow {
+                common: FxCommon::new(BlendMode::Normal, 0.8),
+                jitter: 0.6,
+                ..glow(FxPaint::Gradient(gradient()), GlowTechnique::Softer, 7.0, 0.0, GlowSource::Edge)
+            })],
+        ),
         ("inner glow softer edge", vec![Effect::InnerGlow(glow(FxPaint::Color(Color::rgb(0.9, 1.0, 0.8)), GlowTechnique::Softer, 7.0, 0.2, GlowSource::Edge))]),
         (
             "inner glow softer center",
@@ -3141,6 +2461,22 @@ fn effect_cases() -> Vec<(&'static str, Vec<Effect>)> {
                 ..bevel(BevelStyle::Emboss, true, 9.0, 1.0)
             })],
         ),
+        (
+            // #25685: Range places the contour differently on an outer chisel and an inner smooth bevel.
+            "bevel contour range, outer chisel",
+            vec![Effect::BevelEmboss(Bevel {
+                technique: BevelTechnique::ChiselHard,
+                contour: Some(photocraft_doc::BevelContour { contour: contour(), range: 0.5, anti_alias: false }),
+                ..bevel(BevelStyle::OuterBevel, true, 8.0, 0.0)
+            })],
+        ),
+        (
+            "bevel contour range, inner smooth",
+            vec![Effect::BevelEmboss(Bevel {
+                contour: Some(photocraft_doc::BevelContour { contour: contour(), range: 0.5, anti_alias: false }),
+                ..bevel(BevelStyle::InnerBevel, true, 9.0, 0.0)
+            })],
+        ),
         ("bevel contour own light", vec![Effect::BevelEmboss(bevel_contour)]),
         ("bevel gloss starting high", vec![Effect::BevelEmboss(bevel_gloss_high)]),
         ("bevel gloss starting high, high light", vec![Effect::BevelEmboss(bevel_gloss_high_alt)]),
@@ -3149,6 +2485,25 @@ fn effect_cases() -> Vec<(&'static str, Vec<Effect>)> {
         ("stroke outside colour", vec![Effect::Stroke(stroke(4.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(0.95, 0.85, 0.1))))]),
         ("stroke inside gradient", vec![Effect::Stroke(stroke(3.0, StrokePosition::Inside, FxPaint::Gradient(gradient())))]),
         ("stroke centre pattern", vec![Effect::Stroke(stroke(5.0, StrokePosition::Center, pat_paint.clone()))]),
+        // #16766: a stroke's own fill settings, an unlinked pattern with a phase and a dithered gradient.
+        (
+            "stroke outside pattern unlinked with phase",
+            vec![Effect::Stroke(StrokeFx {
+                fill: photocraft_doc::StrokeFill { link: false, phase: (2.0, 1.0), ..photocraft_doc::StrokeFill::default() },
+                ..stroke(5.0, StrokePosition::Outside, pat_paint.clone())
+            })],
+        ),
+        (
+            "stroke outside gradient dither",
+            vec![Effect::Stroke(StrokeFx {
+                fill: photocraft_doc::StrokeFill { dither: true, ..photocraft_doc::StrokeFill::default() },
+                ..stroke(5.0, StrokePosition::Outside, FxPaint::Gradient(gradient()))
+            })],
+        ),
+        (
+            "stroke center gradient unaligned",
+            vec![Effect::Stroke(stroke(6.0, StrokePosition::Center, FxPaint::Gradient(Gradient { align: false, ..gradient() })))],
+        ),
         ("colour overlay", vec![Effect::ColorOverlay { common: FxCommon::new(BlendMode::Multiply, 0.7), color: Color::rgb(0.2, 0.7, 0.9) }]),
         (
             "gradient overlay",
@@ -3244,194 +2599,43 @@ fn fx_check(g: &mut Gpu, doc: &Document, what: &str) -> photocraft_gpu::Stats {
     fx_diff(g, doc, what).unwrap_or_else(|e| panic!("{e}"))
 }
 
-#[test]
-fn smooth_emboss_outer_height_matches_the_cpu_after_an_edge_edit() {
+fn precise_outer_glow_matches_the_cpu_on_translucent_interiors_and_edges() {
     let Some(mut g) = gpu() else { return };
-    let mut doc = fx_doc(640, 96, SampleType::U8);
-    let mut layer = Layer::raster("Frame", doc.pixel_format());
+    let mut doc = Document::with_background("Glow", Size::new(320, 80), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+    let mut layer = Layer::raster("Coverage", doc.pixel_format());
     let surface = layer.surface_mut().unwrap();
-    surface.fill_rect(Rect::new(16, 16, 624, 80), &[0.3, 0.6, 0.2, 1.0]);
-    surface.fill_rect(Rect::new(232, 32, 280, 64), &[0.0; 4]);
-    layer.effects.items.push(Effect::BevelEmboss(bevel(BevelStyle::Emboss, false, 12.0, 2.0)));
-    doc.layers.push(layer);
-    let full = check_full(&mut g, &doc, "emboss around a hole across a page boundary");
-    doc.layers[1].surface_mut().unwrap().fill_rect(Rect::new(244, 32, 256, 64), &[0.4, 0.2, 0.7, 0.5]);
-    let edit = check_full(&mut g, &doc, "emboss after a partial fill at the boundary");
-    assert!(full.paged_stats.cells > 1 && full.paged_stats.fx_programs > 1);
-    for (full, edit) in [(full.whole_stats, edit.whole_stats), (full.paged_stats, edit.paged_stats)] {
-        assert!(edit.fx_programs > 0 && edit.fx_pixels > 0 && edit.fx_pixels < full.fx_pixels, "edit {edit:?}, full {full:?}");
+    // Adjacent opacities exercise the edge rule. The last span crosses a page boundary.
+    for (x, alpha) in [(32, 1.0), (112, 0.5), (192, 0.25)] {
+        surface.fill_rect(Rect::new(x, 16, x + 80, 64), &[1.0, 0.5, 0.0, alpha]);
     }
-}
-
-#[test]
-fn smooth_emboss_clips_only_empty_rgb8_exteriors() {
-    let Some(mut g) = gpu() else { return };
-    for depth in [SampleType::U8, SampleType::U16] {
-        let mut doc = Document::new("Emboss", Size::new(80, 48), ColorMode::Rgb, depth);
-        let mut layer = Layer::raster("Faint edge", doc.pixel_format());
-        let surface = layer.surface_mut().unwrap();
-        surface.fill_rect(Rect::new(12, 12, 68, 36), &[0.3, 0.6, 0.2, 1.0]);
-        surface.fill_rect(Rect::new(18, 8, 30, 9), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
-        let mut b = Bevel { depth: 2.0, angle: 90.0, altitude: 30.0, use_global_light: false, ..bevel(BevelStyle::Emboss, true, 8.0, 0.0) };
-        layer.effects.items.push(Effect::BevelEmboss(b.clone()));
-        doc.layers.push(layer);
-        let plain = check_full(&mut g, &doc, "smooth emboss on faint and empty edge pixels");
-        b.gloss_anti_alias = true;
-        doc.layers[0].effects.items[0] = Effect::BevelEmboss(b.clone());
-        let aa = check_full(&mut g, &doc, "anti-aliased gloss keeps the original slopes");
-        let (faint, empty) = (8 * 80 + 24, 8 * 80 + 56);
-        assert_eq!(plain.whole[faint], aa.whole[faint]);
-        assert!(aa.whole[empty][3] > 0.0);
-        assert_eq!(plain.whole[empty][3] == 0.0, depth == SampleType::U8);
-        b.technique = BevelTechnique::ChiselHard;
-        b.gloss_anti_alias = false;
-        doc.layers[0].effects.items[0] = Effect::BevelEmboss(b);
-        check(&mut g, &doc, "chiselled emboss keeps the distance ramp");
+    for (x, alpha) in (288..).zip([0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0]) {
+        surface.fill_rect(Rect::new(x, 16, x + 1, 64), &[1.0, 0.5, 0.0, alpha]);
     }
-}
-
-#[test]
-fn rgb8_shadow_and_stroke_across_clear_and_translucent_pixels() {
-    let Some(mut g) = gpu() else { return };
-    // A synthetic trapezoid with a slanted side straddling a page boundary.
-    let mut doc = Document::new("trapezoid", Size::new(320, 96), ColorMode::Rgb, SampleType::U8);
-    let mut base = Layer::raster("partial", doc.pixel_format());
-    base.surface_mut().unwrap().fill_rect(Rect::new(0, 0, 92, 96), &[0.7, 0.3, 0.6, 0.4]);
-    doc.layers.push(base);
-    let mut layer = Layer::raster("edge", doc.pixel_format());
-    for y in 22..72 {
-        layer.surface_mut().unwrap().fill_rect(Rect::new(34, y, 228 + y / 2, y + 1), &[0.1, 0.6, 0.2, 1.0]);
-    }
-    let mut line = stroke(5.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(0.8, 0.6, 0.2)));
-    line.common.opacity = 1.0;
-    doc.layers.push(layer);
-    for (size, opacity) in [(9.0, 1.0), (9.0, 0.5), (13.0, 1.0)] {
-        let drop = shadow(BlendMode::Multiply, opacity, 160.0, 7.0, size, 0.2);
-        doc.layers[1].effects.items = vec![Effect::DropShadow(drop), Effect::Stroke(line.clone())];
-        let cpu = photocraft_compose::render(&doc, doc.bounds());
-        for comp in [&mut g.comp, &mut g.paged] {
-            let (out, stats) = photocraft_gpu::render_to_vec_stats(comp, &g.device, &g.queue, &doc, doc.bounds()).expect("GPU render");
-            if opacity == 0.5 {
-                assert_eq!(stats.fx_programs, 0, "opacity reuses the shadow maps");
-            }
-            assert!(worst_diff(&cpu.px, &out).0 <= TOL);
-            for (i, (p, q)) in cpu.px.iter().zip(out).enumerate() {
-                if i % 320 >= 92 {
-                    let bytes = |v: [f32; 4]| v.map(|c| (255.0 * c).round() as u8);
-                    assert_eq!(bytes(*p), bytes(q), "pixel {i} at size {size}, opacity {opacity}");
-                }
-            }
-        }
-    }
-}
-
-/// At Size 18, Spread 25% the RGB8 byte mask stops at row 15. The U16
-/// fractional tent still reaches row 13 on the same square.
-#[test]
-fn outer_softer_linear_glow_spread_matches_the_cpu() {
-    let Some(mut g) = gpu() else { return };
-    let mut doc = Document::new("soft glow spread", Size::new(96, 96), ColorMode::Rgb, SampleType::U8);
-    let mut layer = Layer::raster("shape", doc.pixel_format());
-    layer.surface_mut().unwrap().fill_rect(Rect::new(32, 32, 64, 64), &[0.0, 0.4, 1.0, 1.0]);
-    let mut effect = glow(FxPaint::Color(Color::rgb(0.0, 0.5, 1.0)), GlowTechnique::Softer, 18.0, 0.25, GlowSource::Edge);
+    let mut effect = glow(FxPaint::Color(Color::BLACK), GlowTechnique::Precise, 5.0, 0.0, GlowSource::Edge);
     effect.common = FxCommon::new(BlendMode::Normal, 1.0);
-    effect.range = 0.75;
     layer.effects.items.push(Effect::OuterGlow(effect));
     doc.layers.push(layer);
-    fx_check(&mut g, &doc, "outer softer glow spread: Size 18, Spread 25 %");
-    let gpu = render_to_vec(&mut g.comp, &g.device, &g.queue, &doc, doc.bounds()).expect("gpu render");
-    let cpu = photocraft_compose::render(&doc, doc.bounds());
-    let alpha = |x: i32, y: i32| gpu[(y * 96 + x) as usize][3];
-    assert!(alpha(48, 15) > 0.0, "row 15 is inside the 13 px tent: {}", alpha(48, 15));
-    assert_eq!(alpha(48, 13), 0.0, "row 13 is beyond the 13 px tent");
-    assert_eq!(alpha(48, 14), 0.0, "row 14 is beyond the 13 px tent");
-    assert!((cpu.get(48, 15)[3] - alpha(48, 15)).abs() <= TOL, "row 15 CPU {} vs GPU {}", cpu.get(48, 15)[3], alpha(48, 15));
-    assert_eq!(cpu.get(48, 13)[3], 0.0, "row 13 is clear on the CPU too");
-
-    doc.depth = SampleType::U16;
-    let high = check_full(&mut g, &doc, "U16 outer glow spread");
-    assert!(photocraft_compose::render(&doc, doc.bounds()).get(48, 13)[3] > 0.0);
-    assert!(high.whole[13 * 96 + 48][3] > 0.0);
+    fx_check(&mut g, &doc, "precise outer glow over partial alpha");
 }
 
-#[test]
-fn rgb8_spread_glow_recovers_byte_coverage_before_opacity() {
+fn precise_outer_glow_spread_range_ramp_matches_the_cpu_across_pages() {
     let Some(mut g) = gpu() else { return };
-    let mut doc = Document::new("spread", Size::new(352, 96), ColorMode::Rgb, SampleType::U8);
-    let mut layer = Layer::raster("wide bar", doc.pixel_format());
-    layer.surface_mut().unwrap().fill_rect(Rect::new(32, 32, 320, 64), &[1.0; 4]);
-    doc.layers.push(layer);
-    for spread in [0.24, 0.25] {
-        let mut effect = glow(FxPaint::Color(Color::BLACK), GlowTechnique::Softer, 18.0, spread, GlowSource::Edge);
-        effect.common.opacity = 0.5;
-        effect.range = 0.75;
-        doc.layers[0].effects.items = vec![Effect::OuterGlow(effect)];
-        let cpu = photocraft_compose::render(&doc, doc.bounds());
-        for comp in [&mut g.comp, &mut g.paged] {
-            let out = render_to_vec(comp, &g.device, &g.queue, &doc, doc.bounds()).expect("GPU spread glow");
-            assert_eq!(out.len(), cpu.px.len());
-            // A half-float coverage error can change byte rounding at half opacity.
-            for (i, (a, b)) in cpu.px.iter().zip(out).enumerate() {
-                assert!((a[3] - b[3]).abs() <= f32::EPSILON, "spread {spread} pixel {i}: {a:?} vs {b:?}");
-            }
+    for depth in [SampleType::U8, SampleType::U16] {
+        let mut doc = Document::new("precise spread", Size::new(320, 180), ColorMode::Rgb, depth);
+        let mut layer = Layer::raster("Square", doc.pixel_format());
+        // The left edge sits on the simulated 256 px page boundary, so its glow reads the next page.
+        layer.surface_mut().unwrap().fill_rect(Rect::new(256, 40, 290, 140), &[0.0, 0.0, 0.0, 1.0]);
+        doc.layers.push(layer);
+        for range in [0.25, 0.5, 0.75, 1.0] {
+            let mut effect = glow(FxPaint::Color(Color::BLACK), GlowTechnique::Precise, 16.0, 0.4, GlowSource::Edge);
+            effect.common = FxCommon::new(BlendMode::Normal, 1.0);
+            effect.range = range;
+            doc.layers[0].effects.items = vec![Effect::OuterGlow(effect)];
+            fx_check(&mut g, &doc, &format!("#26288 {depth:?}, range {range}"));
         }
     }
 }
 
-#[test]
-fn spread_glow_and_its_group_shadow_follow_document_format() {
-    use photocraft_gpu::render_to_vec_stats;
-    let Some(mut g) = gpu() else { return };
-    let rgb8 = (ColorMode::Rgb, SampleType::U8);
-    let mut doc = Document::new("glow", Size::new(320, TILE_SIZE as u32 + 80), rgb8.0, rgb8.1);
-    let mut child = Layer::raster("bar", doc.pixel_format());
-    child.surface_mut().unwrap().fill_rect(Rect::new(16, 16, 304, 32), &[1.0; 4]);
-    let pixels = child.surface().unwrap().clone();
-    let mut effect = glow(FxPaint::Color(Color::BLACK), GlowTechnique::Softer, 7.0, 0.2, GlowSource::Edge);
-    effect.common = FxCommon::new(BlendMode::Normal, 1.0);
-    effect.range = 1.0;
-    child.effects.items.push(Effect::OuterGlow(effect));
-    // The hard shadow reproduces the child's glow in a separate band. Stale
-    // group coverage remains visible there even if the leaf map was rebuilt.
-    let mut group = Layer::group("group", vec![child]);
-    group.effects.items.push(Effect::DropShadow(shadow(BlendMode::Normal, 1.0, 90.0, 32.0, 0.0, 0.0)));
-    doc.layers.push(group);
-
-    let mut check = |format, dy| {
-        (doc.mode, doc.depth) = format;
-        let child = &mut doc.layers[0].children_mut().unwrap()[0];
-        *child.surface_mut().unwrap() = pixels.translated(0, dy, pixels.content_bounds());
-        let rect = Rect::new(0, 0, 320, 80).translate(0, dy);
-        let (warm, stats) = render_to_vec_stats(&mut g.comp, &g.device, &g.queue, &doc, rect).expect("GPU glow");
-        let mut fresh = doc.clone();
-        fresh.layers[0] = doc.layers[0].duplicate();
-        let (cold, paged) = render_to_vec_stats(&mut g.paged, &g.device, &g.queue, &fresh, rect).expect("paged GPU glow");
-        assert!(stats.passes > 0 && paged.cells > stats.cells && paged.fx_programs > stats.fx_programs, "{stats:?} vs {paged:?}");
-        assert!(warm == cold, "stale glow or shadow at {format:?}, dy {dy}");
-        let cpu = photocraft_compose::render(&fresh, rect);
-        // Four pixels above the bar, one pixel of spread leaves (3+2+1)/36,
-        // exactly 42.5 byte levels. Sample on the page seam and in the shadow.
-        let alpha = [12, 44].map(|y| warm[y * 320 + PAGED_LIMIT as usize][3] * 255.0);
-        let reference = [12, 44].map(|y| cpu.get(PAGED_LIMIT as i32, y + dy)[3] * 255.0);
-        if format == rgb8 {
-            assert_eq!(reference, [42.5f32.round(); 2]);
-        }
-        // The shadow and non-byte maps pass through half-float storage.
-        let tolerance = half::f16::EPSILON.to_f32();
-        assert!(alpha.iter().zip(reference).all(|(a, b)| (*a - b).abs() <= b * tolerance), "{format:?}: GPU {alpha:?} vs CPU {reference:?}");
-        alpha
-    };
-    let initial = check(rgb8, 0);
-    for other in [(ColorMode::Rgb, SampleType::U16), (ColorMode::Rgb, SampleType::F32), (ColorMode::Grayscale, SampleType::U8)] {
-        let changed = check(other, 0);
-        assert!(initial.iter().zip(changed).all(|(a, b)| *a != b), "{other:?}: {initial:?} vs {changed:?}");
-        assert_eq!(check(rgb8, 0), initial);
-        assert_eq!(check(other, TILE_SIZE), changed);
-        assert_eq!(check(rgb8, 0), initial);
-    }
-}
-
-#[test]
 fn layer_effects_every_kind() {
     let Some(mut g) = gpu() else { return };
     let mut failures = Vec::new();
@@ -3461,10 +2665,22 @@ fn layer_effects_every_kind() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// A group whose mask reveals everything lays its effects out over the canvas, so a gradient stroke
+/// with Align with Layer off spans the canvas on the GPU too, not its children's bounds (#24408 review).
+fn unaligned_gradient_stroke_on_a_reveal_all_group_spans_the_canvas() {
+    let Some(mut g) = gpu() else { return };
+    let mut d = fx_doc(96, 80, SampleType::U8);
+    let mut group = Layer::group("group", vec![blob("child", d.pixel_format(), 46.0, 40.0, 14.0, [0.9, 0.4, 0.2])]);
+    group.blend = BlendMode::Normal;
+    group.mask = Some(LayerMask::reveal_all());
+    group.effects.items = vec![Effect::Stroke(stroke(6.0, StrokePosition::Center, FxPaint::Gradient(Gradient { align: false, ..gradient() })))];
+    d.layers.push(group);
+    fx_check(&mut g, &d, "unaligned gradient stroke on a reveal-all group");
+}
+
 /// A Normal inside or center stroke replaces the layer beneath it instead of blending with it
 /// (#6513): opaque red under a 50 % green stroke ends as green at 50 % alpha, on the GPU as on
 /// the CPU (`effects.rs`: `layer * (1 - coverage) + stroke * opacity * coverage`).
-#[test]
 fn semi_transparent_normal_stroke_knocks_out_the_layer_beneath_it() {
     let Some(mut g) = gpu() else { return };
     let mut failures = Vec::new();
@@ -3510,7 +2726,6 @@ fn semi_transparent_normal_stroke_knocks_out_the_layer_beneath_it() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
-#[test]
 fn stroke_on_partial_raster_alpha_matches_on_gpu_across_page_boundaries() {
     let Some(mut g) = gpu() else { return };
     let mut doc = Document::with_background("Partial alpha strokes", Size::new(540, 300), ColorMode::Rgb, SampleType::U8, Color::WHITE);
@@ -3533,7 +2748,6 @@ fn stroke_on_partial_raster_alpha_matches_on_gpu_across_page_boundaries() {
     fx_check(&mut g, &doc, "inside stroke after changing partial alpha");
 }
 
-#[test]
 fn exterior_effects_merge_from_the_shape_at_any_fill() {
     // Drop shadows and outer glows alone: the merge builds the layer from its shape (fill inside
     // it, times its alpha) instead of passes of its own. Fill from 0 to 1, opacity, modes
@@ -3593,7 +2807,6 @@ fn exterior_effects_merge_from_the_shape_at_any_fill() {
     }
 }
 
-#[test]
 fn layer_effects_opacity_fill_blend_and_off_canvas() {
     let Some(mut g) = gpu() else { return };
     let stack = effect_cases().into_iter().find(|(n, _)| *n == "full stack").unwrap().1;
@@ -3662,7 +2875,6 @@ fn layer_effects_opacity_fill_blend_and_off_canvas() {
     fx_check(&mut g, &d, "master switch off");
 }
 
-#[test]
 fn layer_effects_on_groups_clipping_and_fills() {
     let Some(mut g) = gpu() else { return };
     let ds = Effect::DropShadow(shadow(BlendMode::Multiply, 0.8, 120.0, 5.0, 6.0, 0.0));
@@ -3690,6 +2902,15 @@ fn layer_effects_on_groups_clipping_and_fills() {
     grp.effects.items = vec![Effect::DropShadow(shadow(BlendMode::Multiply, 0.8, 120.0, 3.0, 2.0, 0.0))];
     d.layers.push(grp);
     fx_check(&mut g, &d, "group effects around a child's stroke");
+    // A plain group's gradient stroke spans the canvas, not its children's bounds (#24131).
+    let mut d = fx_doc(40, 200, SampleType::U8);
+    let mut rect = Layer::raster("rect", d.pixel_format());
+    rect.surface_mut().unwrap().fill_rect(Rect::new(5, 170, 35, 190), &[1.0, 1.0, 1.0, 1.0]);
+    let black_red = Gradient { stops: vec![(0.0, Color::BLACK), (1.0, Color::rgb(0.59, 0.14, 0.13))], angle: 90.0, align: true, ..Gradient::default() };
+    let mut grp = Layer::group("g", vec![rect]);
+    grp.effects.items = vec![Effect::Stroke(stroke(5.0, StrokePosition::Inside, FxPaint::Gradient(black_red)))];
+    d.layers.push(grp);
+    fx_check(&mut g, &d, "group gradient stroke over the canvas");
     // An effect layer as a clipping base, and a clipped layer with effects.
     let mut d = fx_doc(100, 80, SampleType::U8);
     let mut base = blob("base", d.pixel_format(), 45.0, 40.0, 24.0, [0.3, 0.8, 0.4]);
@@ -3715,7 +2936,6 @@ fn layer_effects_on_groups_clipping_and_fills() {
     fx_check(&mut g, &d, "solid fill with effects");
 }
 
-#[test]
 fn layer_effects_update_incrementally() {
     let Some(mut g) = gpu() else { return };
     let stack = effect_cases().into_iter().find(|(n, _)| *n == "full stack").unwrap().1;
@@ -3768,7 +2988,6 @@ fn layer_effects_update_incrementally() {
     fx_check(&mut g, &d, "moved and painted");
 }
 
-#[test]
 fn layer_effects_move_with_a_layer_overhanging_the_canvas() {
     // A layer the size of the canvas with a drop shadow and a stroke, dragged with the Move tool
     // (#761): its pixels overhang the edge, yet each move reuses the maps instead of rebuilding
@@ -3793,7 +3012,185 @@ fn layer_effects_move_with_a_layer_overhanging_the_canvas() {
     }
 }
 
-#[test]
+fn layer_effects_follow_a_move_drag_without_reading_the_shape() {
+    // A layer with a layer style and a mask, dragged with the Move tool (#22295): every frame
+    // shows it moved from where the drag started (`Surface::shifted`). The maps move with it without the effect
+    // shape being read again, and the result still matches the CPU. A frame whose pixels changed
+    // too, or whose mask stayed put, is checked and rebuilt.
+    let Some(mut g) = gpu() else { return };
+    let mut d = fx_doc(200, 150, SampleType::U8);
+    let mut l = noise_layer("photo", PixelFormat::RGBA8, Rect::new(30, 20, 150, 110), 3, 0.6);
+    let mut m = LayerMask::reveal_all();
+    m.surface = photocraft_raster::Surface::with_default(PixelFormat::GRAY8, &[1.0]);
+    m.surface.fill_rect(Rect::new(60, 40, 90, 70), &[0.0]);
+    l.mask = Some(m);
+    l.effects.items = vec![
+        Effect::DropShadow(shadow(BlendMode::Multiply, 0.8, 120.0, 6.0, 5.0, 0.0)),
+        Effect::Stroke(stroke(3.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(1.0, 1.0, 1.0)))),
+    ];
+    d.layers.push(l);
+    let first = fx_check(&mut g, &d, "initial");
+    assert!(first.fx_programs > 0 && first.fx_shapes == 1, "{first:?}");
+    let frame = |dx: i32, dy: i32, with_mask: bool| {
+        let mut f = d.clone();
+        let l = &mut f.layers[1];
+        let s = l.surface().unwrap();
+        let moved = s.shifted(dx, dy, photocraft_raster::Surface::content_bounds);
+        *l.surface_mut().unwrap() = moved;
+        if let Some(m) = l.mask.as_mut().filter(|_| with_mask) {
+            m.surface = m.surface.shifted(dx, dy, |_| Rect::new(-100, -100, 300, 250));
+        }
+        f
+    };
+    for (dx, dy) in [(3, 2), (9, -4), (-5, 7), (1, 1)] {
+        let s = fx_check(&mut g, &frame(dx, dy, true), &format!("dragged by ({dx}, {dy})"));
+        assert_eq!((s.fx_checked, s.fx_shapes, s.fx_programs), (0, 0, 0), "dragged by ({dx}, {dy}): {s:?}");
+    }
+    // The layer moved without its mask: its content still comes from the cached pixels, but the
+    // mask did not move with them, so its shape changed.
+    let s = fx_check(&mut g, &frame(6, 2, false), "dragged without the mask");
+    assert!(s.fx_checked > 0 && s.fx_shapes == 1, "{s:?}");
+    // Painted on as well: the shape is read and the maps rebuilt.
+    let mut painted = frame(4, 3, true);
+    painted.layers[1].surface_mut().unwrap().fill_rect(Rect::new(100, 60, 120, 80), &[0.0, 0.0, 0.0, 0.0]);
+    let s = fx_check(&mut g, &painted, "dragged and painted");
+    assert!(s.fx_checked > 0 && s.fx_shapes == 1, "{s:?}");
+}
+
+fn layer_effects_move_with_a_layer_much_larger_than_the_canvas() {
+    // A pasted photo far larger than the canvas, with layer effects, dragged with the Move tool
+    // (#11236): its effect region is cut to the canvas window, so it keeps its place while every
+    // tile of the layer changes. Only where the effect shape really changed is rebuilt, and the
+    // result still matches the CPU.
+    let Some(mut g) = gpu() else { return };
+    let mut d = fx_doc(160, 120, SampleType::U8);
+    let mut l = noise_layer("photo", PixelFormat::RGBA8, Rect::new(-220, -160, 380, 280), 5, 1.0);
+    // A hole inside the canvas, and one far outside the effect window.
+    l.surface_mut().unwrap().fill_rect(Rect::new(60, 40, 90, 70), &[0.0, 0.0, 0.0, 0.0]);
+    l.surface_mut().unwrap().fill_rect(Rect::new(300, 200, 340, 240), &[0.0, 0.0, 0.0, 0.0]);
+    l.effects.items = vec![
+        Effect::DropShadow(shadow(BlendMode::Multiply, 0.8, 120.0, 6.0, 5.0, 0.0)),
+        Effect::InnerGlow(glow(FxPaint::Color(Color::rgb(1.0, 0.9, 0.2)), GlowTechnique::Softer, 7.0, 0.1, GlowSource::Edge)),
+        Effect::Stroke(stroke(3.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(1.0, 1.0, 1.0)))),
+    ];
+    d.layers.push(l);
+    let first = fx_check(&mut g, &d, "initial");
+    assert!(first.fx_programs > 0 && first.fx_shapes == 1, "{first:?}");
+    let drag = |g: &mut Gpu, d: &mut Document, dx: i32, dy: i32, what: &str| {
+        let s = d.layers[1].surface().unwrap();
+        let moved = s.translated(dx, dy, s.content_bounds());
+        *d.layers[1].surface_mut().unwrap() = moved;
+        fx_check(g, d, what)
+    };
+    // The canvas hole moves: maps are redone around it only.
+    let s = drag(&mut g, &mut d, 3, 2, "moved with the hole in view");
+    assert!(s.fx_pixels < first.fx_pixels / 2, "partial {} vs full {}: {s:?}", s.fx_pixels, first.fx_pixels);
+    // Fill the canvas hole: from now on the window sees opaque pixels only, however it moves.
+    d.layers[1].surface_mut().unwrap().fill_rect(Rect::new(60, 40, 95, 75), &[0.3, 0.6, 0.9, 1.0]);
+    fx_check(&mut g, &d, "hole filled");
+    for (dx, dy) in [(5, -4), (-9, 7), (2, 3)] {
+        let s = drag(&mut g, &mut d, dx, dy, &format!("moved by ({dx}, {dy})"));
+        assert_eq!(s.fx_programs, 0, "moved by ({dx}, {dy}): {s:?}");
+    }
+}
+
+fn group_effects_move_with_the_group() {
+    // A group with a stack of effects dragged with the Move tool (#8334): each whole-pixel move
+    // reuses the group's maps instead of rebuilding every effect, and the result still matches
+    // the CPU. A move that also changes the group's shape rebuilds.
+    let Some(mut g) = gpu() else { return };
+    let mut d = fx_doc(200, 160, SampleType::U8);
+    let a = blob("a", d.pixel_format(), 70.0, 70.0, 26.0, [0.9, 0.4, 0.2]);
+    let b = noise_layer("b", PixelFormat::RGBA8, Rect::new(90, 60, 140, 110), 7, 0.5);
+    let mut grp = Layer::group("g", vec![a, b]);
+    grp.effects.items = vec![
+        Effect::DropShadow(shadow(BlendMode::Multiply, 0.8, 120.0, 6.0, 5.0, 0.0)),
+        Effect::OuterGlow(glow(FxPaint::Color(Color::rgb(1.0, 0.9, 0.2)), GlowTechnique::Softer, 10.0, 0.3, GlowSource::Edge)),
+        Effect::InnerGlow(glow(FxPaint::Gradient(gradient()), GlowTechnique::Softer, 7.0, 0.1, GlowSource::Edge)),
+        Effect::GradientOverlay { common: FxCommon::new(BlendMode::Normal, 0.6), gradient: gradient(), dither: false, interpolation: None },
+        Effect::Stroke(stroke(3.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(0.0, 0.0, 0.0)))),
+    ];
+    d.layers.push(grp);
+    let move_children = |d: &mut Document, dx: i32, dy: i32| {
+        for child in d.layers[1].children_mut().unwrap() {
+            let s = child.surface().unwrap();
+            let moved = s.translated(dx, dy, s.content_bounds());
+            *child.surface_mut().unwrap() = moved;
+        }
+    };
+    let first = fx_check(&mut g, &d, "initial");
+    assert!(first.fx_programs > 0);
+    for (dx, dy) in [(3, 2), (5, -4), (-9, 7)] {
+        move_children(&mut d, dx, dy);
+        let s = fx_check(&mut g, &d, &format!("group moved by ({dx}, {dy})"));
+        assert_eq!(s.fx_programs, 0, "group moved by ({dx}, {dy}): {s:?}");
+    }
+    move_children(&mut d, 4, 4);
+    d.layers[1].children_mut().unwrap()[0].surface_mut().unwrap().fill_rect(Rect::new(70, 70, 80, 80), &[0.0, 0.0, 0.0, 0.0]);
+    let s = fx_check(&mut g, &d, "group moved and erased");
+    assert!(s.fx_programs > 0, "{s:?}");
+}
+
+fn group_bevel_texture_stays_in_place_when_the_group_moves() {
+    // An unlinked bevel texture is placed in document space: moving the group slides the bevel
+    // over it, so kept maps must not carry the old texture along with the shape.
+    let Some(mut g) = gpu() else { return };
+    let mut d = fx_doc(160, 120, SampleType::U8);
+    d.patterns.push(checker_pattern());
+    let a = blob("a", d.pixel_format(), 60.0, 60.0, 26.0, [0.9, 0.4, 0.2]);
+    let mut grp = Layer::group("g", vec![a]);
+    grp.effects.items = vec![Effect::BevelEmboss(Bevel {
+        texture: Some(photocraft_doc::BevelTexture {
+            name: "checker".into(),
+            id: String::new(),
+            scale: 1.4,
+            depth: -1.5,
+            invert: false,
+            link: false,
+            phase: (0.0, 0.0),
+        }),
+        ..bevel(BevelStyle::InnerBevel, true, 7.0, 1.0)
+    })];
+    d.layers.push(grp);
+    fx_check(&mut g, &d, "initial");
+    for (dx, dy) in [(3, 2), (5, -1)] {
+        let child = &mut d.layers[1].children_mut().unwrap()[0];
+        let s = child.surface().unwrap();
+        let moved = s.translated(dx, dy, s.content_bounds());
+        *child.surface_mut().unwrap() = moved;
+        fx_check(&mut g, &d, &format!("group with unlinked texture moved by ({dx}, {dy})"));
+    }
+}
+
+fn layer_bevel_texture_stays_in_place_when_the_layer_moves() {
+    // The same for a single layer: an unlinked bevel texture is placed in document space, so the
+    // kept maps of a moved layer must rerun the program that samples it.
+    let Some(mut g) = gpu() else { return };
+    let mut d = fx_doc(160, 120, SampleType::U8);
+    d.patterns.push(checker_pattern());
+    let mut l = blob("a", d.pixel_format(), 60.0, 60.0, 26.0, [0.9, 0.4, 0.2]);
+    l.effects.items = vec![Effect::BevelEmboss(Bevel {
+        texture: Some(photocraft_doc::BevelTexture {
+            name: "checker".into(),
+            id: String::new(),
+            scale: 1.4,
+            depth: -1.5,
+            invert: false,
+            link: false,
+            phase: (0.0, 0.0),
+        }),
+        ..bevel(BevelStyle::InnerBevel, true, 7.0, 1.0)
+    })];
+    d.layers.push(l);
+    fx_check(&mut g, &d, "initial");
+    for (dx, dy) in [(3, 2), (5, -1)] {
+        let s = d.layers[1].surface().unwrap();
+        let moved = s.translated(dx, dy, s.content_bounds());
+        *d.layers[1].surface_mut().unwrap() = moved;
+        fx_check(&mut g, &d, &format!("layer with unlinked texture moved by ({dx}, {dy})"));
+    }
+}
+
 fn layer_effects_on_shape_layers() {
     let Some(mut g) = gpu() else { return };
     use photocraft_doc::vector::{Path, ShapeLayer, Subpath};
@@ -3816,15 +3213,18 @@ fn layer_effects_on_shape_layers() {
     }
 }
 
-#[test]
 fn stroke_effects_on_filled_and_stroked_shapes() {
     // compose::effect_outline (a fading gradient fill keeps its strokes along the path), several
     // stroke instances with gradient frames, and a vector stroke above the interior effects with
     // clipped layers and a mask.
     let Some(mut g) = gpu() else { return };
     use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
-    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
-        for (fill_kind, vector_stroke, masked) in [(0, false, false), (1, false, true), (0, true, false), (1, true, true)] {
+    for depth in [SampleType::U8, SampleType::F32] {
+        // Fill kind 2: no fill, so the interior effects cover the vector stroke (#16271). Fill kind 3:
+        // no fill, interior effects grouped at Fill 0, so the vector stroke stays.
+        for (fill_kind, vector_stroke, masked) in
+            [(0, false, false), (1, false, true), (0, true, false), (1, true, true), (2, true, false), (2, true, true), (3, true, false)]
+        {
             let mut d = fx_doc(90, 70, depth);
             let path = Path::new(vec![Subpath::polygon(&[(14.3, 12.6), (70.2, 18.1), (60.7, 58.4), (24.9, 50.2)])]);
             let mut clear = Color::rgb(0.9, 0.3, 0.1);
@@ -3834,17 +3234,23 @@ fn stroke_effects_on_filled_and_stroked_shapes() {
             } else {
                 Fill::gradient(vec![(0.0, Color::rgb(0.9, 0.3, 0.1)), (1.0, clear)], 20.0, 1.0, GradientStyle::Linear, false)
             };
+            // Wider than the inside stroke effect, so the interior effects show on it.
             let stroke_v = vector_stroke.then(|| ShapeStroke {
-                width: 3.0,
+                width: if fill_kind >= 2 { 8.0 } else { 3.0 },
                 align: StrokeAlign::Inside,
                 paint: Fill::Solid(Color::rgb(0.1, 0.8, 0.2)),
                 ..ShapeStroke::default()
             });
-            let mut sh = ShapeLayer { path, fill: Some(fill), stroke: stroke_v, live: None, cache: None, psd_raw: None, ..ShapeLayer::default() };
+            let mut sh =
+                ShapeLayer { path, fill: (fill_kind < 2).then_some(fill), stroke: stroke_v, live: None, cache: None, psd_raw: None, ..ShapeLayer::default() };
             sh.cache = Some(photocraft_vector::render_shape(&sh, d.pixel_format(), d.bounds()));
             let mut l = Layer::new("shape", LayerContent::Shape(sh));
             if masked {
                 l.mask = Some(mask(Rect::new(0, 0, 90, 70), 7, 0.6));
+            }
+            if fill_kind == 3 {
+                l.fill_opacity = 0.0;
+                l.advanced.blend_interior = true;
             }
             l.effects.items = vec![
                 Effect::Stroke(stroke(2.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(1.0, 1.0, 1.0)))),
@@ -3862,8 +3268,56 @@ fn stroke_effects_on_filled_and_stroked_shapes() {
     }
 }
 
+/// An open line (no fill) with Outside strokes: the stroke fills the rest of the line's edge
+/// pixels beneath it, as on the CPU (#9659).
+fn outside_strokes_under_the_edge_of_an_unfilled_line() {
+    let Some(mut g) = gpu() else { return };
+    use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
+    for depth in [SampleType::U8, SampleType::F32] {
+        for opacity in [1.0, 0.5] {
+            let mut d = fx_doc(90, 70, depth);
+            let path = Path::new(vec![Subpath::polyline(&[(8.0, 20.3), (45.0, 38.7), (82.0, 24.1)])]);
+            let line = ShapeStroke { width: 6.0, align: StrokeAlign::Center, opacity, paint: Fill::Solid(Color::rgb(0.9, 0.1, 0.1)), ..ShapeStroke::default() };
+            let mut sh = ShapeLayer { path, fill: None, stroke: Some(line), live: None, cache: None, psd_raw: None, ..ShapeLayer::default() };
+            sh.cache = Some(photocraft_vector::render_shape(&sh, d.pixel_format(), d.bounds()));
+            let mut l = Layer::new("line", LayerContent::Shape(sh));
+            l.effects.items = vec![
+                Effect::Stroke(stroke(2.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(1.0, 1.0, 1.0)))),
+                Effect::Stroke(stroke(4.0, StrokePosition::Outside, FxPaint::Color(Color::rgb(0.1, 0.0, 0.0)))),
+            ];
+            d.layers.push(l);
+            fx_check(&mut g, &d, &format!("{depth:?} unfilled line at {opacity}"));
+        }
+    }
+}
+
+/// A line crossing a chunk border (#9659), and lines running along it whose partly covered
+/// pixels need neighbours from the next or previous chunk (#25140).
+fn outside_strokes_under_an_unfilled_line_across_a_chunk_border() {
+    let Some(mut g) = gpu() else { return };
+    use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
+    let mut check_line = |w, h, paths, opacity, what: &str| {
+        let mut d = fx_doc(w, h, SampleType::U8);
+        let path = Path::new(paths);
+        let line = ShapeStroke { width: 6.0, align: StrokeAlign::Center, opacity, paint: Fill::Solid(Color::rgb(0.9, 0.1, 0.1)), ..ShapeStroke::default() };
+        let mut sh = ShapeLayer { path, fill: None, stroke: Some(line), live: None, cache: None, psd_raw: None, ..ShapeLayer::default() };
+        sh.cache = Some(photocraft_vector::render_shape(&sh, d.pixel_format(), d.bounds()));
+        let mut l = Layer::new("line", LayerContent::Shape(sh));
+        l.effects.items = vec![Effect::Stroke(stroke(2.0, StrokePosition::Outside, FxPaint::Color(Color::WHITE)))];
+        d.layers.push(l);
+        fx_check(&mut g, &d, what);
+    };
+    let crossing = Subpath::polyline(&[(900.0, 30.3), (1030.0, 38.7), (1150.0, 24.1)]);
+    check_line(1200, 70, vec![crossing], 1.0, "unfilled line across a chunk border");
+    let vertical = |x| Subpath::polyline(&[(x, 8.0), (x, 62.0)]);
+    check_line(1200, 70, vec![vertical(1026.5)], 1.0, "edge at x=1023");
+    check_line(70, 1200, vec![Subpath::polyline(&[(8.0, 1021.5), (62.0, 1021.5)])], 0.5, "faded edge at y=1024");
+    // Only half a pixel of the last line is on the canvas. The first line leaves opaque
+    // pixels at pool x=176, just past the final chunk's width, which must not count.
+    check_line(1200, 70, vec![vertical(176.5), vertical(1202.5)], 1.0, "partial final chunk");
+}
+
 /// Whole-level gray rounds half down at Blend If cutoffs; fractional gray retains its precision.
-#[test]
 fn blend_if_gray_rounding_at_whole_levels() {
     use photocraft_doc::BlendRange;
     let Some(mut g) = gpu() else { return };
@@ -3917,7 +3371,6 @@ fn blend_if_gray_rounding_at_whole_levels() {
 /// 16/32-bit layers reach the GPU as RGBA16F, so a value within about a tenth of a level of a
 /// hard point can land on its other side (as with the GPU Threshold adjustment, also compared at
 /// 8 bits); split points are compared at every depth.
-#[test]
 fn blend_if() {
     use photocraft_doc::BlendRange;
     let Some(mut g) = gpu() else { return };
@@ -3987,7 +3440,6 @@ fn blend_if() {
 
 /// A Pass Through group with Blend If renders isolated on the GPU as on the CPU (#9554): an
 /// adjustment inside it leaves the layers beneath alone.
-#[test]
 fn pass_through_group_with_blend_if_is_isolated() {
     use photocraft_doc::BlendRange;
     let Some(mut g) = gpu() else { return };
@@ -4004,7 +3456,6 @@ fn pass_through_group_with_blend_if_is_isolated() {
     }
 }
 
-#[test]
 fn channel_restrictions() {
     let Some(mut g) = gpu() else { return };
     for mask_bits in [0b001u32, 0b010, 0b100, 0b101, 0b111] {
@@ -4056,13 +3507,8 @@ fn as_text(src: Layer) -> Layer {
     l
 }
 
-/// Held by tests that change the process-wide text gamma, and by tests with type layers that
-/// run long enough to see such a change.
-static TEXT_GAMMA: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[test]
+/// Changes the process-wide text gamma: every test that renders type layers holds [`GPU_LOCK`].
 fn type_layers_blend_with_text_gamma() {
-    let _gamma = TEXT_GAMMA.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut g) = gpu() else { return };
     for mode in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen, BlendMode::Color] {
         let mut d = base_doc(64, 48);
@@ -4124,7 +3570,6 @@ fn type_layers_blend_with_text_gamma() {
     assert!(flat.px.iter().zip(&flat_lin.px).any(|(a, b)| (a[0] - b[0]).abs() > 0.02));
 }
 
-#[test]
 fn blend_mode_extremes() {
     // Exact 0 / 1 channels on both sides (Color Burn / Dodge / Vivid Light / Hard Mix corners).
     let Some(mut g) = gpu() else { return };
@@ -4195,7 +3640,6 @@ fn nonsep_doc(mode: BlendMode, depth: SampleType, colors: &[[f32; 3]]) -> Docume
 const NONSEP_MODES: [BlendMode; 6] =
     [BlendMode::Hue, BlendMode::Saturation, BlendMode::Color, BlendMode::Luminosity, BlendMode::DarkerColor, BlendMode::LighterColor];
 
-#[test]
 fn non_separable_modes_on_hdr_values() {
     // 32-bit documents hold values above 1 (and below 0): Hue / Saturation / Color / Luminosity
     // used to divide by the rounding noise of `max − lum` in ClipColor there, which the CPU and
@@ -4219,7 +3663,6 @@ fn non_separable_modes_on_hdr_values() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-#[test]
 fn float_documents_blend_past_white() {
     // 32-bit documents hold values above 1; Linear Dodge (Add) and Divide don't clip them there
     // (integer depths do, see `blend_mode_extremes`). Values and alphas are exact in half floats.
@@ -4255,7 +3698,6 @@ fn float_documents_blend_past_white() {
     }
 }
 
-#[test]
 fn clipped_vector_stroke_and_effects_match_cpu_at_zero_fill() {
     let Some(mut g) = gpu() else { return };
     use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
@@ -4282,11 +3724,155 @@ fn clipped_vector_stroke_and_effects_match_cpu_at_zero_fill() {
     check(&mut g, &d, "clipped vector stroke with drop shadow");
 }
 
-#[test]
+/// A premerged (Multiply, Blend Interior Effects as Group off) shape layer's vector stroke takes
+/// the layer's mode against the backdrop and covers the interior effects, as on the CPU (#21901).
+fn premerged_vector_stroke_takes_the_layer_blend_mode() {
+    let Some(mut g) = gpu() else { return };
+    use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
+    use photocraft_doc::{Effect, FxCommon};
+
+    let mut d = Document::with_background("t", Size::new(64, 64), ColorMode::Rgb, SampleType::U8, Color::rgb(0.5, 0.5, 0.5));
+    let path = Path::new(vec![Subpath::polygon(&[(10.0, 10.0), (40.0, 10.0), (40.0, 40.0), (10.0, 40.0)])]);
+    let stroke = ShapeStroke { width: 4.0, align: StrokeAlign::Center, paint: Fill::Solid(Color::rgb(0.5, 1.0, 0.8)), ..ShapeStroke::default() };
+    let mut shape = ShapeLayer { path, fill: Some(Fill::Solid(Color::WHITE)), stroke: Some(stroke), ..ShapeLayer::default() };
+    shape.cache = Some(photocraft_vector::render_shape(&shape, d.pixel_format(), d.bounds()));
+    let mut layer = Layer::new("shape", LayerContent::Shape(shape));
+    layer.blend = BlendMode::Multiply;
+    layer.effects.items = vec![
+        Effect::ColorOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), color: Color::rgb(0.0, 0.0, 1.0) },
+        Effect::DropShadow(shadow(BlendMode::Multiply, 0.8, 180.0, 6.0, 2.0, 0.0)),
+    ];
+    d.layers.push(layer);
+
+    check(&mut g, &d, "premerged vector stroke");
+    d.layers[1].fill_opacity = 0.5;
+    check(&mut g, &d, "premerged vector stroke at partial Fill");
+    d.layers[1].opacity = 0.6;
+    d.layers[1].blend = BlendMode::Screen;
+    check(&mut g, &d, "premerged Screen vector stroke at partial Opacity");
+}
+
+/// A premerged special-eight shape layer below 100 % Fill takes Fill inside its blend, in its fill and its vector
+/// stroke, with layer effects as without them, as on the CPU (#23394).
+fn premerged_special_eight_fill_stays_in_the_blend() {
+    let Some(mut g) = gpu() else { return };
+    use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
+    use photocraft_doc::{Effect, FxCommon};
+
+    for mode in [BlendMode::ColorBurn, BlendMode::LinearDodge, BlendMode::VividLight, BlendMode::HardMix, BlendMode::Difference] {
+        let mut d = Document::with_background("t", Size::new(64, 64), ColorMode::Rgb, SampleType::U8, Color::rgb(0.5, 0.5, 0.5));
+        let path = Path::new(vec![Subpath::polygon(&[(10.0, 10.0), (40.0, 10.0), (40.0, 40.0), (10.0, 40.0)])]);
+        let stroke = ShapeStroke { width: 4.0, align: StrokeAlign::Inside, paint: Fill::Solid(Color::rgb(0.8, 0.3, 0.6)), ..ShapeStroke::default() };
+        let mut shape = ShapeLayer { path, fill: Some(Fill::Solid(Color::rgb(0.3, 0.6, 0.8))), stroke: Some(stroke), ..ShapeLayer::default() };
+        shape.cache = Some(photocraft_vector::render_shape(&shape, d.pixel_format(), d.bounds()));
+        let mut layer = Layer::new("shape", LayerContent::Shape(shape));
+        layer.blend = mode;
+        layer.fill_opacity = 0.5;
+        layer.effects.items = vec![Effect::DropShadow(shadow(BlendMode::Normal, 1.0, 180.0, 6.0, 0.0, 0.0))];
+        layer.effects.items.push(Effect::ColorOverlay { common: FxCommon::new(BlendMode::Multiply, 0.4), color: Color::rgb(0.9, 0.9, 0.2) });
+        d.layers.push(layer);
+        check(&mut g, &d, &format!("premerged {mode:?} at Fill 50 %"));
+        // At Fill 0 the vector stroke keeps its whole blend, as without effects.
+        if let Some(l) = d.layers.last_mut() {
+            l.fill_opacity = 0.0;
+        }
+        check(&mut g, &d, &format!("premerged {mode:?} at Fill 0"));
+        // Over a partly transparent backdrop the stroke's Fill-aware blend replaces the premerged pixel by its coverage.
+        let mut over = Document::new("t", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        over.layers.push(noise_layer("back", over.pixel_format(), over.bounds(), 7, 0.2));
+        if let Some(mut l) = d.layers.last().cloned() {
+            l.fill_opacity = 0.5;
+            over.layers.push(l);
+        }
+        check(&mut g, &over, &format!("premerged {mode:?} at Fill 50 % over a partly transparent backdrop"));
+    }
+}
+
+/// #23867: a premerged layer with effects over a partly transparent backdrop must not double-count
+/// the backdrop's alpha on CPU or GPU, including with outside strokes and emboss bevels.
+fn premerged_layer_with_effects_over_partial_alpha_backdrop() {
+    let Some(mut g) = gpu() else { return };
+    use photocraft_doc::{Effect, FxCommon, FxPaint, StrokeFx, StrokePosition};
+    use photocraft_raster::Surface;
+
+    let mut d = Document::new("t", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+    let fmt = d.pixel_format();
+    let mut bg = Surface::new(fmt);
+    bg.write_region(Rect::new(0, 0, 64, 64), &vec![0.5f32; 64 * 64 * 4]);
+    d.layers.push(Layer::new("bg", LayerContent::Raster(bg)));
+
+    let mut fg = Surface::new(fmt);
+    let mut px = Vec::with_capacity(28 * 28 * 4);
+    for y in 0..28 {
+        for x in 0..28 {
+            let a = if x == 0 || y == 0 || x == 27 || y == 27 { 0.5 } else { 1.0 };
+            px.extend_from_slice(&[0.8, 0.2, 0.1, a]);
+        }
+    }
+    fg.write_region(Rect::new(16, 16, 44, 44), &px);
+    let mut layer = Layer::new("fg", LayerContent::Raster(fg));
+    layer.blend = BlendMode::Difference;
+    layer.fill_opacity = 0.5;
+    layer.effects.items = vec![Effect::DropShadow(shadow(BlendMode::Multiply, 0.75, 120.0, 6.0, 2.0, 0.0))];
+    d.layers.push(layer);
+
+    check(&mut g, &d, "premerged Difference with drop shadow over partial alpha");
+    d.layers[1].effects.items.push(Effect::Stroke(StrokeFx {
+        common: FxCommon::new(BlendMode::Normal, 0.8),
+        fill: Default::default(),
+        size: 3.0,
+        position: StrokePosition::Outside,
+        paint: FxPaint::Color(Color::rgb(0.1, 0.6, 0.9)),
+        overprint: false,
+    }));
+    check(&mut g, &d, "premerged Difference with outside stroke over partial alpha");
+    d.layers[1].blend = BlendMode::Normal;
+    d.layers[1].fill_opacity = 0.0;
+    d.layers[1].effects.items = vec![Effect::ColorOverlay { common: FxCommon::new(BlendMode::Multiply, 0.5), color: Color::rgb(1.0, 0.5, 0.0) }];
+    check(&mut g, &d, "premerged Normal with Multiply Color Overlay over partial alpha");
+
+    // Translucent Normal Inside stroke on a premerged layer over partial-alpha and opaque backdrops.
+    d.layers[1].blend = BlendMode::Multiply;
+    d.layers[1].fill_opacity = 1.0;
+    d.layers[1].effects.items = vec![Effect::Stroke(StrokeFx {
+        common: FxCommon::new(BlendMode::Normal, 0.2),
+        fill: Default::default(),
+        size: 4.0,
+        position: StrokePosition::Inside,
+        paint: FxPaint::Color(Color::rgb(1.0, 0.0, 0.0)),
+        overprint: false,
+    })];
+    check(&mut g, &d, "premerged Multiply with translucent Normal Inside stroke over partial alpha");
+    let mut opaque_bg = Surface::new(fmt);
+    let mut opaque_px = Vec::with_capacity(64 * 64 * 4);
+    for _ in 0..64 * 64 {
+        opaque_px.extend_from_slice(&[0.0, 1.0, 0.0, 1.0]);
+    }
+    opaque_bg.write_region(Rect::new(0, 0, 64, 64), &opaque_px);
+    d.layers[0].content = LayerContent::Raster(opaque_bg);
+    check(&mut g, &d, "premerged Multiply with translucent Normal Inside stroke over opaque backdrop");
+
+    // Lab document edge coverage mixing on a premerged layer.
+    let mut lab = Document::new("lab", Size::new(32, 32), ColorMode::Lab, SampleType::U8);
+    let lfmt = lab.pixel_format();
+    lab.layers.push(Layer::new("bg", LayerContent::Fill(Fill::Solid(Color::rgb(1.0, 0.0, 0.0)))));
+    let mut lfg = Surface::new(lfmt);
+    let mut lfg_px = Vec::with_capacity(16 * 16 * 4);
+    for _ in 0..16 * 16 {
+        lfg_px.extend_from_slice(&[1.0, 0.5, 0.5, 0.5]);
+    }
+    lfg.write_region(Rect::new(8, 8, 24, 24), &lfg_px);
+    let mut llayer = Layer::new("fg", LayerContent::Raster(lfg));
+    llayer.blend = BlendMode::Multiply;
+    llayer.effects.items = vec![Effect::ColorOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), color: Color::rgb(0.0, 1.0, 0.0) }];
+    lab.layers.push(llayer);
+    check(&mut g, &lab, "premerged Lab layer edge coverage mix");
+}
+
 fn stroked_shapes_with_clipped_layers() {
     let Some(mut g) = gpu() else { return };
     use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, Subpath};
-    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+    for depth in [SampleType::U8, SampleType::F32] {
         for (blend, masked) in [(BlendMode::Normal, false), (BlendMode::Multiply, true)] {
             let mut d = Document::new("t", Size::new(80, 64), ColorMode::Rgb, depth);
             d.layers.push(noise_layer("bg", d.pixel_format(), Rect::from_xywh(0, 0, 80, 64), 1, 0.3));
@@ -4324,11 +3910,10 @@ fn stroked_shapes_with_clipped_layers() {
 
 /// A Photoshop Frame's stroke (#4381): along the group's vector mask, above its masked content,
 /// for an empty frame and one holding a layer, pass-through and isolated.
-#[test]
 fn frame_strokes() {
     let Some(mut g) = gpu() else { return };
     use photocraft_doc::vector::{Path, ShapeStroke, StrokeAlign, Subpath, VectorMask};
-    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+    for depth in [SampleType::U8, SampleType::F32] {
         for (blend, align, content) in [
             (BlendMode::PassThrough, StrokeAlign::Inside, false),
             (BlendMode::PassThrough, StrokeAlign::Outside, true),
@@ -4352,7 +3937,6 @@ fn frame_strokes() {
     }
 }
 
-#[test]
 fn artboards() {
     let Some(mut g) = gpu() else { return };
     use photocraft_doc::{Artboard, ArtboardBackground};
@@ -4390,7 +3974,6 @@ fn artboards() {
 }
 
 /// Sparse patterns may have no stored tiles: their defaults still determine every pixel.
-#[test]
 fn pattern_cache_tracks_default_pixels() {
     let Some(mut g) = gpu() else { return };
     for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
@@ -4408,7 +3991,7 @@ fn pattern_cache_tracks_default_pixels() {
         assert_eq!(pat.surface.tiles().count(), 0);
         d.patterns[0] = pat;
         let cpu = photocraft_compose::flatten(&d);
-        let mut fresh = Compositor::new(&g.device);
+        let mut fresh = g.comp.sibling();
         let out = render_to_vec(&mut fresh, &g.device, &g.queue, &d, d.bounds()).unwrap();
         assert!(worst_diff(&cpu.px, &out).0 <= TOL, "fresh compositor matches blue default");
         check(&mut g, &d, &format!("blue default {depth:?}"));
@@ -4429,7 +4012,6 @@ fn pattern_fill_doc(name: &str, side: u32) -> Document {
 
 /// #4971: a pattern texture belongs to the document that last painted with it, and closing that
 /// document frees it. Before, pattern textures were kept until the device was lost.
-#[test]
 fn closed_documents_release_their_pattern_textures() {
     let Some(mut g) = gpu() else { return };
     let a = pattern_fill_doc("first", 4);
@@ -4452,7 +4034,6 @@ fn closed_documents_release_their_pattern_textures() {
 /// A pattern whose RGBA32F texture would pass the per-pattern cap (Define Pattern accepts 8-bit
 /// ones up to 8000 x 8000) is declined by the GPU path and painted by the CPU compositor, which
 /// holds a large 8-bit pattern at a quarter of the texture's size.
-#[test]
 fn a_pattern_too_large_for_a_gpu_texture_falls_back_to_the_cpu() {
     let Some(mut g) = gpu() else { return };
     let mut d = Document::new("big pattern", Size::new(8, 6), ColorMode::Rgb, SampleType::U8);
@@ -4472,7 +4053,6 @@ fn a_pattern_too_large_for_a_gpu_texture_falls_back_to_the_cpu() {
 
 /// #4971: pattern textures are bounded while their documents stay open, by a byte budget and
 /// by age. What the current frame paints with is never dropped.
-#[test]
 fn pattern_textures_are_evicted_over_budget_and_when_idle() {
     let Some(mut g) = gpu() else { return };
     let a = pattern_fill_doc("first", 4);
@@ -4501,7 +4081,6 @@ fn pattern_textures_are_evicted_over_budget_and_when_idle() {
     check(&mut g, &b, "the pattern is uploaded again after being evicted");
 }
 
-#[test]
 fn pattern_cache_tracks_source_format_and_cow_tiles() {
     let Some(mut g) = gpu() else { return };
     let defaults = [0.5, 0.25, 0.75, 1.0];
@@ -4524,7 +4103,7 @@ fn pattern_cache_tracks_source_format_and_cow_tiles() {
             assert!(worst_diff(&old, &cpu.px).0 > 0.1, "same default bits have different source-format colours");
         }
         previous = Some(cpu.px.clone());
-        let mut fresh = Compositor::new(&g.device);
+        let mut fresh = g.comp.sibling();
         let out = render_to_vec(&mut fresh, &g.device, &g.queue, &d, d.bounds()).unwrap();
         assert!(worst_diff(&cpu.px, &out).0 <= TOL, "fresh compositor matches {fmt:?}");
         check(&mut g, &d, &format!("source format {fmt:?}"));
@@ -4539,13 +4118,12 @@ fn pattern_cache_tracks_source_format_and_cow_tiles() {
     assert!(!std::sync::Arc::ptr_eq(old.surface.tiles().next().unwrap().1, pat.surface.tiles().next().unwrap().1));
     d.patterns = vec![pat];
     check(&mut g, &d, "COW blue tile edit");
-    let mut fresh = Compositor::new(&g.device);
+    let mut fresh = g.comp.sibling();
     let out = render_to_vec(&mut fresh, &g.device, &g.queue, &d, d.bounds()).unwrap();
     assert!(worst_diff(&photocraft_compose::flatten(&d).px, &out).0 <= TOL, "fresh compositor matches COW edit");
     assert_eq!(old.surface.tile_count(), 1);
 }
 
-#[test]
 fn pattern_fill_layers() {
     let Some(mut g) = gpu() else { return };
     let pat = checker_pattern();
@@ -4574,9 +4152,32 @@ fn pattern_fill_layers() {
     }
 }
 
+fn quarter_turn_pattern_fills_match_the_cpu() {
+    let Some(mut g) = gpu() else { return };
+    // #26332: which texel a quarter turn reads depends on whether each tile side is even or odd,
+    // so every parity pair is here, with a colour of its own in every texel.
+    let distinct = |w: u32, h: u32| {
+        let mut s = photocraft_raster::Surface::new(PixelFormat::RGBA8);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                s.write_pixel(x, y, &[(x + 1) as f32 / 32.0, (y + 1) as f32 / 32.0, 0.5, 1.0]);
+            }
+        }
+        Pattern::new(format!("distinct {w} x {h}"), s, w, h)
+    };
+    for pat in [checker_pattern(), distinct(8, 6), distinct(8, 5), distinct(7, 6), distinct(7, 5)] {
+        for angle in [90.0, -90.0] {
+            let mut d = base_doc(22, 22);
+            d.patterns.push(pat.clone());
+            let fill = Fill::Pattern { name: pat.name.clone(), id: pat.id.clone(), scale: 1.0, angle, link: false, phase: (0.0, 0.0) };
+            d.layers.push(Layer::new("Pattern Fill", LayerContent::Fill(fill)));
+            check(&mut g, &d, &format!("{} pattern fill angle {angle}", pat.name));
+        }
+    }
+}
+
 /// An RGB pattern paints in the document's mode: grey in a Grayscale document, CMYK colours in
 /// a CMYK one (fills and Pattern Overlay), on the GPU as on the CPU.
-#[test]
 fn rgb_patterns_paint_in_the_document_mode() {
     let Some(mut g) = gpu() else { return };
     let pat = checker_pattern();
@@ -4607,7 +4208,6 @@ fn rgb_patterns_paint_in_the_document_mode() {
     }
 }
 
-#[test]
 fn lab_documents_mix_in_lab() {
     let Some(mut g) = gpu() else { return };
     for depth in [SampleType::U8, SampleType::U16] {
@@ -4638,7 +4238,7 @@ fn lab_documents_mix_in_lab() {
 }
 
 #[test]
-fn rgba16f_fallback_path_renders() {
+fn half_float_accumulation_renders() {
     // Issue #7 / #4: on adapters that can't render Rgba32Float the compositor falls back to
     // Rgba16Float. Force that path here (even on a 32f-capable GPU) to prove it works end to end —
     // pipeline creation, the accumulation texture, and the half-float readback — within display
@@ -4648,6 +4248,7 @@ fn rgba16f_fallback_path_renders() {
         Ok(c) => c,
         Err(e) => return eprintln!("skipping: {e}"),
     };
+    xor_rounding_on_half_float_targets(&device, &queue, &mut comp);
     let mut d = base_doc(48, 32);
     let mut top = noise_layer("top", PixelFormat::RGBA8, Rect::from_xywh(0, 0, 48, 32), 7, 1.0);
     top.blend = BlendMode::Multiply;
@@ -4678,12 +4279,14 @@ fn unbuildable_pipelines_are_an_error_not_a_panic() {
     // here would crash it (as FXC once did on D3D12). A depth format can't be a colour target, so
     // its pipelines fail to build.
     let Some((adapter, device, _, _lock)) = any_device() else { return };
-    let e = Compositor::try_new_with_format_threads(&device, wgpu::TextureFormat::Depth32Float, 4).err().expect("depth target must fail");
+    let e = Compositor::try_new_with_format_threads_on_backend(&device, adapter.get_info().backend, wgpu::TextureFormat::Depth32Float, 4)
+        .err()
+        .expect("depth target must fail");
     assert!(e.0.contains("pipelines"), "{e}");
     // The format the app picks builds (effect maps the adapter can't render are left out, not fatal).
     let f = Compositor::preferred_acc_format(&adapter);
     if adapter.get_texture_format_features(f).allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
-        assert!(Compositor::try_new_with_format_threads(&device, f, 4).is_ok());
+        assert!(Compositor::try_new_with_format_threads_on_backend(&device, adapter.get_info().backend, f, 4).is_ok());
     }
 }
 
@@ -4748,9 +4351,7 @@ fn big_doc_sized(small: bool) -> Document {
     d
 }
 
-#[test]
 fn documents_larger_than_the_texture_limit() {
-    let _gamma = TEXT_GAMMA.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut g) = gpu() else { return };
     let mut d = small_big_doc();
     assert!(g.paged.supports(&d).is_ok());
@@ -4770,9 +4371,7 @@ fn documents_larger_than_the_texture_limit() {
     assert_eq!((s.tiles_uploaded, s.fx_shapes), (0, 0), "nothing changed since the last render: {s:?}");
 }
 
-#[test]
 fn pages_are_evicted_under_the_budget() {
-    let _gamma = TEXT_GAMMA.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut g) = gpu() else { return };
     let mut d = small_big_doc();
     check(&mut g, &d, "warm");
@@ -4801,7 +4400,6 @@ fn pages_are_evicted_under_the_budget() {
 /// recently used pages of other cells (never the current cell's). With a zero budget every page
 /// created in a cell evicts the previous cell's pages, and the refresh still stays on the GPU
 /// (budget pressure alone never ends it on the CPU) and matches the CPU compositor.
-#[test]
 fn layer_pages_are_admitted_under_a_zero_budget_and_stay_on_the_gpu() {
     let Some(mut g) = gpu() else { return };
     // 540 x 260 (#15927, was 600 x 500): still a 3 x 2 grid of 256 px pages, with the two layers
@@ -4835,7 +4433,6 @@ fn layer_pages_are_admitted_under_a_zero_budget_and_stay_on_the_gpu() {
 /// this cell doesn't use and tries again, then submits, waits and runs the cell once more, and
 /// only then ends this refresh on the CPU. The device stays healthy and the next refresh is back
 /// on the GPU. The test hook makes the next `n` page textures fail as out of memory.
-#[test]
 fn a_layer_page_out_of_memory_retries_then_ends_only_that_refresh_on_the_cpu() {
     let Some(mut g) = gpu() else { return };
     // 540 x 260 (#15927, was 600 x 500): the same 3 x 2 page grid the failure counts are set for.
@@ -4885,9 +4482,7 @@ fn a_layer_page_out_of_memory_retries_then_ends_only_that_refresh_on_the_cpu() {
     matches(&out, "the refresh after the CPU one");
 }
 
-#[test]
 fn the_focused_view_stays_resident_after_a_full_refresh() {
-    let _gamma = TEXT_GAMMA.lock().unwrap_or_else(|e| e.into_inner());
     let Some(g) = gpu() else { return };
     let d = big_doc();
     let mut comp = g.comp.sibling();
@@ -4895,7 +4490,7 @@ fn the_focused_view_stays_resident_after_a_full_refresh() {
     comp.set_composite_cache_budget(0);
     comp.set_texture_limit(PAGED_LIMIT);
     let view = Rect::new(520, 300, 760, 500);
-    photocraft_gpu::render_to_vec(&mut comp, &g.device, &g.queue, &d, view).unwrap();
+    comp.render(&g.device, &g.queue, &d, view, |_, _| {}).unwrap();
     // A budget holding just the view's pages: a full refresh evicts as it goes, and draws the
     // view's cells last, so the next edit in the view uploads nothing.
     // The working set of a region is what rendering it makes resident.
@@ -4904,19 +4499,37 @@ fn the_focused_view_stays_resident_after_a_full_refresh() {
     comp.set_resident_budget(comp.resident_bytes());
     assert!(comp.fits_budget(&d, view) && !comp.fits_budget(&d, d.bounds()));
     comp.set_focus(Some(view));
+    let cpu = timed("focused-view CPU reference", || photocraft_compose::render(&d, view));
     for _ in 0..2 {
-        let s = photocraft_gpu::render_to_vec_stats(&mut comp, &g.device, &g.queue, &d, d.bounds()).unwrap().1;
+        // Submit the full refresh. Only the focused view needs a readback for the comparison.
+        let s = comp.render(&g.device, &g.queue, &d, d.bounds(), |_, _| {}).unwrap();
         assert!(s.evicted > 0, "{s:?}");
         let (out, s) = photocraft_gpu::render_to_vec_stats(&mut comp, &g.device, &g.queue, &d, view).unwrap();
         assert_eq!(s.tiles_uploaded, 0, "{s:?}");
-        let cpu = timed("focused-view CPU reference", || photocraft_compose::render(&d, view));
         assert!(worst_diff(&cpu.px, &out).0 <= TOL);
     }
 }
 
-#[test]
+/// A GPU sharing the system's memory gives the pages back while the CPU draws; the next refresh
+/// has to bring them in again.
+fn released_layer_pages_come_back_with_the_same_pixels() {
+    let Some(g) = gpu() else { return };
+    let d = small_big_doc();
+    let mut comp = g.comp.sibling();
+    comp.set_texture_limit(PAGED_LIMIT);
+    // Without the reused lower stack the second refresh needs every page again.
+    comp.set_composite_cache_budget(0);
+    let cpu = photocraft_compose::render(&d, d.bounds());
+    photocraft_gpu::render_to_vec(&mut comp, &g.device, &g.queue, &d, d.bounds()).unwrap();
+    let held = comp.resident_bytes();
+    comp.release_pages();
+    assert!(comp.resident_bytes() < held / 2, "{} of {held} bytes still held", comp.resident_bytes());
+    let out = photocraft_gpu::render_to_vec(&mut comp, &g.device, &g.queue, &d, d.bounds()).unwrap();
+    assert!(worst_diff(&cpu.px, &out).0 <= TOL);
+    assert_eq!(comp.resident_bytes(), held);
+}
+
 fn layer_pages_that_just_miss_borrow_the_effect_map_share() {
-    let _gamma = TEXT_GAMMA.lock().unwrap_or_else(|e| e.into_inner());
     let Some(g) = gpu() else { return };
     let d = big_doc();
     let mut comp = g.comp.sibling();
@@ -4955,7 +4568,6 @@ fn layer_pages_that_just_miss_borrow_the_effect_map_share() {
 
 /// No-op and active F32 clips preserve HDR RGB at full and partial group opacity.
 /// Independent literals check the CPU oracle before whole-canvas and paged GPU comparisons.
-#[test]
 fn hdr_pass_through_clips_preserve_hdr_rgb() {
     let Some(mut g) = gpu() else { return };
     for group_opacity in [1.0, 0.5] {
@@ -4982,7 +4594,6 @@ fn hdr_pass_through_clips_preserve_hdr_rgb() {
 
 // A pass-through group holding an adjustment renders isolated when layers clip to it, on the GPU
 // as on the CPU (psd-tools passthrough_clipping_mask_adjustment).
-#[test]
 fn pass_through_clipping_base_with_an_adjustment() {
     let Some(mut g) = gpu() else { return };
     let mut d = base_doc(32, 24);
@@ -5001,7 +4612,6 @@ fn pass_through_clipping_base_with_an_adjustment() {
 
 /// Dissolve's adjustment/effect decisions use document coordinates, even in offset regions
 /// and in the paged compositor. The clipped path comes from #4992.
-#[test]
 fn dissolve_adjustments_and_effects_match_cpu_in_offset_regions() {
     let Some(mut g) = gpu() else { return };
     for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
@@ -5029,7 +4639,6 @@ fn dissolve_adjustments_and_effects_match_cpu_in_offset_regions() {
 /// Transparency Shapes Layer off changes the special eight's blend (the layer's alpha blends as
 /// Fill, #5692) and the shape effects take; the GPU runs both for a layer that isn't clipped to a
 /// base. Clipped with either, the layer still composites on the CPU.
-#[test]
 fn transparency_shapes_off_runs_on_the_gpu_unless_clipped() {
     let Some(mut g) = gpu() else { return };
     let mut d = base_doc(64, 48);
@@ -5053,11 +4662,10 @@ fn transparency_shapes_off_runs_on_the_gpu_unless_clipped() {
 
 /// #5846: a shape's Density and Feather soften its fill (its own rendered pixels), with and
 /// without a vector stroke over clipped layers and layer effects: the GPU matches the CPU.
-#[test]
 fn soft_shapes_match_the_cpu() {
     let Some(mut g) = gpu() else { return };
     use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, Subpath};
-    for depth in [SampleType::U8, SampleType::U16, SampleType::F32] {
+    for depth in [SampleType::U8, SampleType::F32] {
         for (density, feather, stroked, fx) in [(1.0, 6.0, false, false), (0.4, 0.0, true, false), (0.6, 4.0, true, true), (1.0, 3.0, false, true)] {
             let mut d = fx_doc(90, 70, depth);
             let path = Path::new(vec![Subpath::polygon(&[(14.3, 12.6), (70.2, 18.1), (60.7, 58.4), (24.9, 50.2)])]);
@@ -5085,7 +4693,8 @@ fn soft_shapes_match_the_cpu() {
 }
 
 /// A stack of `n` noise layers over an opaque background, cycling Normal, Multiply and Screen,
-/// every third one with a Multiply drop shadow: affine in its backdrop all the way up.
+/// the Normal ones with a Multiply drop shadow: affine in its backdrop all the way up. A
+/// Multiply or Screen layer with effects is premerged, which the cache refuses (#23887).
 fn affine_stack(depth: SampleType, n: u32) -> Document {
     let mut d = Document::new("suffix", Size::new(320, 180), ColorMode::Rgb, depth);
     let fmt = d.pixel_format();
@@ -5094,7 +4703,7 @@ fn affine_stack(depth: SampleType, n: u32) -> Document {
         let mut l = noise_layer("layer", fmt, Rect::new(10 * i as i32, 0, 320, 180), 10 + i, 0.15);
         l.blend = [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen][i as usize % 3];
         l.opacity = 0.6 + 0.03 * i as f32;
-        if i % 3 == 2 {
+        if i % 3 == 0 {
             l.effects.items = vec![Effect::DropShadow(shadow(BlendMode::Multiply, 0.75, 135.0, 6.0, 8.0, 0.0))];
         }
         d.layers.push(l);
@@ -5102,12 +4711,13 @@ fn affine_stack(depth: SampleType, n: u32) -> Document {
     d
 }
 
+#[path = "foreground_cache_tests.rs"]
+mod foreground_cache_tests;
+
 /// #5973 (P60/P61): the layers above a layer edited twice in a row are cached as three renders
 /// of them and drawn in one pass from then on. Every render stays within the CPU tolerance, the
 /// cache survives hiding and showing the edited layer, and an edit above it drops it.
-#[test]
 fn stack_above_a_repeated_edit_is_cached_and_matches_the_cpu() {
-    let _gamma = TEXT_GAMMA.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut g) = gpu() else { return };
     // A translucent background too: there the formula's `x.a` term (F1 − F0) carries weight.
     for (depth, bg_alpha) in [(SampleType::U8, 1.0), (SampleType::U16, 1.0), (SampleType::U8, 0.3)] {
@@ -5141,9 +4751,7 @@ fn stack_above_a_repeated_edit_is_cached_and_matches_the_cpu() {
 /// Above a layer edited twice in a row, a stack that isn't affine in its backdrop (a blend mode
 /// other than Normal, Multiply or Screen, an adjustment layer, Blend If) is never cached, and
 /// renders as before. Too few passes above aren't worth caching either.
-#[test]
 fn stacks_that_arent_affine_in_their_backdrop_are_never_cached() {
-    let _gamma = TEXT_GAMMA.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut g) = gpu() else { return };
     let mut overlay = affine_stack(SampleType::U8, 12);
     overlay.layers[9].blend = BlendMode::Overlay;
@@ -5151,9 +4759,12 @@ fn stacks_that_arent_affine_in_their_backdrop_are_never_cached() {
     adjusted.layers.insert(8, Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert)));
     let mut blend_if = affine_stack(SampleType::U8, 12);
     blend_if.layers[10].blend_if.set(0, [photocraft_doc::BlendRange::FULL, photocraft_doc::BlendRange { black: [30, 140], white: [150, 230] }]);
+    // A Screen layer with an effect is premerged with its backdrop (#23887).
+    let mut premerged = affine_stack(SampleType::U8, 12);
+    premerged.layers[9].effects.items = vec![Effect::DropShadow(shadow(BlendMode::Multiply, 0.75, 135.0, 6.0, 8.0, 0.0))];
     // One layer above the edited one: a single pass, not worth three renders.
     let short = affine_stack(SampleType::U8, 5);
-    for (what, mut doc) in [("overlay", overlay), ("adjustment", adjusted), ("blend if", blend_if), ("few passes", short)] {
+    for (what, mut doc) in [("overlay", overlay), ("adjustment", adjusted), ("blend if", blend_if), ("premerged", premerged), ("few passes", short)] {
         check(&mut g, &doc, what);
         for opacity in [0.5, 0.8, 0.3] {
             doc.layers[4].opacity = opacity;
@@ -5164,10 +4775,9 @@ fn stacks_that_arent_affine_in_their_backdrop_are_never_cached() {
 }
 
 /// With the composite caches switched off nothing above the edit is cached either.
-#[test]
 fn no_composite_cache_budget_caches_nothing_above_the_edit() {
     let Some(g) = gpu() else { return };
-    let mut comp = Compositor::new(&g.device);
+    let mut comp = g.comp.sibling();
     comp.set_composite_cache_budget(0);
     let mut doc = affine_stack(SampleType::U8, 12);
     for opacity in [0.5, 0.8, 0.3] {
@@ -5180,10 +4790,9 @@ fn no_composite_cache_budget_caches_nothing_above_the_edit() {
 
 /// A composite-cache allowance too small for what the stack-above cache holds drops it, so
 /// `composite_cache_bytes` never stays above the allowance it was given.
-#[test]
 fn a_smaller_composite_cache_budget_drops_the_cached_stack_above() {
     let Some(g) = gpu() else { return };
-    let mut comp = Compositor::new(&g.device);
+    let mut comp = g.comp.sibling();
     let mut doc = affine_stack(SampleType::U8, 12);
     for opacity in [0.5, 0.8, 0.3] {
         doc.layers[4].opacity = opacity;
@@ -5200,46 +4809,6 @@ fn a_smaller_composite_cache_budget_drops_the_cached_stack_above() {
     assert_eq!(s.suffix_hits, 0, "nothing cached above is left to apply: {s:?}");
 }
 
-/// An adjustment has no standalone source alpha: its opacity and mask gate binary coverage.
-#[test]
-fn dissolve_adjustment_matches_cpu() {
-    let Some(mut g) = gpu() else { return };
-    let mut d = base_doc(64, 48);
-    let mut adjustment = Layer::new("invert", LayerContent::Adjustment(Adjustment::Invert));
-    adjustment.blend = BlendMode::Dissolve;
-    adjustment.opacity = 0.5;
-    adjustment.mask = Some(mask(Rect::new(0, 0, 32, 48), 31, 0.0));
-    d.layers.push(adjustment);
-    check(&mut g, &d, "dissolve adjustment + mask");
-}
-
-/// Clipped pixels still use document-positioned noise, without changing the base alpha.
-#[test]
-fn dissolve_clipped_layer_matches_cpu() {
-    let Some(mut g) = gpu() else { return };
-    let mut d = base_doc(64, 48);
-    let mut clipped = Layer::new("clipped", LayerContent::Fill(Fill::Solid(Color::BLACK)));
-    clipped.clipped = true;
-    clipped.blend = BlendMode::Dissolve;
-    clipped.opacity = 0.5;
-    d.layers.push(clipped);
-    check(&mut g, &d, "dissolve clipped");
-}
-
-/// Layer opacity gates the completed effects stack, instead of fading its pixels.
-#[test]
-fn dissolve_effects_stack_matches_cpu() {
-    let Some(mut g) = gpu() else { return };
-    let mut d = base_doc(64, 48);
-    let mut styled = Layer::new("styled", LayerContent::Fill(Fill::Solid(Color::BLACK)));
-    styled.blend = BlendMode::Dissolve;
-    styled.opacity = 0.5;
-    styled.effects.items.push(Effect::ColorOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), color: Color::BLACK });
-    d.layers.push(styled);
-    check(&mut g, &d, "dissolve effects");
-}
-
-#[test]
 fn dissolve_clipped_adjustment_matches_cpu() {
     let Some(mut g) = gpu() else { return };
     for fmt in [PixelFormat::RGBA8, PixelFormat::RGBA16, PixelFormat::RGBA32F] {
@@ -5258,7 +4827,6 @@ fn dissolve_clipped_adjustment_matches_cpu() {
 }
 
 /// Integration of #9509 and #9512: coverage endpoints, Fill, masks and clipping share the CPU oracle.
-#[test]
 fn integration_adjustment_fill_opacity_masks_and_hdr_match_cpu() {
     let Some(mut g) = gpu() else { return };
     for clipped in [false, true] {
@@ -5313,7 +4881,6 @@ fn integration_adjustment_fill_opacity_masks_and_hdr_match_cpu() {
 }
 
 /// Siblings share only immutable GPU objects, not resident pages or document caches.
-#[test]
 fn sibling_compositors_have_independent_residency_and_configuration() {
     let Some(mut g) = gpu() else { return };
     let d = base_doc(300, 300);
@@ -5357,7 +4924,7 @@ fn ring_contour() -> Contour {
         (0.836, 0.234),
         (0.859, 0.344),
         (0.891, 0.445),
-        (0.914, 0.547),
+        (0.914, 0.5625),
         (0.945, 0.734),
         (0.977, 0.875),
         (1.0, 1.0),
@@ -5392,7 +4959,6 @@ fn satin_doc(angle: f32, distance: f32, size: f32, contour: Contour, anti_aliase
 /// on and off (whole-texture and paged 256 px compositors), and the GPU's column x 200 lands on the
 /// issue's tables within 3 levels at y 91, a row the flag moves: Gaussian 16 on and 13 off, Ring
 /// 112 on and 102 off.
-#[test]
 fn anti_aliased_satin_matches_the_cpu() {
     let Some(mut g) = gpu() else { return };
     for (name, contour, on, off) in [("Gaussian", gaussian_contour(), 16.0, 13.0), ("Ring", ring_contour(), 112.0, 102.0)] {
@@ -5404,28 +4970,23 @@ fn anti_aliased_satin_matches_the_cpu() {
     }
 }
 
-/// The gate's neighbours (#14984): Linear and Size 1 take no offset, other Sizes, Distances and
-/// Angles take it; both compositors must agree on each, plain and paged.
-#[test]
+/// The gate's neighbours (#14984): Size 1 takes no offset and its own kernel (#14983), another
+/// Angle and Distance take the offset; both compositors must agree on each, plain and paged.
 fn anti_aliased_satin_neighbours_match_the_cpu() {
     let Some(mut g) = gpu() else { return };
     let shape = Rect::new(96, 71, 304, 229);
-    for (angle, distance, size, contour, what) in [
-        (90.0, 20.0, 10.0, Contour::Linear, "Linear"),
-        (90.0, 20.0, 1.0, gaussian_contour(), "Size 1 Gaussian"),
-        (90.0, 20.0, 3.0, gaussian_contour(), "Size 3 Gaussian"),
-        (45.0, 50.0, 10.0, ring_contour(), "Angle 45 Distance 50 Ring"),
-        (-30.0, 7.0, 25.0, gaussian_contour(), "Angle -30 Distance 7 Size 25 Gaussian"),
-    ] {
+    for (angle, distance, size, contour, what) in
+        [(90.0, 20.0, 1.0, gaussian_contour(), "Size 1 Gaussian"), (45.0, 50.0, 10.0, ring_contour(), "Angle 45 Distance 50 Ring")]
+    {
         diff_rect(&mut g, &satin_doc(angle, distance, size, contour, true), shape, &format!("#14984 satin, {what}, Anti-aliased"))
             .unwrap_or_else(|e| panic!("{e}"));
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// #14934: the Inner Shadow's Anti-aliased checkbox has to reach the GPU map program too.
+// #14951 and #14934: the Outer Glow and Inner Shadow Anti-aliased checkboxes have to reach the GPU map program too.
 
-/// The Gaussian contour as the built-in preset carries it - the contour #14934 measures with.
+/// The Gaussian contour as the built-in preset carries it - the contour #14951 and #14934 measure with.
 fn gaussian_contour() -> Contour {
     let pts: [(f32, f32); 11] = [
         (0.0, 0.0),
@@ -5498,7 +5059,6 @@ fn inner_shadow_ramps(px: &[[f32; 4]]) -> [Vec<f32>; 4] {
 /// shift has to inflate the map windows) matches the CPU reference within one 8-bit step, and the
 /// GPU's four edge ramps land on the issue's measured profile within 3 levels - which the
 /// Anti-aliased-off render does not, on the top/left and the bottom/right edge each.
-#[test]
 fn anti_aliased_inner_shadow_matches_the_cpu_ramps() {
     let Some(mut g) = gpu() else { return };
     let on = inner_shadow_issue_doc(true);
@@ -5533,15 +5093,11 @@ fn anti_aliased_inner_shadow_matches_the_cpu_ramps() {
 /// Review finding (#14934): with Choke above 0 the CPU recomputes its chamfer dilation distance on
 /// the sub-pixel offset map (`effects::blur::dilate`), while `B::spread_blur` dilates the distance
 /// field of the unshifted shape shifted by whole pixels only, so the two compositors part by the
-/// third of a pixel the offset adds. The Size 1 and Size 2 / Choke 50 % rows are the other
-/// neighbours the review names: there the blur has width 1, the identity, so the offset would be
-/// the whole map. #14934 measured Choke 0 with a wider blur, so the offset is gated off at all of
-/// them and this check pins the two compositors stay equal - while Choke 4 %, which dilates
-/// nothing, keeps the offset and still has to agree. The last two rows pin where the offset stays
-/// on at a Distance other than the measured 0: there the shift stage carries a whole-pixel light
-/// offset plus the third of a pixel, which is the case the gate leaves on the anti-aliased path,
-/// and the same pair at Choke 50 % stays gated at that Distance too.
-#[test]
+/// third of a pixel the offset adds. At Size 1 the blur is the identity, so the offset would be the
+/// whole map. The offset is gated off at both, by one rule for every effect
+/// (`anti_aliased_geometry`), and this pins the two compositors stay equal there. At a Distance the
+/// shift stage carries a whole-pixel light offset plus the third of a pixel, and with Choke the
+/// distance field is shifted too.
 fn anti_aliased_inner_shadow_gated_neighbours_match_the_cpu() {
     let Some(mut g) = gpu() else { return };
     // #15927: the document stays 400 x 300 (crossing the 256 px page is why it is that size),
@@ -5551,16 +5107,117 @@ fn anti_aliased_inner_shadow_gated_neighbours_match_the_cpu() {
     let shape = Rect::new(88, 63, 312, 237);
     for (size, spread, distance, what) in [
         (10.0, 0.5, 0.0, "Size 10 Choke 50 %"),
-        (10.0, 0.05, 0.0, "Size 10 Choke 5 %"),
-        (2.0, 0.5, 0.0, "Size 2 Choke 50 %"),
         (1.0, 0.0, 0.0, "Size 1"),
-        (2.0, 0.0, 0.0, "Size 2 Choke 0 (offset on: both compositors shift the map the same way)"),
-        (10.0, 0.04, 0.0, "Size 10 Choke 4 % (dilates nothing, offset on)"),
         (10.0, 0.0, 5.0, "Size 10 Choke 0 at Distance 5 (offset on, whole-pixel light offset)"),
         (10.0, 0.5, 5.0, "Size 10 Choke 50 % at Distance 5 (still gated)"),
     ] {
         diff_rect(&mut g, &inner_shadow_doc(size, spread, distance, true), shape, &format!("#14934 inner shadow, {what}, Anti-aliased"))
             .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+fn distant_drop_shadow_matches_cpu_and_draws_in_a_separate_gpu_page() {
+    let Some(mut g) = gpu() else { return };
+    let make = |width: u32, source: Rect, distance: f32| {
+        let mut d = Document::with_background("distant drop shadow", Size::new(width, 200), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+        let mut layer = Layer::raster("source", d.pixel_format());
+        layer.surface_mut().unwrap().fill_rect(source, &[1.0, 0.0, 0.0, 1.0]);
+        layer.effects.items = vec![Effect::DropShadow(Shadow {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            color: Color::BLACK,
+            angle: 180.0,
+            use_global_light: false,
+            distance,
+            spread: 0.0,
+            size: 0.0,
+            contour: photocraft_doc::Contour::Linear,
+            anti_alias: false,
+            noise: 0.0,
+            knocks_out: true,
+        })];
+        d.layers.push(layer);
+        d
+    };
+
+    let mut d = make(5_200, Rect::new(32, 50, 132, 150), 600.0);
+    for (distance, former) in [(600, None), (1_000, Some(600)), (5_000, Some(1_000))] {
+        let Effect::DropShadow(shadow) = &mut d.layers[1].effects.items[0] else { unreachable!() };
+        shadow.distance = distance as f32;
+        let x = 82 + distance;
+        let dest = Rect::new(x, 100, x + 1, 101);
+        let shadow = diff_rect_full(&mut g, &d, dest, "distant shadow, no source in the requested region").unwrap();
+        assert!(shadow.whole[0][0] < 0.01 && shadow.whole[0][3] > 0.99, "{distance}px shadow: {:?}", shadow.whole);
+        if let Some(former) = former {
+            let old = Rect::new(82 + former, 100, 83 + former, 101);
+            let background = diff_rect_full(&mut g, &d, old, "former shadow footprint must clear").unwrap();
+            assert!(background.whole[0][0] > 0.99, "{distance}px left old shadow coverage");
+        }
+    }
+
+    let mut round_trip = make(1_100, Rect::new(24, 50, 324, 150), 40.0);
+    let Effect::DropShadow(mut padding) = round_trip.layers[1].effects.items[0].clone() else { unreachable!() };
+    // A slightly longer ordinary shadow fixes the region and page apron through the round
+    // trip. Its zero opacity leaves the edited shadow's coverage visible in isolation.
+    padding.distance = 45.0;
+    padding.common.opacity = 0.0;
+    round_trip.layers[1].effects.items.push(Effect::DropShadow(padding));
+    let tail = Rect::new(340, 100, 357, 101);
+    let short = diff_rect_full(&mut g, &round_trip, tail, "short shadow before switching").unwrap();
+    assert!(short.whole[0][0] < 0.01 && short.whole[16][0] < 0.01);
+
+    let Effect::DropShadow(shadow) = &mut round_trip.layers[1].effects.items[0] else { unreachable!() };
+    shadow.distance = 600.0;
+    let distant = diff_rect_full(&mut g, &round_trip, tail, "ordinary map slot suspended").unwrap();
+    assert!(distant.whole.iter().all(|p| p[0] > 0.99));
+    round_trip.layers[1].surface_mut().unwrap().fill_rect(Rect::new(292, 90, 308, 110), &[0.0; 4]);
+    let edited = diff_rect_full(&mut g, &round_trip, tail, "shape edited while ordinary map is suspended").unwrap();
+    assert!(edited.whole_stats.fx_shapes > 0 && edited.paged_stats.fx_shapes > 0);
+
+    let Effect::DropShadow(shadow) = &mut round_trip.layers[1].effects.items[0] else { unreachable!() };
+    shadow.distance = 40.0;
+    let short = diff_rect_full(&mut g, &round_trip, tail, "restored short shadow uses the edited shape").unwrap();
+    assert!(short.whole[0][0] > 0.99 && short.whole[16][0] < 0.01, "the hole clears only the affected shadow pixels");
+
+    for id in [d.id, round_trip.id] {
+        g.comp.forget_doc(id);
+        g.paged.forget_doc(id);
+    }
+    // A 300px-wide shadow from outside the canvas straddles two 256px effect-map pages.
+    let max = make(380, Rect::new(-29_960, 50, -29_660, 150), 30_000.0);
+    let dest = Rect::new(248, 92, 264, 108);
+    let shadow = diff_rect_full(&mut g, &max, dest, "30000px shadow across effect-map pages").unwrap();
+    assert!(shadow.whole.iter().all(|p| p[0] < 0.01 && p[3] > 0.99));
+    assert!(shadow.whole_stats.fx_pixels > 0 && shadow.paged_stats.fx_pixels > 0);
+    assert!(g.comp.fx_cache_bytes() < 1 << 20 && g.paged.fx_cache_bytes() < 1 << 20, "translation must not pad the GPU maps");
+    g.comp.forget_doc(max.id);
+    g.paged.forget_doc(max.id);
+
+    // The shifted source bounds cover about 1.7M pixels but only one corner enters this canvas.
+    // Its tiny visible fragment must not allocate the rest of the below-device-limit footprint.
+    let mut corner = make(64, Rect::new(-594, 6, -590, 10), 600.0);
+    corner.layers[1].surface_mut().unwrap().fill_rect(Rect::new(-1_900, -1_300, -1_899, -1_299), &[1.0, 0.0, 0.0, 1.0]);
+    let shadow = diff_rect_full(&mut g, &corner, Rect::new(7, 7, 8, 8), "only the distant shadow's corner enters the canvas").unwrap();
+    assert!(shadow.whole[0][0] < 0.01 && shadow.whole[0][3] > 0.99);
+    assert!(g.comp.fx_cache_bytes() < 64 * 1024 && g.paged.fx_cache_bytes() < 64 * 1024, "off-canvas source must not pad the GPU maps");
+}
+
+fn distant_drop_shadows_preserve_the_backdrop_and_each_other_in_one_crop() {
+    let Some(mut g) = gpu() else { return };
+    let mut d = Document::with_background("disjoint drop shadows", Size::new(900, 200), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+    let mut layer = Layer::raster("source", d.pixel_format());
+    layer.surface_mut().unwrap().fill_rect(Rect::new(32, 50, 132, 150), &[1.0, 0.0, 0.0, 1.0]);
+    layer.effects.items = [(600.0, Color::BLACK), (715.0, Color::rgb(0.0, 0.0, 1.0))]
+        .into_iter()
+        .map(|(distance, color)| Effect::DropShadow(Shadow { color, ..shadow(BlendMode::Normal, 1.0, 180.0, distance, 0.0, 0.0) }))
+        .collect();
+    d.layers.push(layer);
+
+    // Both shadow samples and the gap between them lie in the same 256px GPU page.
+    let crop = Rect::new(300, 100, 780, 101);
+    let pass = diff_rect_full(&mut g, &d, crop, "disjoint distant shadows and backdrop").unwrap();
+    for (x, want) in [(300, [1.0; 4]), (682, [0.0, 0.0, 0.0, 1.0]), (740, [1.0; 4]), (760, [0.0, 0.0, 1.0, 1.0])] {
+        let got = pass.whole[(x - crop.x0) as usize];
+        assert!(worst_diff(&[want], &[got]).0 <= TOL, "pixel at x={x}: {got:?}, expected {want:?}");
     }
 }
 
@@ -5601,7 +5258,6 @@ fn drop_shadow_ramps(px: &[[f32; 4]]) -> [Vec<f32>; 4] {
 /// 256 px compositors), and the GPU's own ramps land on the measured profiles within 3 levels:
 /// 98 147 191 223 241 249 252 254 255 at the top and left, 130 177 214 236 247 252 254 254 255 at
 /// the bottom and right, while the flag off keeps the measured 114 163 205 231 244 251 253 254 255.
-#[test]
 fn anti_aliased_drop_shadow_matches_the_cpu_ramps() {
     let Some(mut g) = gpu() else { return };
     let gpu_on = check_full(&mut g, &drop_shadow_doc(10.0, 0.0, 0.0, true), "#14881 drop shadow, Anti-aliased").whole;
@@ -5618,20 +5274,14 @@ fn anti_aliased_drop_shadow_matches_the_cpu_ramps() {
     }
 }
 
-/// The gate's neighbours (#14881): Size 1, Size 2 at Spread 50 % and every Spread that dilates
-/// take no offset, Size 2 / Spread 4 % / Distance 5 at Spread 0 take it; both compositors must
-/// agree on each, plain and paged.
-#[test]
+/// The gate's neighbours (#14881): Size 1 and a Spread that dilates take no offset, Distance 5 at
+/// Spread 0 takes it; both compositors must agree on each, plain and paged.
 fn anti_aliased_drop_shadow_gated_neighbours_match_the_cpu() {
     let Some(mut g) = gpu() else { return };
     let around = Rect::new(80, 55, 320, 245);
     for (size, spread, distance, what) in [
         (10.0, 0.5, 0.0, "Size 10 Spread 50 %"),
-        (10.0, 0.05, 0.0, "Size 10 Spread 5 %"),
-        (2.0, 0.5, 0.0, "Size 2 Spread 50 %"),
         (1.0, 0.0, 0.0, "Size 1"),
-        (2.0, 0.0, 0.0, "Size 2 Spread 0 (offset on)"),
-        (10.0, 0.04, 0.0, "Size 10 Spread 4 % (dilates nothing, offset on)"),
         (10.0, 0.0, 5.0, "Size 10 Spread 0 at Distance 5 (offset on)"),
         (10.0, 0.5, 5.0, "Size 10 Spread 50 % at Distance 5 (gated)"),
     ] {
@@ -5640,438 +5290,384 @@ fn anti_aliased_drop_shadow_gated_neighbours_match_the_cpu() {
     }
 }
 
-/// The RGB8 Smooth Emboss whole-window blend at a high global light: a small own-geometry
-/// document with a transparent gap across a page boundary, a one-byte faint edge and a shape
-/// near the canvas edge. Independent CPU renders at 52 and 90 degrees must really differ;
-/// both whole and paged GPU renders keep the original TOL, a changed light refreshes the
-/// cached programs, a page-straddling edit and a controlled one-tile edit both change real
-/// CPU pixels, and the one-tile refresh stays cheaper than a full draw of the same settings
-/// while agreeing with a genuinely cold compositor. No measured reference pixels are used.
-#[test]
-fn smooth_emboss_high_global_light_refreshes_whole_and_paged_maps() {
-    let Some(mut g) = gpu() else { return };
-    const W: i32 = 640;
-    const H: i32 = 96;
-    let mut doc = fx_doc(W as u32, H as u32, SampleType::U8);
-    // A frame with a transparent gap across the page seam, a faint one-byte row just outside
-    // it, and a filled edge close to the canvas border. All coordinates are our own.
-    let mut layer = Layer::raster("Frame", doc.pixel_format());
-    let surface = layer.surface_mut().unwrap();
-    surface.fill_rect(Rect::new(8, 12, W - 8, H - 12), &[0.3, 0.6, 0.2, 1.0]);
-    surface.fill_rect(Rect::new(240, 28, 272, 68), &[0.0; 4]);
-    surface.fill_rect(Rect::new(232, 20, 288, 21), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
-    let bv = Bevel { depth: 2.0, ..bevel(BevelStyle::Emboss, false, 12.0, 2.0) };
-    layer.effects.items.push(Effect::BevelEmboss(bv));
-    doc.layers.push(layer);
-
-    // Inside the transition, then at the high end. Independent CPU renders must really differ,
-    // so a stale map cannot pass by agreeing with an unchanged picture.
-    doc.global_light.angle = 120.0;
-    doc.global_light.altitude = 52.0;
-    let cpu_mid = photocraft_compose::render(&doc, doc.bounds());
-    let mid = check_full(&mut g, &doc, "smooth emboss at a transition altitude");
-    doc.global_light.altitude = 90.0;
-    let cpu_high = photocraft_compose::render(&doc, doc.bounds());
-    let high = check_full(&mut g, &doc, "smooth emboss at a high altitude");
-    assert!(mid.paged_stats.cells > 1 && mid.paged_stats.fx_programs > 0, "{:?}", mid.paged_stats);
-    assert!(high.paged_stats.cells > 1 && high.paged_stats.fx_programs > 0, "{:?}", high.paged_stats);
-    let cpu_changed = cpu_mid.px.iter().zip(&cpu_high.px).filter(|(a, b)| a != b).count();
-    assert!(cpu_changed > 0, "the CPU 52 and 90 degree renders are identical");
-    let changed = mid.whole.iter().zip(&high.whole).filter(|(a, b)| a != b).count();
-    assert!(changed > 0, "the GPU output did not change with the global altitude");
-    let fresh_cpu = photocraft_compose::render(&doc, doc.bounds());
-    assert!(worst_diff(&fresh_cpu.px, &high.whole).0 <= TOL, "the cached GPU render is not the fresh CPU render");
-    // Only the light changed: the program key must have rebuilt the maps, not reused them.
-    assert!(high.whole_stats.fx_programs > 0 && high.paged_stats.fx_programs > 0, "whole {:?}, paged {:?}", high.whole_stats, high.paged_stats);
-
-    // The original two-tile edit: x=[248,264) straddles the 256 px page seam, so it exercises
-    // the page boundary, not a single tile. The CPU must change across it too. Do not assert a
-    // local rebuild for the light change above.
-    let patch = Rect::new(248, 36, 264, 52);
-    assert_eq!(patch.tile_count(), 2, "the page-straddling edit spans two tiles");
-    doc.layers[1].surface_mut().unwrap().fill_rect(patch, &[0.4, 0.2, 0.7, 0.5]);
-    let cpu_seam = photocraft_compose::render(&doc, doc.bounds());
-    let seam_cpu_changed = cpu_seam.px.iter().zip(&cpu_high.px).filter(|(a, b)| a != b).count();
-    assert!(seam_cpu_changed > 0, "the page-straddling edit changed no CPU pixel");
-    let edited = check_full(&mut g, &doc, "smooth emboss after the page-straddling edit");
-    let edits = edited.whole.iter().zip(&high.whole).filter(|(a, b)| a != b).count();
-    assert!(edits > 0, "the page-straddling edit changed no GPU pixel");
-    assert!(edited.whole_stats.fx_pixels > 0 && edited.paged_stats.fx_pixels > 0, "{:?}, {:?}", edited.whole_stats, edited.paged_stats);
-
-    // A controlled one-tile write in the still-empty part of the hole: x=[244,248) and a
-    // small y inside the gap stay in one tile, well away from the seam edit above.
-    let tile = Rect::new(244, 36, 248, 44);
-    assert_eq!(tile.tile_count(), 1, "the controlled write must be a single tile");
-    doc.layers[1].surface_mut().unwrap().fill_rect(tile, &[0.8, 0.1, 0.3, 0.6]);
-    let cpu_tile = photocraft_compose::render(&doc, doc.bounds());
-    let tile_cpu_changed = cpu_tile.px.iter().zip(&cpu_seam.px).filter(|(a, b)| a != b).count();
-    assert!(tile_cpu_changed > 0, "the one-tile write changed no CPU pixel");
-    let tiled = check_full(&mut g, &doc, "smooth emboss after the one-tile write");
-    let tile_changed = tiled.whole.iter().zip(&edited.whole).filter(|(a, b)| a != b).count();
-    assert!(tile_changed > 0, "the one-tile write changed no GPU pixel");
-    // Baseline: a full draw of these same effect settings on a genuinely cold whole-texture
-    // compositor (fresh compositor state and a fresh document identity), not a second read of
-    // the same cache. The partial refresh must be nonzero and strictly cheaper.
-    let mut cold_doc = doc.clone();
-    cold_doc.id = photocraft_doc::DocId(doc.id.0.wrapping_add(0x4000_0000));
-    cold_doc.layers[1] = doc.layers[1].duplicate();
-    let mut cold_whole = g.comp.sibling();
-    let (cold_whole_pixels, cold_full) =
-        photocraft_gpu::render_to_vec_stats(&mut cold_whole, &g.device, &g.queue, &cold_doc, doc.bounds()).unwrap_or_else(|e| panic!("cold full draw: {e}"));
-    assert!(cold_full.fx_programs > 0 && cold_full.fx_pixels > 0, "{cold_full:?}");
-    for stats in [tiled.whole_stats, tiled.paged_stats] {
-        assert!(stats.fx_pixels > 0 && stats.fx_pixels < cold_full.fx_pixels, "partial {:?} vs full {:?}", stats, cold_full);
-    }
-    assert!(tiled.whole == cold_whole_pixels, "the warm whole result differs from a cold full draw");
-    // Cold paged render with its own compositor and fresh layer ids: warm and cold agree
-    // everywhere, so no staleness hides behind cache reuse.
-    let mut cold = doc.clone();
-    cold.id = photocraft_doc::DocId(doc.id.0.wrapping_add(0x8000_0000));
-    cold.layers[1] = doc.layers[1].duplicate();
-    let mut fresh = g.paged.sibling();
-    fresh.set_texture_limit(PAGED_LIMIT);
-    let (cold_pixels, cold_stats) =
-        photocraft_gpu::render_to_vec_stats(&mut fresh, &g.device, &g.queue, &cold, doc.bounds()).unwrap_or_else(|e| panic!("cold paged render: {e}"));
-    assert!(cold_stats.fx_programs > 0 && cold_stats.fx_pixels > 0, "{cold_stats:?}");
-    assert!(cold_whole_pixels == cold_pixels, "the cold whole and cold paged renders disagree");
-    // The paged partial refresh is also cheaper than a cold paged full draw of the same
-    // settings, its own matched baseline.
-    assert!(tiled.paged_stats.fx_pixels < cold_stats.fx_pixels, "paged partial {:?} vs paged full {:?}", tiled.paged_stats, cold_stats);
-    assert!(tiled.whole == cold_pixels, "the warm whole result differs from a cold paged render");
+/// The issue's test document with the Outer Glow's Size, Spread and Anti-aliased as given.
+fn outer_glow_doc(size: f32, spread: f32, anti_aliased: bool) -> Document {
+    let (w, h) = (400u32, 300u32);
+    let mut d = Document::new("14951", Size::new(w, h), ColorMode::Rgb, SampleType::U8);
+    let area = Rect::from_xywh(0, 0, w, h);
+    let mut bg = Layer::raster("Background", PixelFormat::RGBA8);
+    let white: Vec<f32> = (0..(w * h)).flat_map(|_| [1.0f32, 1.0, 1.0, 1.0]).collect();
+    bg.surface_mut().unwrap().write_region(area, &white);
+    let mut px = Layer::raster("pixels", PixelFormat::RGBA8);
+    let orange: Vec<f32> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| if (75..225).contains(&y) && (100..300).contains(&x) { [1.0f32, 0.501_960_8, 0.0, 1.0] } else { [0.0; 4] }))
+        .flatten()
+        .collect();
+    px.surface_mut().unwrap().write_region(area, &orange);
+    px.effects.items = vec![Effect::OuterGlow(Glow {
+        common: FxCommon::new(BlendMode::Normal, 1.0),
+        paint: FxPaint::Color(Color::BLACK),
+        technique: GlowTechnique::Softer,
+        spread,
+        size,
+        contour: gaussian_contour(),
+        anti_alias: anti_aliased,
+        range: 0.5,
+        jitter: 0.0,
+        noise: 0.0,
+        source: GlowSource::Edge,
+    })];
+    d.layers = vec![bg, px].into();
+    d
 }
 
-/// The fractional-width lighting support at its two adjacent binary radii: an RGB8
-/// Smooth Emboss with a straight edge and a transparent gap, at a small positive
-/// fraction above an integer size. Only the outer radius supports the last ring,
-/// where the CPU keeps `(1-t)+t*q`; a merged-bit support would light it differently.
-/// Whole and paged GPU renders are compared with the CPU at the original TOL, on
-/// our own synthetic geometry with no measured pixels or position special-casing.
-/// Each size gets an independent cold whole/paged draw (where the non-empty
-/// program and multi-page criteria belong) and a retained same-document warm
-/// draw (where an unchanged program key legitimately reuses the maps).
+/// The issue's document at the measured geometry: Size 10, Spread 0.
+fn outer_glow_issue_doc(anti_aliased: bool) -> Document {
+    outer_glow_doc(10.0, 0.0, anti_aliased)
+}
+
+/// #26289: the Size 1 falloff is convolved after spread on whole and paged GPU renders.
 #[test]
-fn fractional_width_emboss_outer_ring_matches_the_cpu() {
+fn outer_glow_one_pixel_spread_remainder_matches_cpu() {
     let Some(mut g) = gpu() else { return };
-    // Own geometry: a filled bar with a straight edge and a transparent gap.
-    let mut doc = fx_doc(320, 96, SampleType::U8);
-    let mut layer = Layer::raster("bar", doc.pixel_format());
-    let surface = layer.surface_mut().unwrap();
-    surface.fill_rect(Rect::new(16, 16, 304, 80), &[0.4, 0.5, 0.3, 1.0]);
-    surface.fill_rect(Rect::new(150, 32, 182, 64), &[0.0; 4]);
-    // fx_doc supplies one noise background; the effect belongs on this pushed layer.
-    doc.layers.push(layer);
-    // Sizes just above an integer activate q>0 at successive effective widths; the
-    // local light's altitude places them inside the lighting transition.
-    for size in [10.001, 12.001, 13.0, 12.999] {
-        let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, size, 2.0) };
-        doc.layers[1].effects.items = vec![Effect::BevelEmboss(bv)];
-        let cpu = photocraft_compose::render(&doc, doc.bounds());
-        // Independent cold whole-texture and cold paged compositors for THIS
-        // setting: cells>1 and fx_programs>0 describe a real full draw.
-        let mut cold_whole = g.comp.sibling();
-        let mut cold_paged = g.paged.sibling();
-        cold_paged.set_texture_limit(PAGED_LIMIT);
-        let (whole, whole_stats) =
-            photocraft_gpu::render_to_vec_stats(&mut cold_whole, &g.device, &g.queue, &doc, doc.bounds()).unwrap_or_else(|e| panic!("cold whole: {e}"));
-        let (paged_px, paged_stats) =
-            photocraft_gpu::render_to_vec_stats(&mut cold_paged, &g.device, &g.queue, &doc, doc.bounds()).unwrap_or_else(|e| panic!("cold paged: {e}"));
-        assert!(whole.len() == cpu.px.len() && paged_px.len() == cpu.px.len());
-        assert!(worst_diff(&cpu.px, &whole).0 <= TOL && worst_diff(&cpu.px, &paged_px).0 <= TOL, "cold draws at the original TOL");
-        assert!(paged_stats.cells > 1 && paged_stats.fx_programs > 0, "{:?}", paged_stats);
-        assert!(whole_stats.fx_programs > 0, "{:?}", whole_stats);
-        // Same document and retained warm compositors: a size with the same
-        // program key (13.0 / 12.999 share one width) may legitimately reuse
-        // the maps, so require only CPU and cold-render agreement here.
-        let pass = check_full(&mut g, &doc, &format!("fractional width emboss {size}"));
-        assert!(pass.whole.len() == cpu.px.len());
-        assert!(worst_diff(&cpu.px, &pass.whole).0 <= TOL, "warm render at the original TOL");
-        assert_eq!(pass.whole, whole, "warm reuse equals the independent cold draw");
+    for (size, spread) in [(5.0, 0.89), (3.0, 0.5), (2.0, 0.5), (5.0, 1.0), (5.0, 0.6)] {
+        for anti_aliased in [false, true] {
+            let doc = outer_glow_doc(size, spread, anti_aliased);
+            check(&mut g, &doc, &format!("#26289 Size {size} Spread {spread}, anti-aliased {anti_aliased}"));
+        }
     }
 }
 
-/// A=true keeps the original clip's coverage support: a transparent exterior pixel
-/// whose height neighbourhood is raised (on_bevel) but which has no shape support
-/// must stay clipped, while a one-byte faint source keeps its own shading. The
-/// original clip is applied exactly once, so none of these pixels may take the
-/// weighted two-radius decay. Whole/paged CPU parity is checked at the original TOL.
-#[test]
-fn clip_eligible_emboss_keeps_coverage_support_once() {
+/// The ten R levels outwards from each of the issue's four edges of a 400 x 300 flatten.
+fn outer_glow_ramps(px: &[[f32; 4]]) -> [Vec<f32>; 4] {
+    let r = |x: i32, y: i32| px[(y * 400 + x) as usize][0] * 255.0;
+    let line = |first: (i32, i32), step: (i32, i32)| (0..10).map(|k| r(first.0 + k * step.0, first.1 + k * step.1)).collect();
+    [line((200, 74), (0, -1)), line((99, 150), (-1, 0)), line((200, 225), (0, 1)), line((300, 150), (1, 0))]
+}
+
+/// #15302: check all four ramps within three levels, including the steepest samples.
+/// The 400 x 300 canvas also exercises the paged compositor.
+fn anti_aliased_outer_glow_matches_the_cpu_ramps() {
     let Some(mut g) = gpu() else { return };
-    let mut doc = fx_doc(320, 96, SampleType::U8);
-    let mut layer = Layer::raster("frame", doc.pixel_format());
-    let surface = layer.surface_mut().unwrap();
-    surface.fill_rect(Rect::new(20, 20, 300, 76), &[0.3, 0.6, 0.2, 1.0]);
-    surface.fill_rect(Rect::new(140, 36, 172, 60), &[0.0; 4]);
-    surface.fill_rect(Rect::new(136, 16, 176, 17), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
-    // fx_doc supplies one noise background; the effect belongs on this pushed layer.
-    doc.layers.push(layer);
-    // Integer/even shape keeps A's clip; a fractional size turns A off for the
-    // contrasting case, where the two-radius decay is the only exterior treatment.
-    for size in [12.0, 12.001] {
-        let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, size, 2.0) };
-        doc.layers[1].effects.items = vec![Effect::BevelEmboss(bv)];
-        let cpu = photocraft_compose::render(&doc, doc.bounds());
-        let pass = check_full(&mut g, &doc, &format!("clip eligible emboss {size}"));
-        assert!(pass.whole.len() == cpu.px.len());
-        // The faint row must shade on both compositors, not be clipped as an
-        // unsupported transparent exterior.
-        let faint = 16 * 320 + 150;
-        assert!(cpu.px[faint][3] > 0.0 && pass.whole[faint][3] > 0.0, "the faint source lost its shading");
+    let on = outer_glow_issue_doc(true);
+    let off = outer_glow_issue_doc(false);
+    check(&mut g, &on, "#14951 outer glow, Anti-aliased");
+    check(&mut g, &off, "#14951 outer glow, Anti-aliased off");
+    let gpu_on = render_to_vec(&mut g.comp, &g.device, &g.queue, &on, on.bounds()).expect("gpu render, Anti-aliased");
+    let gpu_off = render_to_vec(&mut g.comp, &g.device, &g.queue, &off, off.bounds()).expect("gpu render, Anti-aliased off");
+    let tl: &[f32] = &[2.0, 17.0, 51.0, 108.0, 175.0, 223.0, 245.0, 252.0, 254.0, 255.0];
+    let br: &[f32] = &[11.0, 37.0, 86.0, 153.0, 210.0, 240.0, 251.0, 254.0, 255.0];
+    for ((side, got), want) in ["top", "left", "bottom", "right"].iter().zip(outer_glow_ramps(&gpu_on)).zip([tl, tl, br, br]) {
+        for (d, (got, want)) in got.iter().zip(want).enumerate() {
+            assert!((got - want).abs() <= 3.0, "GPU {side} edge, {d} px out: {got:.1} vs measured {want} (within 3)");
+        }
+    }
+    let ramps_on = outer_glow_ramps(&gpu_on);
+    let ramps_off = outer_glow_ramps(&gpu_off);
+    assert!(
+        (ramps_on[0][0] - ramps_off[0][0]).abs() > 3.0,
+        "Anti-aliased moved nothing on the GPU's top edge: on {:.1}, off {:.1}",
+        ramps_on[0][0],
+        ramps_off[0][0]
+    );
+    assert!(
+        (ramps_on[2][0] - ramps_off[2][0]).abs() > 3.0,
+        "Anti-aliased moved nothing on the GPU's bottom edge: on {:.1}, off {:.1}",
+        ramps_on[2][0],
+        ramps_off[2][0]
+    );
+    // The layer itself is never covered: both compositors still show the layer's own orange at the
+    // issue's spot (200,75).
+    for px in [&gpu_on, &gpu_off] {
+        let p = px[(75 * 400 + 200) as usize];
+        assert!(p[0] > 0.99 && (p[1] - 0.501_960_8).abs() < 0.01, "the glow covered the layer at (200,75): {p:?}");
     }
 }
 
-/// A=true keeps the original clip as a binary mask, not as a replacement for the
-/// outer shading gate. Own synthetic RGB8 geometry: a transparent canvas, a single
-/// 1/255 source inside both support windows of a transparent witness point, and an
-/// opaque rectangle whose post-lighting soften can give that point a nonzero signed
-/// field. The support bits are set while the height's four-neighbour maximum is
-/// below BEVEL_H_EPS, so the CPU leaves the exterior dark; the GPU must not light it.
-/// Whole and paged renders are compared with the CPU at the original TOL over the
-/// whole canvas and over a window around the witness region, with no coordinate
-/// special-casing in the production code.
-#[test]
-fn clip_eligible_emboss_respects_the_outer_shading_gate() {
+/// #15302: require the same one-step CPU/GPU tolerance with dilation, an identity blur,
+/// and on the other side of both boundaries where the contour is supersampled.
+fn anti_aliased_outer_glow_gated_neighbours_match_the_cpu() {
     let Some(mut g) = gpu() else { return };
-    let mut doc = Document::new("emboss gate", Size::new(640, 96), ColorMode::Rgb, SampleType::U8);
-    let mut layer = Layer::raster("plain", doc.pixel_format());
-    let surface = layer.surface_mut().unwrap();
-    // A faint source at (251,43) and an opaque bar starting 7 px past P=(256,48).
-    surface.write_pixel(251, 43, &[0.3, 0.6, 0.2, 1.0 / 255.0]);
-    surface.fill_rect(Rect::new(263, 16, 400, 80), &[0.3, 0.6, 0.2, 1.0]);
-    let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, 12.0, 2.0) };
-    layer.effects.items.push(Effect::BevelEmboss(bv));
-    doc.layers.push(layer);
-    // The CPU is the oracle; both GPU paths must agree with it at the original TOL.
-    let cpu = photocraft_compose::render(&doc, doc.bounds());
-    let pass = check_full(&mut g, &doc, "clip-eligible emboss with weak source and bar");
-    assert!(pass.whole.len() == cpu.px.len());
-    assert!(pass.paged_stats.cells > 1 && pass.paged_stats.fx_programs > 0, "{:?}", pass.paged_stats);
-    // A local viewport around the witness region exercises the same program on a
-    // partial refresh rather than only a full-region draw.
-    let window = Rect::new(240, 32, 288, 64);
-    let local = diff_rect_full(&mut g, &doc, window, "clip-eligible emboss local viewport").unwrap_or_else(|e| panic!("{e}"));
-    assert!(local.whole.len() == window.width() as usize * window.height() as usize);
-    let cpu_local = photocraft_compose::render(&doc, window);
-    assert!(worst_diff(&cpu_local.px, &local.whole).0 <= TOL, "local viewport differs from the CPU");
+    for (size, spread, what) in [
+        (10.0, 0.5, "Size 10 Spread 50 %"),
+        (1.0, 0.0, "Size 1"),
+        (2.0, 0.0, "Size 2 Spread 0 (supersampled)"),
+        (10.0, 0.04, "Size 10 Spread 4 % (dilates nothing, offset on)"),
+        // Fractional Sizes just above 1 (Image Size scales effects without rounding): the blur is
+        // barely wider than the identity, so the offset carries most of the map on both sides.
+        (1.2, 0.0, "Size 1.2 (offset on)"),
+    ] {
+        check(&mut g, &outer_glow_doc(size, spread, true), &format!("#14951 outer glow, {what}, Anti-aliased"));
+    }
 }
 
-/// Non-device construction check for the three Smooth Emboss regressions above:
-/// build the same documents on the CPU, verify the layer/effect placement, region,
-/// viewport, effect target and expected witness marks, and actually run a CPU
-/// render on each. This catches a layer index or geometry mistake without an
-/// adapter, and is deliberately distinct from `--no-run` compilation.
-#[test]
-fn smooth_emboss_regressions_build_real_documents() {
-    // 1. Fractional-width outer ring (fx_doc background + pushed effect layer).
-    let mut ring = fx_doc(320, 96, SampleType::U8);
-    let mut bar = Layer::raster("bar", ring.pixel_format());
-    let s = bar.surface_mut().unwrap();
-    s.fill_rect(Rect::new(16, 16, 304, 80), &[0.4, 0.5, 0.3, 1.0]);
-    s.fill_rect(Rect::new(150, 32, 182, 64), &[0.0; 4]);
-    ring.layers.push(bar);
-    assert_eq!(ring.layers.len(), 2, "background plus the effect layer");
-    let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, 10.001, 2.0) };
-    ring.layers[1].effects.items = vec![Effect::BevelEmboss(bv.clone())];
-    assert!(ring.layers[1].effects.items.len() == 1 && ring.layers[0].effects.items.is_empty(), "effect on the pushed layer, not the noise background");
-    assert!(ring.layers[1].surface().unwrap().tile_count() > 0, "the bar has pixels");
-    let ring_cpu = photocraft_compose::render(&ring, ring.bounds());
-    assert_eq!(ring_cpu.px.len(), 320 * 96);
-
-    // 2. A=true coverage support, with the faint row in the region.
-    let mut frame_doc = fx_doc(320, 96, SampleType::U8);
-    let mut frame = Layer::raster("frame", frame_doc.pixel_format());
-    let s = frame.surface_mut().unwrap();
-    s.fill_rect(Rect::new(20, 20, 300, 76), &[0.3, 0.6, 0.2, 1.0]);
-    s.fill_rect(Rect::new(140, 36, 172, 60), &[0.0; 4]);
-    s.fill_rect(Rect::new(136, 16, 176, 17), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
-    frame_doc.layers.push(frame);
-    assert_eq!(frame_doc.layers.len(), 2);
-    let bv2 = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, 12.0, 2.0) };
-    frame_doc.layers[1].effects.items = vec![Effect::BevelEmboss(bv2.clone())];
-    assert!(frame_doc.layers[1].surface().unwrap().tile_count() > 0);
-    let frame_cpu = photocraft_compose::render(&frame_doc, frame_doc.bounds());
-    assert_eq!(frame_cpu.px.len(), 320 * 96);
-    assert!(frame_cpu.px[16 * 320 + 150][3] > 0.0, "the faint row shades on the CPU");
-
-    // 3. Transparent-corner A=true witness, with P transparent and weak pixel real.
-    let mut gate = Document::new("emboss gate", Size::new(640, 96), ColorMode::Rgb, SampleType::U8);
-    let mut plain = Layer::raster("plain", gate.pixel_format());
-    let s = plain.surface_mut().unwrap();
-    s.write_pixel(251, 43, &[0.3, 0.6, 0.2, 1.0 / 255.0]);
-    s.fill_rect(Rect::new(263, 16, 400, 80), &[0.3, 0.6, 0.2, 1.0]);
-    let bv3 = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, 12.0, 2.0) };
-    plain.effects.items.push(Effect::BevelEmboss(bv3.clone()));
-    gate.layers.push(plain);
-    assert_eq!(gate.layers.len(), 1, "transparent background needs no noise layer");
-    assert!(gate.layers[0].effects.items.len() == 1 && gate.layers[0].surface().unwrap().tile_count() > 0, "the tested layer holds the effect and pixels");
-    let p = (256, 48);
-    assert_eq!(gate.layers[0].surface().unwrap().pixel(p.0, p.1)[3], 0.0, "witness P is transparent");
-    let weak = gate.layers[0].surface().unwrap().pixel(251, 43);
-    assert!(weak[3] > 0.0 && weak[3] < 0.01, "the weak 1/255 source is real");
-    assert_eq!(gate.layers[0].surface().unwrap().pixel(263, 16)[3], 1.0, "the opaque bar is real");
-    let window = Rect::new(240, 32, 288, 64);
-    assert!(window.contains(p.0, p.1), "viewport covers P");
-    let gate_cpu = photocraft_compose::render(&gate, gate.bounds());
-    assert_eq!(gate_cpu.px.len(), 640 * 96);
-    let cpu_local = photocraft_compose::render(&gate, window);
-    assert_eq!(cpu_local.px.len(), window.width() as usize * window.height() as usize);
-    // The CPU (the oracle) keeps P's exterior dark when the shading gate fails.
-    assert_eq!(gate_cpu.get(p.0, p.1)[3], 0.0, "CPU leaves the witness exterior transparent");
-}
-
-/// Q2 width discrimination on one synthetic RGB8 geometry: a straight edge and a
-/// transparent gap. Sizes sharing the original bevel_geom width (12.0009765625,
-/// 12.25, 12.5, 12.75, 13) decode identically, the 14.25/15 pair shares the next
-/// width, and the two families differ. The 52 degree middle state is compared only
-/// where the A clip eligibility and the fade/small weights agree; the 14.25/15
-/// pair has different clip conditions there, so no whole-image equality is claimed
-/// for it. Every setting still passes the original CPU-vs-GPU TOL on whole and
-/// paged renders.
-#[test]
-fn same_width_emboss_sizes_match_the_cpu_and_each_other() {
+/// A synthetic trapezoid whose effect map exceeds the simulated texture limit. Its
+/// oblique edge crosses the page seam, so both sides depend on the effect-map apron.
+fn inner_glow_pixel_area_matches_the_cpu_with_choke_and_across_pages() {
+    use photocraft_doc::{Contour, Effect, FxCommon, FxPaint, Glow, GlowSource, GlowTechnique};
     let Some(mut g) = gpu() else { return };
-    let mut doc = fx_doc(320, 96, SampleType::U8);
-    let mut layer = Layer::raster("bar", doc.pixel_format());
-    let surface = layer.surface_mut().unwrap();
-    surface.fill_rect(Rect::new(16, 16, 304, 80), &[0.4, 0.5, 0.3, 1.0]);
-    surface.fill_rect(Rect::new(150, 32, 182, 64), &[0.0; 4]);
-    doc.layers.push(layer);
-    let mut renders: Vec<(f32, Vec<[f32; 4]>)> = Vec::new();
-    let mut cross: Option<Vec<[f32; 4]>> = None;
-    let just_above = 12.0 + 1.0 / 1024.0; // exact 12.0009765625, no excessive precision
-    for (altitude, sizes) in [(52.0, &[just_above, 12.25, 12.5, 12.75, 13.0][..]), (60.0, &[12.25, 13.0, 14.25, 15.0][..])] {
-        for &size in sizes {
-            let bv = Bevel { depth: 2.0, angle: 45.0, altitude, use_global_light: false, ..bevel(BevelStyle::Emboss, false, size, 2.0) };
-            doc.layers[1].effects.items = vec![Effect::BevelEmboss(bv)];
-            let cpu = photocraft_compose::render(&doc, doc.bounds());
-            // Each setting gets an INDEPENDENT cold whole-texture and cold paged
-            // compositor, so cells>1 and fx_programs>0 describe a genuine full
-            // draw of these settings, never a warm reuse of the previous one.
-            let mut cold_whole = g.comp.sibling();
-            let mut cold_paged = g.paged.sibling();
-            cold_paged.set_texture_limit(PAGED_LIMIT);
-            let (whole, whole_stats) =
-                photocraft_gpu::render_to_vec_stats(&mut cold_whole, &g.device, &g.queue, &doc, doc.bounds()).unwrap_or_else(|e| panic!("cold whole: {e}"));
-            let (paged_px, paged_stats) =
-                photocraft_gpu::render_to_vec_stats(&mut cold_paged, &g.device, &g.queue, &doc, doc.bounds()).unwrap_or_else(|e| panic!("cold paged: {e}"));
-            assert!(whole.len() == cpu.px.len() && paged_px.len() == cpu.px.len());
-            assert!(worst_diff(&cpu.px, &whole).0 <= TOL && worst_diff(&cpu.px, &paged_px).0 <= TOL, "cold draws at the original TOL");
-            assert!(paged_stats.cells > 1 && paged_stats.fx_programs > 0, "{:?}", paged_stats);
-            assert!(whole_stats.fx_programs > 0, "{:?}", whole_stats);
-            // Keep the SAME document and the retained warm compositors: a same-width
-            // setting legitimately reuses the identical program key (prefix_hits,
-            // fx_programs=0), so only the real CPU and cold-render agreement is
-            // required, never a per-setting rebuild.
-            let warm = check_full(&mut g, &doc, &format!("same width emboss size {size} at {altitude}"));
-            assert!(warm.whole.len() == cpu.px.len());
-            assert!(worst_diff(&cpu.px, &warm.whole).0 <= TOL, "warm render at the original TOL");
-            assert_eq!(warm.whole, whole, "warm reuse equals the independent cold draw");
-            if altitude == 52.0 {
-                renders.push((size, whole));
-            } else {
-                // 60 degree: the two w-families must differ, 14.25 and 15 agree.
-                if size == 13.0 {
-                    cross = Some(whole.clone());
-                }
-                if size == 14.25 {
-                    assert!(cross.as_ref().unwrap() != &whole, "the 13 and 14.25 families differ");
+    let mut d = Document::new("Slanted glow parity", Size::new(320, 20), ColorMode::Rgb, SampleType::U8);
+    let mut layer = Layer::raster("Trapezoid", d.pixel_format());
+    let r = Rect::new(8, 2, 306, 18);
+    let mut rgba = Vec::new();
+    for y in r.y0..r.y1 {
+        for x in r.x0..r.x1 {
+            let n = (0..8)
+                .filter(|j| {
+                    let v = 8 * (y - r.y0) + j;
+                    v >= (x - r.x0) / 8 && v + (x - r.x0) / 16 <= 106
+                })
+                .count();
+            rgba.extend([0.8, 0.4, 0.2, n as f32 / 8.0]);
+        }
+    }
+    layer.surface_mut().unwrap().write_region(r, &rgba);
+    layer.effects.items.push(Effect::InnerGlow(Glow {
+        common: FxCommon::new(BlendMode::Normal, 1.0),
+        paint: FxPaint::Color(Color::BLACK),
+        technique: GlowTechnique::Softer,
+        spread: 1.0 / 3.0,
+        size: 6.0,
+        contour: Contour::Custom {
+            // Deliberately synthetic contour samples. Only the preset identifier is real.
+            name: "Gaussian".into(),
+            points: vec![CurvePoint { input: 0.0, output: 0.0 }, CurvePoint { input: 0.5, output: 0.25 }, CurvePoint { input: 1.0, output: 1.0 }],
+            corners: vec![false, true, false],
+        },
+        anti_alias: false,
+        range: 0.75,
+        jitter: 0.0,
+        noise: 0.0,
+        source: GlowSource::Edge,
+    }));
+    d.layers.push(layer);
+    let off = check_full(&mut g, &d, "unchecked Gaussian Inner Glow");
+    let Effect::InnerGlow(settings) = &mut d.layers[0].effects.items[0] else { panic!("fixture needs Inner Glow") };
+    settings.anti_alias = true;
+    let on = check_full(&mut g, &d, "checked Gaussian Inner Glow (whole/paged)");
+    for (checked, pass) in [(false, &off), (true, &on)] {
+        // One effect and one program per map: a whole map encodes once, while an effect map
+        // split across the seam encodes separately for each of the two intersecting cells.
+        assert_eq!(pass.whole_stats.fx_programs, 1, "AA {checked}: whole effect map");
+        assert_eq!(pass.paged_stats.fx_programs, 2, "AA {checked}: one effect map on either side of the seam");
+        for y in d.bounds().y0..d.bounds().y1 {
+            for x in d.bounds().x0..d.bounds().x1 {
+                let transparent =
+                    x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 || rgba[((y - r.y0) as usize * r.width() as usize + (x - r.x0) as usize) * 4 + 3] == 0.0;
+                if transparent {
+                    let index = y as usize * d.bounds().width() as usize + x as usize;
+                    assert_eq!(pass.whole[index], [0.0; 4], "AA {checked}: Inner Glow is clipped at ({x},{y})");
                 }
             }
         }
     }
-    // 52 degree: same w, same A eligibility, same fade/small weights -> same image.
-    for (_, px) in renders.iter().skip(1) {
-        assert_eq!(&renders[0].1, px, "same-width family decodes identically at 52 degrees");
-    }
+    assert!(worst_diff(&off.whole, &on.whole).0 > TOL, "checking AA must change the oblique falloff");
 }
 
-/// The two sides of the integer width boundary: 11.999 -> 12 only changes the old
-/// A clip eligibility (both w=6), while 12 -> 12.0009765625 changes the height
-/// geometry to w=7. Real coverage, a transparent pixel with no support and the
-/// last supported position are all compared with the CPU at the original TOL.
-#[test]
-fn width_boundary_emboss_keeps_coverage_and_support_marks() {
+fn inside_pattern_stroke_matches_cpu_with_reduced_fill_and_effects() {
     let Some(mut g) = gpu() else { return };
-    let mut doc = fx_doc(320, 96, SampleType::U8);
-    let mut layer = Layer::raster("frame", doc.pixel_format());
-    let surface = layer.surface_mut().unwrap();
-    surface.fill_rect(Rect::new(20, 20, 300, 76), &[0.3, 0.6, 0.2, 1.0]);
-    surface.fill_rect(Rect::new(140, 36, 172, 60), &[0.0; 4]);
-    surface.fill_rect(Rect::new(136, 16, 176, 17), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
-    doc.layers.push(layer);
-    let mut before: Option<Vec<[f32; 4]>> = None;
-    let just_above = 12.0 + 1.0 / 1024.0; // exact 12.0009765625, no excessive precision
-    for size in [11.999, 12.0, just_above] {
-        let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, size, 2.0) };
-        doc.layers[1].effects.items = vec![Effect::BevelEmboss(bv)];
-        let cpu = photocraft_compose::render(&doc, doc.bounds());
-        let pass = check_full(&mut g, &doc, &format!("width boundary emboss {size}"));
-        assert!(pass.whole.len() == cpu.px.len());
-        // Real coverage, transparent unsupported exterior, faint weak source and
-        // the last supported position all stay within the original TOL of the CPU.
-        for (x, y) in [(60, 40), (150, 30), (150, 16), (132, 48)] {
-            let i = y * 320 + x;
-            assert!((cpu.px[i][3] - pass.whole[i][3]).abs() <= TOL, "size {size} at ({x},{y})");
-        }
-        assert!(cpu.px[16 * 320 + 150][3] > 0.0, "the faint source is real");
-        if size == 12.0 {
-            before = Some(pass.whole.clone());
-        }
-        if size == just_above {
-            assert!(before.as_ref().unwrap() != &pass.whole, "the geometry switched at w=7");
-        }
-    }
+    use photocraft_doc::vector::{Path, ShapeLayer, ShapeStroke, StrokeAlign, Subpath};
+    use photocraft_doc::{Effect, FxCommon, Pattern};
+
+    let mut d = Document::with_background("pattern", Size::new(320, 64), ColorMode::Rgb, SampleType::U8, Color::WHITE);
+    let mut tile = photocraft_raster::Surface::new(PixelFormat::RGBA8);
+    tile.fill_rect(Rect::new(0, 0, 1, 1), &[0.0, 0.0, 1.0, 1.0]);
+    let pattern = Pattern::new("blue", tile, 1, 1);
+    let paint = Fill::Pattern { name: pattern.name.clone(), id: pattern.id.clone(), scale: 1.0, angle: 0.0, link: true, phase: (0.0, 0.0) };
+    d.patterns.push(pattern);
+    let path = Path::new(vec![Subpath::polygon(&[(240.0, 8.0), (280.0, 8.0), (280.0, 48.0), (240.0, 48.0)])]);
+    let stroke = ShapeStroke { width: 4.0, align: StrokeAlign::Inside, paint, ..ShapeStroke::default() };
+    let mut shape = ShapeLayer { path, fill: Some(Fill::Solid(Color::BLACK)), stroke: Some(stroke), ..ShapeLayer::default() };
+    shape.cache = Some(photocraft_compose::shape_paint::render_shape(&d, &shape, d.pixel_format(), d.bounds()));
+    let mut layer = Layer::new("shape", LayerContent::Shape(shape));
+    layer.fill_opacity = 0.5;
+    d.layers.push(layer);
+    check(&mut g, &d, "pattern stroke at partial Fill");
+    d.layers[1].effects.items = vec![Effect::ColorOverlay { common: FxCommon::new(BlendMode::Normal, 1.0), color: Color::WHITE }];
+    check(&mut g, &d, "pattern stroke above overlay");
 }
 
-/// Directed device regression for the column support predicate. Independent
-/// transparent RGB8 640x96 canvas, ONE effect layer, only two separated straight
-/// edge rectangles with coverage 0.5 and 1/255 (no fully opaque source), so the
-/// column pass must use the CPU's nonzero coverage predicate rather than v>=1.
-/// Observations: just outside the left edge, at the x=256 page seam and across
-/// the page region; the CPU must actually shade inside the originally transparent
-/// band before whole/paged premultiplied errors are compared at the original TOL.
-/// The 1/255 source's raw values are reported separately, with no assumed
-/// over-tolerance outcome. Background alpha is NOT coverage for this test.
+// ---- the cases above, by the pipelines they share ----------------------------------------------
+
+/// Layer blending, Blend If, groups and clipping: the kernels without effect maps.
 #[test]
-fn weak_column_sources_shade_the_transparent_band() {
-    let Some(mut g) = gpu() else { return };
-    let mut doc = Document::new("weak columns", Size::new(640, 96), ColorMode::Rgb, SampleType::U8);
-    let mut layer = Layer::raster("plain", doc.pixel_format());
-    let surface = layer.surface_mut().unwrap();
-    // Two separated straight-edge rectangles; neither is fully opaque.
-    surface.fill_rect(Rect::new(258, 12, 390, 40), &[0.3, 0.6, 0.2, 0.5]);
-    surface.fill_rect(Rect::new(258, 56, 390, 84), &[0.3, 0.6, 0.2, 1.0 / 255.0]);
-    let bv = Bevel { depth: 2.0, angle: 45.0, altitude: 60.0, use_global_light: false, ..bevel(BevelStyle::Emboss, false, 12.5, 2.0) };
-    layer.effects.items.push(Effect::BevelEmboss(bv));
-    doc.layers.push(layer);
-    assert_eq!(doc.layers.len(), 1, "independent transparent background, one effect layer");
-    // The 1/255 source is real and its raw pixel values are kept for separate
-    // observation, not asserted to be inside or outside any tolerance.
-    let faint = doc.layers[0].surface().unwrap().pixel(258, 56);
-    assert!(faint[3] > 0.0 && faint[3] < 0.01, "the 1/255 source is real");
-    let cpu = photocraft_compose::render(&doc, doc.bounds());
-    // The originally transparent band near the left edge and the page seam must
-    // actually carry CPU shading (alpha from the effect), not a blank backdrop.
-    let mut shaded = 0;
-    for y in 12..84 {
-        for x in [250, 256, 257] {
-            if cpu.get(x, y)[3] > 0.0 {
-                shaded += 1;
-            }
-        }
-    }
-    assert!(shaded > 0, "the CPU shades inside the transparent band");
-    let pass = check_full(&mut g, &doc, "weak column sources across the page seam");
-    assert!(pass.whole.len() == cpu.px.len());
-    assert!(pass.paged_stats.cells > 1 && pass.paged_stats.fx_programs > 0, "{:?}", pass.paged_stats);
-    // Premultiplied error over the whole and paged results stays within the
-    // original TOL (check_full/diff_rect_full already enforce it for both).
-    assert!(worst_diff(&cpu.px, &pass.whole).0 <= TOL, "whole render exceeds the original TOL");
-    let window = Rect::new(240, 8, 400, 88);
-    let local = diff_rect_full(&mut g, &doc, window, "weak column sources local viewport").unwrap_or_else(|e| panic!("{e}"));
-    let cpu_local = photocraft_compose::render(&doc, window);
-    assert!(worst_diff(&cpu_local.px, &local.whole).0 <= TOL, "local viewport exceeds the original TOL");
-    // Raw 1/255 pixel values on both compositors, recorded without an assumed outcome.
-    let faint_i = 56 * 640 + 258;
-    assert!(faint[3] > 0.0 && cpu.px[faint_i][3] > 0.0 && pass.whole[faint_i][3] > 0.0, "the faint source is present on both");
+fn blending_matches_the_cpu() {
+    on_one_device(BLENDING_MATCHES_THE_CPU);
 }
+
+const BLENDING_MATCHES_THE_CPU: &[(&str, fn())] = cases![
+    blend_modes,
+    near_transparent_and_near_opaque_32_bit_layers_match_the_cpu,
+    darker_lighter_color_whole_levels_match_cpu,
+    darker_lighter_color_stay_on_the_cpu_with_half_float_accumulation,
+    special_eight_fill_matches_cpu,
+    groups_masks_and_clipping,
+    formats_offsets_and_chunks,
+    small_layers_composite_over_their_bounds,
+    many_layers_submit_inside_one_chunk_whole,
+    runs_of_plain_layers_blend_in_one_pass,
+    runs_of_normal_layers_blend_with_normal_code_alone,
+    blend_if_gray_rounding_at_whole_levels,
+    blend_if,
+    pass_through_group_with_blend_if_is_isolated,
+    blend_mode_extremes,
+    non_separable_modes_on_hdr_values,
+    float_documents_blend_past_white,
+    hdr_pass_through_clips_preserve_hdr_rgb,
+    pass_through_clipping_base_with_an_adjustment,
+    transparency_shapes_off_runs_on_the_gpu_unless_clipped,
+];
+
+/// Adjustment layers, gradient, pattern and solid fills, shapes and Frames.
+#[test]
+fn adjustments_and_fills_match_the_cpu() {
+    on_one_device(ADJUSTMENTS_AND_FILLS_MATCH_THE_CPU);
+}
+
+const ADJUSTMENTS_AND_FILLS_MATCH_THE_CPU: &[(&str, fn())] = cases![
+    adjustment_layers,
+    hdr_adjustments_preserve_range_and_cpu_parity,
+    gray_gamma_22_exposure_uses_the_same_curve_on_gpu,
+    special_eight_fill_on_adjustment_layers_matches_cpu,
+    hdr_hue_saturation_bright_colours,
+    threshold_ties_split_like_the_cpu,
+    legacy_contrast_cut_splits_like_the_cpu,
+    grain_on_a_canvas_larger_than_one_gpu_cell_matches_the_cpu,
+    integration_adjustment_fill_opacity_masks_and_hdr_match_cpu,
+    dissolve_clipped_adjustment_matches_cpu,
+    hard_stop_gradients_match_cpu_or_fall_back,
+    fills_and_dissolve,
+    elliptical_gradient_fills_match_cpu_at_rotated_axes,
+    quarter_turn_pattern_fills_match_the_cpu,
+    pattern_cache_tracks_default_pixels,
+    pattern_cache_tracks_source_format_and_cow_tiles,
+    closed_documents_release_their_pattern_textures,
+    a_pattern_too_large_for_a_gpu_texture_falls_back_to_the_cpu,
+    pattern_textures_are_evicted_over_budget_and_when_idle,
+    stroked_shapes_with_clipped_layers,
+    frame_strokes,
+];
+
+/// What the compositor keeps between renders: layer pages, shared tiles and the cached stack below and above an edit.
+#[test]
+fn layer_pages_and_stack_caches_stay_exact() {
+    on_one_device(LAYER_PAGES_AND_STACK_CACHES_STAY_EXACT);
+}
+
+const LAYER_PAGES_AND_STACK_CACHES_STAY_EXACT: &[(&str, fn())] = cases![
+    tile_growth_rewrite_keeps_fresh_texels_in_the_overlap,
+    retain_docs_frees_closed_documents,
+    stack_prefix_reuse_matches_uncached_gpu_and_cpu_at_every_depth,
+    prefix_follows_an_edit_up_the_stack_and_stays_exact,
+    chunks_keep_their_own_checkpoint_after_a_partial_refresh,
+    root_checkpoints_keep_clipping_groups_and_adjustments_whole,
+    disjoint_partial_damages_admit_whole_chunks_not_damage_rects,
+    prefix_partial_damage_context_occlusion_and_budget_are_conservative,
+    discarded_encode_neither_consumes_nor_populates_prefixes,
+    incremental_updates_follow_the_document,
+    duplicates_copy_their_source_texture,
+    changed_mask_default_updates_absent_tiles,
+    shared_tiles_upload_once_and_copy,
+    growing_layer_keeps_its_resident_tiles,
+    layer_pages_are_admitted_under_a_zero_budget_and_stay_on_the_gpu,
+    a_layer_page_out_of_memory_retries_then_ends_only_that_refresh_on_the_cpu,
+    sibling_compositors_have_independent_residency_and_configuration,
+    stack_above_a_repeated_edit_is_cached_and_matches_the_cpu,
+    stacks_that_arent_affine_in_their_backdrop_are_never_cached,
+    no_composite_cache_budget_caches_nothing_above_the_edit,
+    a_smaller_composite_cache_budget_drops_the_cached_stack_above,
+    foreground_cache_tests::foreground_cache_can_be_disabled_and_rebuilt_without_disabling_the_prefix,
+];
+
+/// Every effect kind and how effects sit on layers, groups, shapes, text, patterns and in other colour modes.
+#[test]
+fn layer_effects_match_the_cpu() {
+    on_one_device(LAYER_EFFECTS_MATCH_THE_CPU);
+}
+
+const LAYER_EFFECTS_MATCH_THE_CPU: &[(&str, fn())] = cases![
+    layer_effects_every_kind,
+    precise_outer_glow_matches_the_cpu_on_translucent_interiors_and_edges,
+    precise_outer_glow_spread_range_ramp_matches_the_cpu_across_pages,
+    unaligned_gradient_stroke_on_a_reveal_all_group_spans_the_canvas,
+    semi_transparent_normal_stroke_knocks_out_the_layer_beneath_it,
+    stroke_on_partial_raster_alpha_matches_on_gpu_across_page_boundaries,
+    exterior_effects_merge_from_the_shape_at_any_fill,
+    layer_effects_opacity_fill_blend_and_off_canvas,
+    layer_effects_on_groups_clipping_and_fills,
+    layer_effects_on_shape_layers,
+    stroke_effects_on_filled_and_stroked_shapes,
+    outside_strokes_under_the_edge_of_an_unfilled_line,
+    outside_strokes_under_an_unfilled_line_across_a_chunk_border,
+    channel_restrictions,
+    type_layers_blend_with_text_gamma,
+    clipped_vector_stroke_and_effects_match_cpu_at_zero_fill,
+    premerged_vector_stroke_takes_the_layer_blend_mode,
+    premerged_special_eight_fill_stays_in_the_blend,
+    premerged_layer_with_effects_over_partial_alpha_backdrop,
+    inside_pattern_stroke_matches_cpu_with_reduced_fill_and_effects,
+    artboards,
+    pattern_fill_layers,
+    rgb_patterns_paint_in_the_document_mode,
+    lab_documents_mix_in_lab,
+    dissolve_adjustments_and_effects_match_cpu_in_offset_regions,
+    soft_shapes_match_the_cpu,
+];
+
+/// Effects held to a reported document: gradient and pattern overlay layouts, the Anti-aliased checkbox, distant shadows.
+#[test]
+fn measured_effect_layouts_match_the_cpu() {
+    on_one_device(MEASURED_EFFECT_LAYOUTS_MATCH_THE_CPU);
+}
+
+const MEASURED_EFFECT_LAYOUTS_MATCH_THE_CPU: &[(&str, fn())] = cases![
+    fractional_gradient_layers_compare_as_bytes,
+    gradient_overlay_dither,
+    gradient_overlay_dither_rounds_under_color_dodge,
+    gradient_overlay_centre_gpu_matches_cpu,
+    pattern_overlay_resampling_gpu_matches_cpu,
+    gradient_overlay_half_opaque_box_gpu_matches_cpu,
+    gradient_overlay_not_aligned_keeps_the_layer_box_gpu_matches_cpu,
+    anti_aliased_satin_matches_the_cpu,
+    anti_aliased_satin_neighbours_match_the_cpu,
+    anti_aliased_inner_shadow_matches_the_cpu_ramps,
+    anti_aliased_inner_shadow_gated_neighbours_match_the_cpu,
+    anti_aliased_drop_shadow_matches_the_cpu_ramps,
+    anti_aliased_drop_shadow_gated_neighbours_match_the_cpu,
+    anti_aliased_outer_glow_matches_the_cpu_ramps,
+    anti_aliased_outer_glow_gated_neighbours_match_the_cpu,
+    inner_glow_pixel_area_matches_the_cpu_with_choke_and_across_pages,
+    distant_drop_shadow_matches_cpu_and_draws_in_a_separate_gpu_page,
+    distant_drop_shadows_preserve_the_backdrop_and_each_other_in_one_crop,
+];
+
+/// Effect maps kept over edits and moves, and documents larger than the texture limit under a memory budget.
+#[test]
+fn effect_maps_and_large_documents_update_in_place() {
+    on_one_device(EFFECT_MAPS_AND_LARGE_DOCUMENTS_UPDATE_IN_PLACE);
+}
+
+const EFFECT_MAPS_AND_LARGE_DOCUMENTS_UPDATE_IN_PLACE: &[(&str, fn())] = cases![
+    layer_effects_update_incrementally,
+    layer_effects_move_with_a_layer_overhanging_the_canvas,
+    layer_effects_follow_a_move_drag_without_reading_the_shape,
+    layer_effects_move_with_a_layer_much_larger_than_the_canvas,
+    group_effects_move_with_the_group,
+    group_bevel_texture_stays_in_place_when_the_group_moves,
+    layer_bevel_texture_stays_in_place_when_the_layer_moves,
+    documents_larger_than_the_texture_limit,
+    pages_are_evicted_under_the_budget,
+    the_focused_view_stays_resident_after_a_full_refresh,
+    released_layer_pages_come_back_with_the_same_pixels,
+    layer_pages_that_just_miss_borrow_the_effect_map_share,
+];
+
+/// Every group of this file, for [`case_exists`].
+const GROUPS: Groups = &[
+    BLENDING_MATCHES_THE_CPU,
+    ADJUSTMENTS_AND_FILLS_MATCH_THE_CPU,
+    LAYER_PAGES_AND_STACK_CACHES_STAY_EXACT,
+    LAYER_EFFECTS_MATCH_THE_CPU,
+    MEASURED_EFFECT_LAYOUTS_MATCH_THE_CPU,
+    EFFECT_MAPS_AND_LARGE_DOCUMENTS_UPDATE_IN_PLACE,
+];

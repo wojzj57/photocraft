@@ -151,11 +151,6 @@ impl Compositor {
         for part in &cells {
             uniform_buffer_len(grid_rect_count(*part, self.chunk)?, plan.passes.len(), buffer_limit)?;
         }
-        let mut runs = batch_runs(&plan);
-        if !flush {
-            let remaining = super::paging::after_uniforms(region, side, self.chunk, plan.passes.len(), FLUSH_BYTES)?;
-            super::rgb8::check_uploads(doc, &steps, &runs, region, side, remaining)?;
-        }
         if self.frame == 0 {
             // The first submission after device creation is dropped on some drivers (RADV),
             // which would render the first frame black; land it on an empty buffer instead.
@@ -173,14 +168,18 @@ impl Compositor {
         // Runs of plain layers drawn as one pass each (`fs_layerbatch`). The grouping is the same
         // for every render of this plan, so a layer's bits don't depend on the cache: renders
         // capture and resume only where a run starts.
+        let mut runs = batch_runs(&plan);
+        if !flush {
+            let remaining = super::paging::after_uniforms(region, side, self.chunk, plan.passes.len(), FLUSH_BYTES)?;
+            super::rgb8::check_uploads(doc, &steps, &runs, region, side, remaining)?;
+        }
         let (checkpoint, suffix) = if flush {
             // The stack above shares the lower-stack allowance: zero switches both off.
-            let enabled = self.prefix.budget() > 0;
-            let suffix = self.suffix.prepare(doc, &plan, &plan.checkpoints, enabled).filter(|u| {
-                // Never split the uncached run to try a suffix which can
-                // become non-affine when the edited layer turns opaque.
-                !steps.passes.values().any(|&i| i >= u.at.pass_end) || run_starts(&runs).get(u.at.pass_end) == Some(&true)
-            });
+            let enabled = self.foreground_composite_caching && self.prefix.budget() > 0;
+            let suffix = self
+                .suffix
+                .prepare(doc, &plan, &plan.checkpoints, enabled)
+                .filter(|u| !steps.passes.values().any(|&i| i >= u.at.pass_end) || run_starts(&runs).get(u.at.pass_end) == Some(&true));
             // Hiding the edited layer removes its passes, which regroups the runs above it: end
             // any run that would cross the cached boundary, so the executor can stop there.
             if let Some(u) = suffix {
@@ -195,11 +194,11 @@ impl Compositor {
 
         // Effect maps of whole regions first (they may render group shapes through sub-plans);
         // regions larger than the limit are built per cell below.
-        let paged: Vec<bool> = plan.fx.iter().map(|f| self.fx_paged(f.region)).collect();
+        let paged: Vec<bool> = plan.fx.iter().map(|f| self.fx_paged(f)).collect();
         let aprons: Vec<i32> = plan.fx.iter().zip(&paged).map(|(f, &pg)| if pg { Self::fx_apron(doc, f) } else { 0 }).collect();
         for (f, &pg) in plan.fx.iter().zip(&paged) {
             if !pg {
-                self.sync_fx(device, queue, encoder, doc, f, (f.layer.id, None), f.region, &mut stats)?;
+                self.sync_fx(device, queue, encoder, doc, f, f.key(None), f.region, &mut stats)?;
             }
         }
         let fr = self.frame_res(device, queue, canvas, &plan)?;
@@ -220,7 +219,7 @@ impl Compositor {
         let mut last_submit: Option<wgpu::SubmissionIndex> = None;
         // Work recorded and bytes evicted since the last submit.
         let (mut work, mut freed) = (0u64, 0u64);
-        for part in cells.into_iter().flat_map(|page| super::paging::grid_windows(page, side)) {
+        for part in cells {
             self.stamp += 1;
             let cell = (part.x0.div_euclid(page as i32), part.y0.div_euclid(page as i32));
             let cr = cell_rect(cell, page);
@@ -230,7 +229,7 @@ impl Compositor {
                     continue;
                 }
                 let window = pf.inflate(aprons.get(i).copied().unwrap_or(0)).intersect(&f.region);
-                self.sync_fx(device, queue, encoder, doc, f, (f.layer.id, Some(cell)), window, &mut stats)?;
+                self.sync_fx(device, queue, encoder, doc, f, f.key(Some(cell)), window, &mut stats)?;
             }
             let chunks = grid_rects(part, self.chunk);
             stats.chunks += chunks.len();
@@ -302,7 +301,7 @@ impl Compositor {
         let frame = self.frame;
         let live: std::collections::HashSet<LayerId> = doc.walk().into_iter().map(|(_, _, l)| l.id).collect();
         self.residents.retain(|(id, _, _), r| r.doc != doc.id || r.last_used == frame || live.contains(id));
-        self.fx.retain(|(id, _), e| e.doc != doc.id || e.last_used == frame || live.contains(id));
+        self.fx.retain(|(id, _, _), e| e.doc != doc.id || e.last_used == frame || live.contains(id));
         stats.evicted += self.evict().0;
         self.temps.retain(|(_, used)| frame.saturating_sub(*used) < 240);
         self.evict_patterns();
@@ -359,6 +358,13 @@ impl Compositor {
             }
         }
         (n, freed)
+    }
+
+    /// Free the resident layer pages. When the CPU draws a refresh on a GPU that shares the
+    /// system's memory, they are an unused second copy of the layers, in the room the document's
+    /// own tiles need; the next edit in the view uploads what it shows again.
+    pub fn release_pages(&mut self) {
+        self.evict_residents(0, 0, None);
     }
 
     /// Drop least recently used resident pages until `incoming` more bytes fit in `budget`.

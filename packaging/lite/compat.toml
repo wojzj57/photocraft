@@ -10,11 +10,11 @@ recipeId = "io-bytes-v1"
 # Documentation only: the workspace version at which these four layout families were audited.
 # A pure patch-version bump reuses them; the real version is read from the input and is never gated.
 inputsVersion = "0.24.6"
-kitSha256 = "9f1e959724f04fd7ba8d6b5ef9892cda17f194b780dd213e4542b328e14d7cf8"
-recipeSha256 = "377282ed4dfcec54501ec8952d4e666b9265171b7cc286a4bf45fdb689c7fd1e"
-adapterSha256 = "ee2ad4bd0c3c88fd0d0b4c168e7e34bf47e03b8b0ca655f16d5c87c2291d49af"
+kitSha256 = "7c94f7a170e4a8e93191f0d3193af56ae5a27f4c8f595df82e170bdd5d5b5d8f"
+recipeSha256 = "e76ae99a996045c140c38765172d06ff4402eb037514a86f8d7cd0a294f98a13"
+adapterSha256 = "260795ff55ae6742b70805549f1cb6c5322e43e61a99454763259747294b60dc"
 buildRsSha256 = "272c3fbc642fe0a900deb7b05915cdd9fb94df0b24c761abe1d9a42b35d53153"
-bindingSha256 = "c7a3da891e7a6080e23f234dee3f8e6a5ffaa20f7032b0da626322c4734daf6e"
+bindingSha256 = "a2a8067ce1f657697956a2582a10be337b8b66ebb0b375a732d8d9bad7b6128e"
 cliEntrySha256 = "59bc79e8e23a953f21671f3d09ec86d935255f1d3f2894b562f485a22fc441a7"
 cliCmdSha256 = "1721281e93b495a85bcef4c549bb1c918baddaf7e8aa9a6b26768c7c4bfd3d21"
 cliLauncherSha256 = "af579d308d442707a067b747c66c8032bc695b139032f0f0e88af6392caa9921"
@@ -23,7 +23,7 @@ cliContractSha256 = "d43c64cae296de8cc8751e8c20e87c92ad753f622eee8496006ff0e525a
 cliSmokeSha256 = "f42f97218fc777f22c204006169d23d4b2f1ba665e91bf621f07ec1a9dcd9bfc"
 
 anchorImportSha256 = "7badd2402fee6cea3ad82654c7c1dda4c8b447d2e92c3f678a768d1e41673e22"
-anchorExportSha256 = "395c52903ce47a2b4698587a673abd104c63cc07ad9e33aeddf0140437ed04d9"
+anchorExportSha256 = "e4180188eb34d614d106ee4447019fcb6b8a39d770fbb3fefe409dc3e32038c1"
 
 [inputFonts]
 "Inter-Regular.ttf" = "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82"
@@ -124,3 +124,26 @@ lockSha256 = "version-normalized"
 "Cargo.lock" = "4facb955e3d7c8b9c6196f1deb603b8f7f3c4d7cbfc1874384e8db16c118d9d0"
 "crates/io/Cargo.toml" = "3095c13501a3bfc4afbde9175fcd7d20b92f68cf0329c7b3f64242543abce428"
 "crates/io/src/lib.rs" = "1a9d3465a883951991c2701023cb4c990dcf30e60eeb3cb037908ecf267bd010"
+
+[[inputs]]
+id = "fork-v0.25.0-upstream-plus-rgb8"
+kind = "git-and-snapshot"
+version = "0.24.6"
+recipeId = "io-bytes-v1"
+sixSha256 = "c0958e621c50107dda6227921b776004efa6694322a6f340f139cb16b562395c"
+contentSha256 = "41c77e097949d84030b9af79b238da0183d7ddbba2f01685d1f215b65aa6f5c6"
+lockSha256 = "version-normalized"
+
+[inputs.front]
+".cargo/config.toml" = "77ed544f1a042c729cf9a8d9160f39741c590d2820762f3189e7d43e6786bb1c"
+"Cargo.lock" = "725b2cc43903ce9d988a0225ffaede48a9cfa29395598c2da41192f160c1f553"
+"Cargo.toml" = "5d755349b10cc98b7f9b834d63ef14013d1e230a01f4982f3c43d7ee2ff354c6"
+"crates/io/Cargo.toml" = "b78e45296deff26f92a9a7f41e65b60ce968fc2f7435b1f150498d46b5e6041e"
+"crates/io/src/lib.rs" = "7d1ed803084549d2c64fdb5bbde6d45a16fa9ba9dbb74d044473be10c3c447b4"
+"rust-toolchain.toml" = "39376d30e9b311fea299614d9f137427805c06e0a6c707668a891225a7ac06c7"
+
+[inputs.post]
+"Cargo.lock" = "e5ed79f8573916f1ea0ef1951dc582b6c22d95a1ca0c05f1747d8145b5ef1fe6"
+"Cargo.toml" = "be4e8c2000bee82c5284dc3d599907cba0fb0e38973d76663d309e1793b5c0c6"
+"crates/io/Cargo.toml" = "afe765ca22a13a7c57343a353bec585756a937bc1c9220c95e2345b479a6fd1d"
+"crates/io/src/lib.rs" = "6c8ba916be4705b4894a5add43079732c31c83fb1a4387807098b2f9c539506e"

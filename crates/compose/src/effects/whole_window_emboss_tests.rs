@@ -57,7 +57,17 @@ fn maps(shape: &Map, b: &Bevel, t: f32) -> Vec<Map> {
 fn document_maps(doc: &Document, shape: &Map, rect: Rect, fx_rgb8: bool) -> Vec<Map> {
     let patterns = PreparedPatterns::new(&doc.patterns, PREPARED_PATTERN_BYTES);
     let tex = TextureCtx { rect, patterns: &doc.patterns, anchor: (0.0, 0.0) };
-    build_maps_prepared(&doc.layers[0], shape.v.clone(), rect, &doc.global_light, &tex, &patterns, fx_rgb8).per[0].clone()
+    build_maps_prepared(
+        &doc.layers[0],
+        shape.v.clone(),
+        rect,
+        &doc.global_light,
+        &tex,
+        &patterns,
+        crate::effects::BuildContext { fx_rgb8, stroke_canvas: None },
+    )
+    .per[0]
+        .clone()
 }
 
 #[test]
@@ -230,7 +240,7 @@ fn whole_window_blend_non_target_preserves_contour_and_soften_order() {
     // The contour really changes the height (otherwise this would be a vacuous control).
     let mut h = shape.clone();
     tent(&mut h, bevel_geom(&b).width);
-    let mapped = super::paint::apply_lut(h.clone(), Some(super::paint::bevel_contour_lut(b.contour.as_ref().unwrap())));
+    let mapped = super::paint::apply_lut(h.clone(), super::paint::bevel_contour_lut(&b));
     let changed = h.v.iter().zip(&mapped.v).filter(|(a, b)| (*a - *b).abs() > 0.01).count();
     assert!(changed > 0, "contour is non-linear at some pixel");
     // A non-RGB8 document and Stroke Emboss never enter the blend.
@@ -346,7 +356,7 @@ fn whole_window_blend_contour_then_soften_has_an_independent_reference() {
     // Independent height pipeline, step by step, in the original order.
     let mut h = shape.clone();
     tent(&mut h, bevel_geom(&b).width);
-    let mut hc = super::paint::apply_lut(h, Some(super::paint::bevel_contour_lut(&bc)));
+    let mut hc = super::paint::apply_lut(h, super::paint::bevel_contour_lut(&b));
     tent(&mut hc, b.soften);
     let (se, ce) = b.altitude.to_radians().sin_cos();
     let lv = [b.angle.to_radians().cos() * ce, -b.angle.to_radians().sin() * ce, se];
