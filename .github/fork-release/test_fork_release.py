@@ -1599,11 +1599,12 @@ class TestRehearsalProducts(Base):
                         self.root)
 
     def read_back(self, identity, originals, *, inventory_zip=zip_bytes,
-                  run_fields=None, observed_workflow=None):
+                  run_fields=None, observed_workflow=None, main=None):
         import form_rehearsal as form
         import github_api as ga
         import rehearsal_inventory as ri
         import rehearsal_readback as rr
+        import rehearsal_source as rs
         import urllib.parse
 
         def document(name, value):
@@ -1611,13 +1612,18 @@ class TestRehearsalProducts(Base):
             path.write_text(json.dumps(value), encoding="utf-8")
             return path
 
-        main = sim.workflow_contents(main=True)
-        source = {**identity, "U": U, "T": T, "M": M, "workflow-sha": main["sha"],
-                  "workflow-contents": main,
-                  "workflow-path": fr.WORKFLOW_PATH, "workflow-id": fr.WORKFLOW_ID,
-                  "shared-pin": fr.SHARED_PIN, "published_at": self.source.published_at,
-                  "referenced-workflows": workflow_refs(rr.REHEARSAL_REF),
-                  "tag": TAG, "prerelease": False}
+        if main is None:
+            main = sim.workflow_contents(main=True)
+        repo = {"id": fr.REPOSITORY_ID, "full_name": fr.REPOSITORY}
+        run = dict(id=R, workflow_id=rr.WORKFLOW_ID, name=rr.WORKFLOW_NAME,
+                   event="push", path=rr.WORKFLOW_PATH, head_branch=rr.HEAD_BRANCH,
+                   head_sha=F, run_attempt=B, status="in_progress", conclusion=None,
+                   actor=dict(id=fr.ACTOR_ID, login=fr.ACTOR, type=fr.ACTOR_TYPE),
+                   referenced_workflows=workflow_refs(rr.REHEARSAL_REF),
+                   repository=repo, head_repository=repo)
+        tag = dict(ref=REF, object=dict(type="commit", sha=T))
+        anchor = dict(sha=M, tree={"sha": "5" * 40})
+        source = rs.build(identity, self.snapshot["upstream"], tag, anchor, main, run=run)
         result = ri.compose(identity=document("identity", identity),
                             originals=document("originals", originals),
                             source=document("source", source), out=self.root / "inventory")
@@ -1628,19 +1634,13 @@ class TestRehearsalProducts(Base):
         for job in self.jobs:
             job.update(status="completed", conclusion="success")
         base = ga.REPO + "/actions/runs/" + R
-        repo = {"id": fr.REPOSITORY_ID, "full_name": fr.REPOSITORY}
         responses = {
-            base: dict(id=R, workflow_id=rr.WORKFLOW_ID, name=rr.WORKFLOW_NAME,
-                       event="push", path=rr.WORKFLOW_PATH, head_branch=rr.HEAD_BRANCH,
-                       head_sha=F, run_attempt=B, status="completed", conclusion="success",
-                       actor=dict(id=fr.ACTOR_ID, login=fr.ACTOR, type=fr.ACTOR_TYPE),
-                       referenced_workflows=workflow_refs(rr.REHEARSAL_REF),
-                       repository=repo, head_repository=repo),
+            base: dict(run, status="completed", conclusion="success"),
             base + "/artifacts": dict(artifacts=self.rows, total_count=len(self.rows)),
             base + "/attempts/1/jobs": dict(jobs=self.jobs, total_count=len(self.jobs)),
             ga.UPSTREAM + "/releases/" + U: dict(self.snapshot["upstream"], name=V, body="test"),
-            ga.UPSTREAM + "/git/ref/tags/" + TAG: dict(ref=REF, object=dict(type="commit", sha=T)),
-            ga.REPO + "/git/commits/" + M: dict(sha=M),
+            ga.UPSTREAM + "/git/ref/tags/" + TAG: tag,
+            ga.REPO + "/git/commits/" + M: anchor,
             ga.REPO + "/contents/" + fr.WORKFLOW_PATH: main,
         }
 
@@ -1663,6 +1663,29 @@ class TestRehearsalProducts(Base):
         return form.read_rehearsal(ga.Client(get), build_id=R, build_attempt=B,
                                    caller=fr.REPOSITORY, ref=rr.REHEARSAL_REF,
                                    task_label=fr.REHEARSAL_JOB_SET.label, workdir=work)
+
+    @staticmethod
+    def integrated_workflow():
+        import base64
+        raw = (Path(__file__).parents[2] / fr.WORKFLOW_PATH).read_bytes().replace(b"\r\n", b"\n")
+        return dict(path=fr.WORKFLOW_PATH, type="file", size=len(raw), encoding="base64",
+                    sha=hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest(),
+                    content=base64.b64encode(raw).decode("ascii"))
+
+    def test_rehearsal_with_integrated_main_reaches_receipt(self):
+        batch = self.read_back(*self.collect(), main=self.integrated_workflow())
+        self.assertTrue(batch.handles_verified)
+        self.assertFalse(batch.history_complete)
+        self.assertEqual(len(batch.assets), 29)
+
+    def test_legacy_four_job_caller_is_not_a_main_anchor(self):
+        with self.assertRaisesRegex(fr.Refuse, "unreviewed fork release workflow"):
+            self.read_back(*self.collect(), main=sim.workflow_contents(main=False))
+
+    def test_old_inventory_cannot_switch_to_another_reviewed_main_blob(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "workflow"):
+            self.read_back(*self.collect(), observed_workflow=self.integrated_workflow())
 
     def test_step_outputs_bind_a_large_platform_product_through_the_receipt(self):
         import github_api as ga

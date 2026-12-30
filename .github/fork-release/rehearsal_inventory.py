@@ -256,9 +256,7 @@ def _meta(doc, name):
 
 def check_platform_members(infos, expected):
     """Only the reviewed platform filenames get the per-asset budget."""
-    return fr.check_declared_members(
-        infos, frozenset(expected), per_member={key: ga.MAX_UPLOAD_READ for key in expected},
-        total_limit=8 * 1024**3)
+    return ga._check_platform_members(infos, expected)
 
 
 def verify_parity_products(raw: bytes, *, snapshot, handles, version, head, tree,

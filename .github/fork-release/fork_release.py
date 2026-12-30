@@ -70,6 +70,8 @@ SHARED_WORKFLOWS = "storytold/craft-common-actions/.github/workflows/"
 # the tag's own caller. A move of either file needs a new review.
 MAIN_SHARED_LAYOUT = "50fca23391caf8adb8e575d605cfd2c1067fdb5200be9c19da34d3944b288ee9"
 LOCAL_PLATFORM_LAYOUT = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
+TAG_LAYOUT = "345efa87847121a523deec9b123d31904bca3f6246564331d1a9d147d72a5723"
+TAG_WORKFLOW = "Fork release artifacts"
 PRODUCTION_ATTEMPT = "1"  # B is always 1; retries may only repeat the draft job
 EVENT = "workflow_dispatch"
 
@@ -143,7 +145,7 @@ HISTORICAL_JOB_SET = JobSet(
 )
 
 # PROPOSED NEW-TASK CONTRACT, for the future separately reviewed workflow.
-# `fork-release.yml` is NOT wired yet, so these expanded names are a strict
+# The write job is NOT wired, so these expanded names are a strict
 # offline contract to be independently reconciled with the final YAML before
 # any dispatch. The Lite workflow_call jobs are expanded like the shared
 # `platforms / ...` jobs; no broad `lite` prefix is ever accepted.
@@ -197,7 +199,37 @@ class TaskContext:
     @property
     def phase_job(self) -> str:
         return {"inventory-collection": "inventory",
+                "inventory-readback": "inventory",
                 "draft-entry": "draft"}.get(self.phase, "")
+
+
+
+# The local callee itself names its jobs "platforms / ...". GitHub also
+# prefixes each with the caller ID. This dispatch has no draft or skip rows.
+TAG_JOBS = JobSet(
+    label="fork-tag-read-only-v1", write_job="", skipped=frozenset(),
+    expected=frozenset({
+        "validate", "credits / refresh", "parity", "inventory",
+        "lite / Build Lite ZIP (read-only)",
+        "lite / Verify downloaded artifact (independent)",
+        *("platforms / platforms / " + role for role in (
+            "version", "Git dependencies come from storytold", "Windows x64",
+            "Windows arm64", "Linux x86_64", "Linux aarch64", "Linux riscv64",
+            "Web (wasm)", "FreeBSD x86_64", "FreeBSD aarch64", "Arch Linux x86_64",
+            "Arch Linux aarch64", "Flatpak x86_64", "Flatpak aarch64")),
+    }),
+    # Only these upstream results go into the report. All 20 roles are
+    # independently checked, including inventory after the run finishes.
+    verdicts=("validate:success", "credits / refresh:success",
+              "lite / Verify downloaded artifact (independent):success",
+              "parity:success"))
+TAG_COLLECTION = TaskContext("same-run-readonly", TAG_JOBS, phase="inventory-collection")
+TAG_READBACK = TaskContext("same-run-readonly", TAG_JOBS, phase="inventory-readback")
+TAG_COMPLETE = TaskContext("completed-run-readonly", TAG_JOBS, phase="tag-completed")
+
+
+def is_tag_reader(task) -> bool:
+    return task is TAG_COLLECTION or task is TAG_READBACK or task is TAG_COMPLETE
 
 
 # Three FIXED call points, never an input-supplied relaxed mode. The phase is
@@ -338,12 +370,20 @@ def workflow_bytes(contents: dict) -> bytes:
 
 
 def release_shared_pin(contents: dict, *, main: bool) -> str:
+    # The integrated caller can also be the rehearsal's main anchor.
+    # Its platforms are local. The older four-job layout remains F-only.
+    if hashlib.sha256(workflow_bytes(contents)).hexdigest() == TAG_LAYOUT:
+        return _release_pin(contents, main=False, local_layout=TAG_LAYOUT)
+    return _release_pin(contents, main=main, local_layout=LOCAL_PLATFORM_LAYOUT)
+
+
+def _release_pin(contents: dict, *, main: bool, local_layout: str) -> str:
     """Check the entire reviewed declaration, then each job-level uses target."""
     blob = workflow_bytes(contents)
     digest = hashlib.sha256(blob).hexdigest()
     if main and digest == MAIN_SHARED_LAYOUT:
         platform = SHARED_WORKFLOWS + "release.yml@" + SHARED_PIN
-    elif not main and digest == LOCAL_PLATFORM_LAYOUT:
+    elif not main and digest == local_layout:
         platform = "./.github/workflows/fork-platforms.yml"
     else:
         raise Refuse("unreviewed fork release workflow definition")
@@ -800,7 +840,7 @@ def observed_verdicts(snapshot: dict, task: TaskContext) -> tuple:
     their own job-row logic before this function is reached.
     """
     js = task.job_set
-    if task is not INVENTORY_COLLECTION:
+    if task is not INVENTORY_COLLECTION and not is_tag_reader(task):
         return tuple(f"{v.split(':')[0]}:success" for v in js.verdicts)
     jobs = snapshot.get("jobs")
     if not isinstance(jobs, list):
@@ -813,7 +853,8 @@ def observed_verdicts(snapshot: dict, task: TaskContext) -> tuple:
                 if v.split(":")[0] != task.phase_job
                 and rows.get(v.split(":")[0], {}).get("conclusion") == "success"
                 and rows[v.split(":")[0]].get("status") == "completed")
-    if len(out) != len(js.verdicts) - 1 or task.phase_job in {
+    expected_count = len(js.verdicts) if is_tag_reader(task) else len(js.verdicts) - 1
+    if len(out) != expected_count or task.phase_job in {
             v.split(":")[0] for v in out}:
         raise Refuse("first collection cannot derive its observed verdicts")
     return out
@@ -941,7 +982,8 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
     source; no in-progress run is accepted by accident.
     """
     J = str(snapshot.get("write_attempt", 1))
-    if not isinstance(task, TaskContext) or task not in (
+    tag_reader = is_tag_reader(task)
+    if not isinstance(task, TaskContext) or not tag_reader and task not in (
             COMPLETED_RUN_TASK, INVENTORY_COLLECTION, SAME_RUN_DRAFT,
             PUBLISHER_FINAL, REHEARSAL_READ_TASK):
         raise Refuse("unknown or unreviewed task context")
@@ -984,7 +1026,11 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
     _utc(s.enabled_since)
     if s.tag in s.excluded_history or s.upstream_release_id in s.excluded_history:
         raise Refuse("historical release excluded by the trusted config")
-    if tuple(s.verdicts) != js.verdicts:
+    if tag_reader:
+        if J != "1" or snapshot.get("trusted_record") is not None or s.verdicts:
+            raise Refuse("tag reader requires attempt one and no handoff or predicted verdicts")
+        canonical_positive_id(s.lite_artifact_id, "Lite ID")
+    elif tuple(s.verdicts) != js.verdicts:
         raise Refuse("a required job verdict is not an explicit success")
 
     # Upstream Release by decimal ID: public, non-draft, same tag, same T.
@@ -1023,14 +1069,17 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
     # shape. Every NEW_TASK_JOB_SET checkpoint (same-run write AND the
     # completed-run PUBLISHER_FINAL final check) requires BOTH exact facts;
     # a single missing value or a conflict value is never trusted evidence.
-    if task.job_set is NEW_TASK_JOB_SET and (
+    if (task.job_set is NEW_TASK_JOB_SET or tag_reader) and (
             "triggering_actor_id" not in r or "triggering_actor_type" not in r):
         raise Refuse("retry-source identity is absent from the new contract read-back")
     # Triggering actor != run identity != draft author. `triggering_actor` is
     # the real run API's object login (the dispatcher); the GITHUB_TOKEN's
     # /user identity is separately checked by the adapter's _authorization_ok;
     # the draft author comes from the Release read-back in draft_plan.
-    if r.get("status") != ("in_progress" if task.mode == "same-run-write" else "completed"):
+    if tag_reader and (r.get("name") != TAG_WORKFLOW or
+                       (task is not TAG_COMPLETE and r.get("conclusion") is not None)):
+        raise Refuse("tag workflow name or in-progress conclusion mismatch")
+    if r.get("status") != ("completed" if task.mode == "completed-run-readonly" else "in_progress"):
         raise Refuse("run is not in the state required by the task mode")
     if task.mode == "completed-run-readonly" and r.get("conclusion") != "success":
         raise Refuse("a completed run does not have a successful final state")
@@ -1070,7 +1119,8 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
     if r.get("tree_sha") != s.tree_sha or r.get("workflow_sha") != s.workflow_sha:
         raise Refuse("candidate tree Y or workflow SHA mismatch")
     definition = r.get("workflow_contents")
-    if release_shared_pin(definition, main=False) != s.shared_pin \
+    layout = TAG_LAYOUT if tag_reader else LOCAL_PLATFORM_LAYOUT
+    if _release_pin(definition, main=False, local_layout=layout) != s.shared_pin \
             or definition["sha"] != s.workflow_sha:
         raise Refuse("tag workflow declaration differs from the approved source")
     check_workflow_calls(r.get("referenced_workflows"), head=s.source_sha,
@@ -1261,7 +1311,7 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
         _check_sha256(lo.get(k, ""))
     if not isinstance(lo.get("artifact-id"), str) or not DECIMAL_RE.fullmatch(lo["artifact-id"]):
         raise Refuse("Lite artifact-id is not a canonical decimal ID")
-    if task.mode == "same-run-write" and lo["artifact-id"] != s.lite_artifact_id:
+    if (task.mode == "same-run-write" or tag_reader) and lo["artifact-id"] != s.lite_artifact_id:
         raise Refuse("Lite artifact ID differs from the real run identity")
     lite_art = [a for a in arts if str(a.get("id")) == lo["artifact-id"]]
     if len(lite_art) != 1 or lite_art[0].get("name") != want_lite["artifact-name"] \
@@ -1293,7 +1343,7 @@ def validate_source(s: Source, snapshot: dict, task: TaskContext = COMPLETED_RUN
     # both first-pass entries (no recursion: this is a pure job-row gate),
     # and report only OBSERVED verdicts, never its own success. All other
     # tasks keep the reviewed FUTURE final contract (four successes).
-    if task is INVENTORY_COLLECTION:
+    if task is INVENTORY_COLLECTION or tag_reader:
         check_first_collection_jobs(snapshot, task)
     verdicts = observed_verdicts(snapshot, task)
     return {"version": s.version, "tag": s.tag, "source_sha": s.source_sha,
@@ -1879,10 +1929,10 @@ def generate_first_pass(s: Source, snapshot: dict, fingerprints: dict,
                         task: TaskContext, observed: tuple) -> dict:
     """PRODUCTION first-pass generator (task identity unchanged).
 
-    The pure algorithm is shared with the read-only rehearsal collection via
-    `_first_pass_data`; nothing here is relaxed, and no new task is admitted.
+    The pure algorithm also serves the fixed, read-only tag reader and the
+    separate branch rehearsal. Neither receives a write handoff.
     """
-    if task is not INVENTORY_COLLECTION:
+    if task is not INVENTORY_COLLECTION and task is not TAG_COLLECTION and task is not TAG_COMPLETE:
         raise Refuse("first-pass generator needs the reviewed collection task")
     return _first_pass_data(s, snapshot, fingerprints, archive_rows, pa,
                             report_bytes, report, cases, evidence,
@@ -2064,6 +2114,8 @@ def mac_runner_evidence(row: dict) -> bool:
 def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> tuple:
     """Strict B=J=1 first-collection job rows, from the trusted REST view.
 
+    TAG_JOBS has exactly 20 local roles, no skipped rows and no draft.
+    Only the final form read requires inventory itself to have succeeded.
     The frozen v1 NEW_TASK_JOB_SET has 21 expected names; excluding the one
     write job (`draft`) leaves 20 production roles. 19 must be real
     completed/success rows (12 expanded platform outputs, Git dependencies,
@@ -2080,7 +2132,7 @@ def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> tuple:
     names the reviewed FUTURE final contract and must still be enforced by
     completed-run checks.
     """
-    if task is not INVENTORY_COLLECTION:
+    if task is not INVENTORY_COLLECTION and not is_tag_reader(task):
         raise Refuse("first-collection job check needs the reviewed task")
     js = task.job_set
     jobs = snapshot.get("jobs")
@@ -2106,7 +2158,7 @@ def check_first_collection_jobs(snapshot: dict, task: TaskContext) -> tuple:
         job_ids.add(jid)
         check_ids.add(cid)
         # A real GET-derived check ID must equal the exact reviewed URL.
-        if j.get("check_run_url"):
+        if is_tag_reader(task) or j.get("check_run_url"):
             if check_run_id_from_url(j["check_run_url"], REPOSITORY) != cid:
                 raise Refuse("check_run_url disagrees with the derived check_run_id")
         rows[name] = j
@@ -2478,6 +2530,8 @@ def draft_plan(s: Source, snapshot: dict, expected: dict,
     is considered. Any read uncertainty, unknown asset, published release,
     source mismatch or ambiguity stops all writes.
     """
+    if is_tag_reader(task):
+        raise Refuse("the read-only tag report cannot authorize a draft")
     validate_source(s, snapshot, task)
     if receipt is None:
         raise Refuse("no externally reviewed first-production receipt")

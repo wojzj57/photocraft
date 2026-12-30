@@ -93,3 +93,124 @@ jobs:
     uses: ./.github/workflows/lite.yml
     with:
       expected_source_sha: ${{ github.sha }}
+
+  parity:
+    needs: [validate, credits, platforms, lite]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+      UPSTREAM_RELEASE_ID: ${{ inputs.upstream_release_id }}
+      CREDITS_NAME: ${{ needs.credits.outputs.artifact-name }}
+      LITE_OUTPUTS: ${{ toJSON(needs.lite.outputs) }}
+    outputs:
+      report: ${{ steps.compare.outputs.report }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify tag and download the exact Web and Lite carriers
+        shell: bash
+        env:
+          ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TREE_SHA="$(git rev-parse 'HEAD^{tree}')"
+          export TREE_SHA
+          python3 -I -S -B .github/fork-release/tag_inventory.py prepare
+      - name: Prepare the exact pinned consumer (read-only)
+        shell: bash
+        env:
+          CONSUMER_COMMIT: 28abc4eda40322866b55efbfd4f17d4e26c61f5e
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout \
+            https://github.com/wojzj57/ag-psd.git "$RUNNER_TEMP/consumer"
+          git -C "$RUNNER_TEMP/consumer" checkout --detach "$CONSUMER_COMMIT"
+          cd "$RUNNER_TEMP/consumer"
+          npm ci --ignore-scripts
+          npm rebuild canvas
+          ./node_modules/.bin/tsc --project tsconfig.json
+      - name: Compare all seven cases and preserve the original report bytes
+        id: compare
+        shell: bash
+        run: |
+          set -euo pipefail
+          pair="$RUNNER_TEMP/tag-pair"
+          python3 -I -S -B .github/actions/lite-parity/entrypoint.py \
+            --mode production --identity "$pair/identity.json" \
+            --web-outer "$pair/web.zip" --web-metadata "$pair/web.json" \
+            --lite-outer "$pair/lite.zip" --lite-metadata "$pair/lite.json" \
+            --consumer "$RUNNER_TEMP/consumer" \
+            --consumer-lock "$RUNNER_TEMP/consumer/package-lock.json" \
+            --fixtures packaging/lite/fixtures --fonts-dir assets/fonts \
+            --compat-toml packaging/lite/compat.toml \
+            --scratch "$RUNNER_TEMP/parity-scratch" \
+            --report-out "$RUNNER_TEMP/parity-report"
+          report="$RUNNER_TEMP/parity-report/parity.json"
+          test -s "$report" && test "$(stat -c %s "$report")" -le 65536 || exit 1
+          raw="$(base64 -w0 "$report")"
+          echo "report=$raw" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-parity-${{ github.run_id }}-1
+          path: ${{ runner.temp }}/parity-report/parity.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+  inventory:
+    needs: [validate, credits, platforms, lite, parity]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+      UPSTREAM_RELEASE_ID: ${{ inputs.upstream_release_id }}
+      CREDITS_NAME: ${{ needs.credits.outputs.artifact-name }}
+      LITE_OUTPUTS: ${{ toJSON(needs.lite.outputs) }}
+      PARITY_ID: ${{ needs.parity.outputs.artifact-id }}
+      PARITY_DIGEST: ${{ needs.parity.outputs.artifact-digest }}
+      PARITY_REPORT: ${{ needs.parity.outputs.report }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: collect
+        name: Verify 15 carriers and seal the ordered asset list
+        shell: bash
+        env:
+          ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TREE_SHA="$(git rev-parse 'HEAD^{tree}')"
+          export TREE_SHA
+          python3 -I -S -B .github/fork-release/tag_inventory.py collect
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-inventory-${{ github.run_id }}-1
+          path: ${{ runner.temp }}/tag-report/
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+      - name: Read back the uploaded report and all 29 disk handles
+        shell: bash
+        env:
+          SEAL: ${{ steps.collect.outputs.seal }}
+          INVENTORY_ID: ${{ steps.upload.outputs.artifact-id }}
+          INVENTORY_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TREE_SHA="$(git rev-parse 'HEAD^{tree}')"
+          export TREE_SHA
+          python3 -I -S -B .github/fork-release/tag_inventory.py verify

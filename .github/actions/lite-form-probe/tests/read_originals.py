@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -52,7 +53,10 @@ def _refuse(reason: str):
 
 def build_client():
     """The ONE reviewed real GET transport; test side injects a substitute."""
-    return ga.Client(ga.urllib_sender, label="read-only-get")
+    token = os.environ.pop("FORM_READ_TOKEN", "")
+    if not token.strip():
+        _refuse("missing read-only job identity")
+    return ga.ActionsReader(ga.urllib_sender, credential=lambda: token, label="read-only-get")
 
 
 def caller_facts(client, *, build_id: str, build_attempt: str):
@@ -70,17 +74,11 @@ def caller_facts(client, *, build_id: str, build_attempt: str):
     and Receipt with EXISTING reviewed constructors, and cross-checks every
     field against the run read-back. No verification function is stubbed.
     """
-    import os
     env = os.environ
     keys = ("GH_REPOSITORY", "GH_RUN_ID", "GH_RUN_ATTEMPT",
             "GH_ACTOR", "GH_ACTOR_ID")
     if any(not env.get(k) for k in keys):
         _refuse("reviewed caller context is incomplete")
-    internal = fp.build_callers(
-        caller=env["GH_REPOSITORY"],
-        run_id=env["GH_RUN_ID"], run_attempt=env["GH_RUN_ATTEMPT"],
-        actor=env["GH_ACTOR"], actor_id=env["GH_ACTOR_ID"],
-        task_label=fp.REHEARSAL_TASK_LABEL)
     # INTERNAL adapter dispatch on the REAL build-run GET identity, never a
     # CLI flag, a test switch or a fallback. The one reviewed branch-push
     # rehearsal R is routed to its OWN strict read-only chain; the production
@@ -96,6 +94,19 @@ def caller_facts(client, *, build_id: str, build_attempt: str):
         and str(run.get("workflow_id", "")) == rr.WORKFLOW_ID
         and str(run.get("head_branch", "")) == rr.HEAD_BRANCH
         and str(run.get("id", "")) == build_id)
+    if isinstance(run, dict) and run.get("name") == fr.TAG_WORKFLOW:
+        import tag_inventory
+        if (env["GH_RUN_ID"], env["GH_RUN_ATTEMPT"], env.get("GH_REPOSITORY_ID"),
+                env["GH_REPOSITORY"], env["GH_ACTOR"], env["GH_ACTOR_ID"]) != (
+                build_id, build_attempt, fr.REPOSITORY_ID, fr.REPOSITORY, fr.ACTOR, fr.ACTOR_ID):
+            _refuse("tag form context differs from the requested run")
+        return tag_inventory.read_completed(
+            client, run, build_id, build_attempt, _WORKDIR), True
+    internal = fp.build_callers(
+        caller=env["GH_REPOSITORY"],
+        run_id=env["GH_RUN_ID"], run_attempt=env["GH_RUN_ATTEMPT"],
+        actor=env["GH_ACTOR"], actor_id=env["GH_ACTOR_ID"],
+        task_label=fp.REHEARSAL_TASK_LABEL)
     if is_rehearsal:
         return fre.read_rehearsal(
             client, build_id=build_id, build_attempt=build_attempt,
@@ -123,13 +134,12 @@ def main(argv=None) -> int:
         client = build_client()
         global _WORKDIR
         _WORKDIR = d
-        facts, is_rehearsal = caller_facts(client, build_id=a.build_id,
-                                           build_attempt=a.build_attempt)
+        facts, already_verified = caller_facts(
+            client, build_id=a.build_id, build_attempt=a.build_attempt)
         # The SAME formal read entry as T0/T1; no test flags, no stubs.
-        # R uses its OWN strict read-only view (which already returns the
-        # fully verified BatchOriginal); the production shape keeps the
-        # unchanged reviewed read_batch chain.
-        batch = facts if is_rehearsal else fs.read_batch(client, **facts)
+        # Both live readers return verified originals. The previous four-job
+        # layout remains confined to its existing read_batch adapter.
+        batch = facts if already_verified else fs.read_batch(client, **facts)
         o = batch.object()
         (d / "originals.json").write_text(
             json.dumps(o, sort_keys=True), encoding="utf-8")

@@ -89,7 +89,7 @@ def check(source: str, *, skip_variants=False, skip_bash=False) -> list:
         problems.append("job set differs")
         return problems
     for name, body in jobs.items():
-        want = {"contents": "read", "actions": "read"} if name == "confirm" else {"contents": "read"}
+        want = {"contents": "read", "actions": "read"} if name in ("preview", "confirm") else {"contents": "read"}
         if body.get("permissions") != want:
             problems.append(name + " permissions differ")
         if body.get("runs-on") != "ubuntu-24.04":
@@ -107,6 +107,13 @@ def check(source: str, *, skip_variants=False, skip_bash=False) -> list:
             or jobs["confirm"]["steps"][2]["id"] != "verify":
         problems.append("confirm job must have evidence and verify steps")
     seal = jobs["preview"]["steps"][1]["run"]
+    readers = {("preview", "seal"), ("confirm", "evidence")}
+    bound = {(name, step.get("id")) for name, body in jobs.items() for step in body["steps"]
+             if (step.get("env") or {}).get("FORM_READ_TOKEN") == "${{ github.token }}"}
+    if bound != readers or code.count("github.token") != len(readers):
+        problems.append("bind the job identity only to the two original readers")
+    if not 0 <= seal.find("read_originals.py") < seal.find("unset FORM_READ_TOKEN") < seal.find("show_preview.py"):
+        problems.append("clear the read identity before displaying the preview")
     if '"$GITHUB_RUN_ID"' in seal.replace('"$GITHUB_RUN_ID"', '"$BUILD_RUN_ID"') and False:
         pass
     if jobs["preview"]["steps"][1]["env"].get("BUILD_RUN_ID") != "${{ inputs.build_run_id }}":
@@ -151,6 +158,13 @@ def check(source: str, *, skip_variants=False, skip_bash=False) -> list:
 
 def regressions(source: str) -> list:
     cases = {
+        "missing job identity": ("          FORM_READ_TOKEN: ${{ github.token }}\n", ""),
+        "identity in verify": ("          SEALED_NOTE: ",
+                               "          FORM_READ_TOKEN: ${{ github.token }}\n          SEALED_NOTE: "),
+        "identity in display": ("          unset FORM_READ_TOKEN\n", ""),
+        "preview without Actions": ("      actions: read\n", ""),
+        "rehearsal with Actions": ("      contents: read\n    steps:",
+                                   "      contents: read\n      actions: read\n    steps:"),
         "write scope": ("      contents: read\n", "      contents: write\n"),
         "environment": ("permissions: {}\n", "permissions: {}\nenvironment: release\n"),
         "extra job": ("  preview:\n", "  extra:\n    uses: ./.github/workflows/x.yml\n  preview:\n"),

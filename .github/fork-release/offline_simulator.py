@@ -215,6 +215,11 @@ def workflow_contents(*, main):
     """Offline Contents fixture for the two reviewed fork-release layouts."""
     raw = (Path(__file__).parents[1] / "workflows/fork-release.yml").read_bytes()
     raw = raw.replace(b"\r\n", b"\n")
+    # This legacy fixture exercises the previous four-job definition,
+    # never the new read-only tag jobs or their task identity.
+    raw = raw.split(b"\n  parity:\n", 1)[0]
+    if hashlib.sha256(raw).hexdigest() != fr.LOCAL_PLATFORM_LAYOUT:
+        raise ValueError("legacy workflow fixture differs from the reviewed layout")
     if main:
         # The reviewed main snapshot still delegated the platform build.
         # Reconstruct only that job fragment from the repository's older YAML.

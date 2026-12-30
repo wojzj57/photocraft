@@ -824,7 +824,7 @@ FORK_SHARED_CALLEE = SHARED + "release.yml@" + FORK_REVIEWED_SHARED_REF
 FORK_SHARED_CREDITS_CALLEE = SHARED + "refresh-contributors.yml@" + FORK_REVIEWED_SHARED_REF
 FORK_LOCAL_PLATFORMS = "./.github/workflows/fork-platforms.yml"
 # Reviewed whole-file LF digests of the two Fork YAML files. Fixed, never recomputed.
-REVIEWED_FORK_RELEASE_SHA256 = "a395a5bdba58da2ac7ee99de3f7834ff77d1871018de24dcfe26703a2547fd09"
+REVIEWED_FORK_RELEASE_SHA256 = "345efa87847121a523deec9b123d31904bca3f6246564331d1a9d147d72a5723"
 REVIEWED_FORK_PLATFORMS_SHA256 = "14dd91f228ad1cac6f7e1c5cd40d38bfc12be8a285eb63aec31d95011afb0554"
 
 
@@ -1186,6 +1186,25 @@ def fork_business_problems(source):
             problems.append("fork-release.yml lite permissions differ from the reviewed read-only bound")
         if with_map != {key: [value] for key, value in FORK_LITE_WITH.items()}:
             problems.append("fork-release.yml lite with inputs differ from the reviewed literals")
+    # Both report jobs are local GET readers. A report upload cannot substitute
+    # for a real post-upload read, and parity must precede inventory.
+    for name, needs, commands in (
+        ("parity", "validate, credits, platforms, lite", ("tag_inventory.py prepare",
+                                                          "lite-parity/entrypoint.py", "--mode production")),
+        ("inventory", "validate, credits, platforms, lite, parity",
+         ("tag_inventory.py collect", "uses: actions/upload-artifact@", "tag_inventory.py verify")),
+    ):
+        job = fork_block(source, "  " + name + ":", problems)
+        if job[1:6] != ["    needs: [" + needs + "]", "    runs-on: ubuntu-24.04",
+                        "    permissions:", "      contents: read", "      actions: read"] or \
+                job.count("    permissions:") != 1 or job[6:7] != ["    env:"]:
+            problems.append("unreviewed tag reader scope or dependencies: " + name)
+        script = "\n".join(job)
+        positions = [script.find(token) for token in commands]
+        if -1 in positions or positions != sorted(positions) or \
+                script.count("uses: actions/upload-artifact@") != 1 or "overwrite: false" not in script:
+            problems.append("missing or reordered report steps: " + name)
+
     # Exactly one local reusable-workflow call, and it is the reviewed Lite adapter.
     local = [row.strip()[len("uses: "):] for row in lines
              if row.startswith("    uses: ./")]
@@ -4161,23 +4180,84 @@ class FormProducerBehaviour(unittest.TestCase):
                             "GH_REPOSITORY_ID": "1416703228",
                             "GH_RUN_ID": "51000000001", "GH_RUN_ATTEMPT": "1",
                             "GH_ACTOR": "wojzj57", "GH_ACTOR_ID": "44139210"})
-        # ONLY the underlying transport is substituted (ga.urllib_sender);
-        # build_client, recover_callers, read_batch and every verification
-        # function run unchanged, with no injected auth or trust flag.
-        saved_sender = ga.urllib_sender
-        ga.urllib_sender = double
+        # Only the HTTP transport is replaced. The entry builds its own
+        # client with the same step-local input used in the workflow.
+        archives = []
+
+        def observe(req):
+            self.assertEqual(req.method, "GET")
+            auth = dict(req.headers).get("Authorization")
+            if req.url.startswith(ga.API_ROOT + ga.REPO + "/actions/"):
+                self.assertTrue(auth == "Bearer " + sim.READ_TOKEN)
+                if req.purpose == "artifact-zip":
+                    archives.append(req.url)
+            else:
+                self.assertIsNone(auth)
+            return double(req)
+
         d = Path(_tf.mkdtemp(dir=str(self.w)))
-        try:
+        with patch.dict(_os.environ, FORM_READ_TOKEN=sim.READ_TOKEN), \
+                patch.object(ga, "urllib_sender", observe):
             rc = _ro.main(["--build-id", "51000000001", "--build-attempt", "1",
                            "--dir", str(d), "--output", str(d / "gh-out.txt")])
-        finally:
-            ga.urllib_sender = saved_sender
+        self.assertTrue(archives)
         self.assertEqual(rc, 0)
         import json as _json
         o = _json.loads((d / "originals.json").read_text(encoding="utf-8"))
         self.assertEqual((len(o["assets"]), len(o["create_fields"])), (29, 6))
         self.assertTrue(o["handles_verified"])
         self.assertFalse(o["history_complete"])
+
+    def test_actions_denial_stops_the_reader_before_preview_or_evidence(self):
+        import contextlib
+        import io
+        import read_originals as ro
+        import github_api as ga, fork_release as fr, offline_simulator as sim
+        env = dict(FORM_READ_TOKEN=sim.READ_TOKEN, GH_REPOSITORY=fr.REPOSITORY,
+                   GH_REPOSITORY_ID=fr.REPOSITORY_ID, GH_RUN_ID="51000000001",
+                   GH_RUN_ATTEMPT="1", GH_ACTOR=fr.ACTOR, GH_ACTOR_ID=fr.ACTOR_ID)
+        calls = []
+
+        def deny(req):
+            calls.append((req.method, "Authorization" in dict(req.headers)))
+            return ga.Response(403, {}, b"", req.url)
+
+        output = self.w / "out"
+        error = io.StringIO()
+        with patch.dict(os.environ, env), patch.object(ga, "urllib_sender", deny), \
+                contextlib.redirect_stderr(error):
+            result = ro.main(["--build-id", env["GH_RUN_ID"], "--build-attempt", "1",
+                              "--dir", str(self.w), "--output", str(output)])
+        self.assertEqual(calls, [("GET", True)])
+        self.assertNotEqual(result, 0)
+        self.assertIn("HTTP 403", error.getvalue())
+        self.assertNotIn(sim.READ_TOKEN, error.getvalue())
+        self.assertFalse(any(self.w.iterdir()))
+
+    def test_read_client_requires_job_identity_and_strips_it_on_redirect(self):
+        import read_originals as ro
+        import github_api as ga, offline_simulator as sim
+        with patch.dict(os.environ, FORM_READ_TOKEN=""), self.assertRaises(ro.Refuse):
+            ro.build_client()
+
+        fixture = sim.Fixture(fail={"artifact-redirect": True})
+        sent = []
+
+        def observe(request):
+            sent.append("Authorization" in dict(request.headers))
+            return fixture.sender(request)
+
+        with patch.dict(os.environ, FORM_READ_TOKEN=sim.READ_TOKEN), \
+                patch.object(ga, "urllib_sender", observe):
+            client = ro.build_client()
+            client.log = ga.CallLog()
+            ga.download_archive(client, {"artifacts": fixture.artifacts_meta}, fixture.source(),
+                                fixture.lite_name, workdir=self.w)
+            self.assertEqual(sent, [True, False])
+            self.assertNotIn(sim.READ_TOKEN, str(client.log.calls))
+            with self.assertRaises((ro.Refuse, ga.ApiRefuse)):
+                client.build("POST", ga.API_ROOT + ga.REPO + "/releases", "forbidden")
+            self.assertEqual(len(sent), 2)
 
     def test_missing_config_or_evidence_refuses(self):
         """No approved config / stale record / 13 real names all refuse."""
@@ -5451,7 +5531,8 @@ class BranchReplay(unittest.TestCase):
         self.assertIn("fre.read_rehearsal(", src)
         self.assertIn("is_rehearsal", src)
         self.assertIn('str(run.get("event", "")) == rr.EVENT', src)
-        self.assertIn("batch = facts if is_rehearsal else fs.read_batch", src)
+        self.assertIn("batch = facts if already_verified else fs.read_batch", src)
+        self.assertIn("return tag_inventory.read_completed(", src)
         # No flag/switch or fallback after a failure.
         self.assertNotIn("--rehearsal", src)
         self.assertNotIn("except", src.split("def caller_facts")[1].split(

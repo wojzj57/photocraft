@@ -5,6 +5,44 @@ The Lite ZIP is data only. The core packager remains independently copyable.
 Production writing stays disabled. The checks do not grant approval or enable
 a release workflow.
 
+## Read-only tag dispatch
+
+The existing manual tag dispatch adds two report jobs after the platform
+builds and independent Lite verification. Both have only contents and
+Actions read permissions. The confirmation form grants those same reads
+to its preview and confirmation jobs. Its final job retains contents
+read alone. The read identity is scoped to direct Fork Actions GETs.
+
+* **Comparison.** The pinned shared credits job, two local workflow calls,
+  exact tag, run, caller, source trailers and upstream release must agree.
+  At parity, 18 prerequisites must have succeeded and parity alone must
+  be running. The production parity entry checks the two immutable inputs,
+  pinned consumer, ABI probe, seven cases and 20 assertions. The original
+  LF report is passed independently as Base64 in a job output and stored
+  in the 15th Actions artifact.
+* **Collection.** All 19 prerequisite jobs must have succeeded. Inventory
+  alone is running. The 14 local platform jobs expand under the caller ID,
+  for example `platforms / platforms / version`. All 20 actual roles are
+  required, with no skipped roles, Mac runner or draft. Attempt one only.
+  Verify the contributor snapshot and stream the other 14 inputs. Derive
+  six product digests, compare the report bytes, generate global sums from
+  28 verified assets and seal the 29 ordered fingerprints. The two files
+  in artifact 16 are `plan.json` and `SHA256SUMS.txt`. Before leaving this
+  job, verify the actual upload ID and digest against REST and compare
+  both members and all 29 local files with the sealed first pass.
+* **Completed read.** The form separately requires success of all 20 roles
+  and the run. Cross-job outputs are no longer available. Check the original
+  parity bytes against the separate inventory digest, regenerate both
+  files from the products, compare every byte, and bind the receipt.
+  History remains unverified. The read-only tag contexts cannot supply a
+  draft plan, an approval or a retry record.
+
+The previous caller layout stays pinned separately for old fixtures.
+The main anchor is checked against the reviewed shared layout or the new
+integrated layout. Only the new layout at the exact tag commit enters
+these read-only jobs. The cloud job-name expansion, artifact transport and
+effective permissions still need validation on a real run.
+
 ## Shared workflow provenance
 
 The plan's existing `source.shared-pin` is the reviewed commit of
@@ -77,8 +115,7 @@ Replay and consumption boundary: the pure judgement is replayable — verifying
 the same inputs again returns the same digest and never consumes the verdict or
 proves external execution. It does not decide the reviewer, self-review policy
 or batch/attempt strategy, and it does not choose a handoff/environment
-strategy. Nothing here is wired into a workflow, enabled for production, or
-given any real write capability; no reviewer/approval choice is made here.
+strategy. The approval and mutation adapters remain offline.
 
 Local offline test command (Python 3.11+, isolated mode): the cases are pure
 offline tests with synthetic data; `test_approval.py` imports `approval` first
@@ -344,7 +381,7 @@ task=..., trusted_record=...)` is the one GET-only identity assembly point.
 count; attempts `1..J` of the jobs endpoint are enumerated. `B=1` is fixed for
 production. `HISTORICAL_JOB_SET` is the 20-name, read-only sample of completed
 run 48695652290; `NEW_TASK_JOB_SET` is the strict 21-name contract for a
-future, separately reviewed workflow (`fork-release.yml` is NOT wired yet).
+future, separately reviewed write workflow. The read-only tag dispatch above uses its own job set.
 The historical `lite` name is replaced by the exact expanded
 `lite / Build Lite ZIP (read-only)` and
 `lite / Verify downloaded artifact (independent)`; no broad `lite` prefix,
@@ -527,19 +564,10 @@ workflow was triggered and no real Release state was read or written.
 
 ## Deliberately NOT here (remaining integration, separate review)
 
-* No edits to `fork-release.yml`: wiring `validate`→`lite`/`parity`→
-  `inventory`→`draft`, the per-job `permissions` matrix, replacing the
-  destructive `draft-release` action and the exact-tag source gates belong to
-  the next, separately reviewed CI commit at a fixed reference. The read and
-  write adapters are ready to call but **not wired in**. Final expanded job
-  names must be independently reconciled against the final YAML.
-* No trusted configuration, credential, protected environment/approval,
-  ruleset or repository setting change; no change to `release.yml`,
-  `notify-services.yml`, the Orca automation or the original publisher's
-  prompt. `urllib_sender` is never constructed, so real REST paging, signed
-  artifact URLs, an `actions:read` scoped token and release-event side
-  effects have only been checked read-only with `gh api` and against the
-  simulator's real response shapes, not exercised by this adapter.
+* No draft job, release asset upload, signing, repository mutation,
+  trusted write configuration, protected environment or approval change.
+  The only new outputs are internal Actions reports. Offline transfer
+  tests cannot verify actual service responses or permissions.
 * WIRING-26 §3's protected environment and trusted publisher handoff have no
   decided real strategy here: only a closed `AttemptStore` interface and an
   isolated offline test double exist. No new service, policy, token, GitHub

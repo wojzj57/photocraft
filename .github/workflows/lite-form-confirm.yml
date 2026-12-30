@@ -79,6 +79,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
     outputs:
       ready: ${{ steps.seal.outputs.ready }}
       preview_digest: ${{ steps.seal.outputs.preview_digest }}
@@ -96,6 +97,7 @@ jobs:
         name: Seal and display the independently reviewed preview
         shell: bash
         env:
+          FORM_READ_TOKEN: ${{ github.token }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
           MODE: ${{ inputs.mode }}
           GH_REPOSITORY: ${{ github.repository }}
@@ -113,6 +115,7 @@ jobs:
             --build-id "$BUILD_RUN_ID" --build-attempt 1 \
             --dir "$RUNNER_TEMP/lite-form-originals" \
             --output "$GITHUB_OUTPUT"
+          unset FORM_READ_TOKEN
           python3 -I -S -B .github/actions/lite-form-probe/tests/show_preview.py \
             --build-id "$BUILD_RUN_ID" --build-attempt 1 \
             --mode "$MODE" --originals-dir "$RUNNER_TEMP/lite-form-originals" \
@@ -145,6 +148,7 @@ jobs:
         name: Reviewed read-only caller produces source evidence
         shell: bash
         env:
+          FORM_READ_TOKEN: ${{ github.token }}
           SEALED_BUILD: ${{ needs.preview.outputs.build_run_id }}
           SEALED_PREVIEW: ${{ needs.preview.outputs.preview_digest }}
           GH_RUN: ${{ github.run_id }}

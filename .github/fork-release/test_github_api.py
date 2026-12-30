@@ -2473,6 +2473,47 @@ class TestIssue26FirstInventoryCollection(ApiBase):
                                  if x["purpose"] == "artifact-zip"), 14)
         self.assertEqual(f.log.modifying(), [])
 
+    def test_first_collection_streams_large_platform_and_lite_products(self):
+        # Keep the simulated tag independent of the push rehearsal. Use a
+        # stored Lite fixture so its valid product ZIP exceeds the JSON cap.
+        real = sim.inner_lite
+
+        def large_lite(version, head, tree):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(real(version, head, tree))) as src, \
+                    zipfile.ZipFile(buf, "w") as dst:
+                files = {i.filename.split("/", 1)[1]: src.read(i) for i in src.infolist()}
+                files["README.md"] = b"x" * (fr.LITE_JSON_BUDGET + 1)
+                files["SHA256SUMS"] = "".join(
+                    f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                    for name, data in sorted(files.items()) if name != "SHA256SUMS"
+                ).encode()
+                for i in src.infolist():
+                    dst.writestr(i, files[i.filename.split("/", 1)[1]],
+                                 compress_type=zipfile.ZIP_STORED)
+            return buf.getvalue()
+
+        with patch.object(sim, "inner_lite", large_lite):
+            f, s, c, snap = self._fixture()
+        group = "release-arch-aarch64"
+        member, = f.groups[group]
+        data = b"p" * (fr.LITE_JSON_BUDGET + 1)
+        blob = sim.zip_bytes({member: data})
+        row = next(a for a in snap["artifacts"] if a["name"] == group)
+        row.update(size_in_bytes=len(blob), digest="sha256:" + hashlib.sha256(blob).hexdigest())
+        f.archive_bytes[row["id"]] = blob
+        with tempfile.TemporaryDirectory() as td:
+            handles, _, _, carrier = self._carrier(f, s, c, snap, Path(td))
+            self.assertEqual(handles[member].sha256, hashlib.sha256(data).hexdigest())
+            self.assertGreater(handles[f.lite_outputs["zip-name"]].bytes, fr.LITE_JSON_BUDGET)
+            inventory = f.add_inventory_carrier(carrier)
+            snap16 = {**snap, "artifacts": snap["artifacts"] + [inventory]}
+            result = ga.verify_first_pass_carrier(c, s, snap16, carrier, handles,
+                                                  workdir=Path(td))
+            self.assertTrue(result["carrier-verified"])
+            self.assertEqual(result["streamed-handles"], 29)
+        self.assertFalse(f.log.modifying())
+
     def test_offline_16th_carrier_readback_and_rejections(self):
         f, s, c, snap = self._fixture()
         with tempfile.TemporaryDirectory() as td:

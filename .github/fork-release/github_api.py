@@ -578,6 +578,19 @@ def _link_rels(m) -> list[str]:
     return rels
 
 
+class ActionsReader(Client):
+    """Use the job identity only on direct Actions reads for this Fork."""
+
+    def build(self, method, url, purpose, *, body=None, content_type=None, with_auth=True):
+        if method != "GET" or body is not None:
+            raise ApiRefuse("the Actions reader only supports GET")
+        if with_auth and not url.startswith(API_ROOT + "/"):
+            raise ApiRefuse("expected a direct API request")
+        scoped = (with_auth and not purpose.endswith("-redirect")
+                  and url.startswith(API_ROOT + REPO + "/actions/"))
+        return super().build(method, url, purpose, with_auth=scoped)
+
+
 def urllib_sender(request: Request, *, timeout: float = 20.0) -> Response:
     """The real sender the FUTURE trusted job may inject. Never used here.
 
@@ -777,7 +790,7 @@ def _run(client, s, upstream) -> dict:
         raise fr.Refuse("run actor or triggering_actor login mismatch")
     out = {
         "id": str(r.get("id")), "workflow_id": str(r.get("workflow_id")),
-        "path": r.get("path"), "event": r.get("event"),
+        "path": r.get("path"), "event": r.get("event"), "name": r.get("name"),
         "head_branch": r.get("head_branch"), "head_sha": r.get("head_sha"),
         "repository_id": str(wr.get("repository_id")),
         "head_repository_id": str(wr.get("head_repository_id")),
@@ -797,6 +810,8 @@ def _run(client, s, upstream) -> dict:
         "workflow_contents": wf,                      # F-anchored declaration
         "referenced_workflows": r.get("referenced_workflows"),
         "workflow_sha": wf.get("sha"),                 # GET contents/{path}?ref=F
+        "lite_identity": {key: lite.get(key) for key in
+                          ("id", "name", "digest", "size_in_bytes", "expired", "expires_at")},
         "ref_type": s.ref_type,                        # external dispatch record
         "prerelease": upstream["prerelease"],          # GET upstream release U
         "trailers": _trailers(c.get("message", "")),   # GET git/commits/{F}
@@ -878,6 +893,10 @@ def build_snapshot(client, s, *, lite_outputs: dict, write_attempts: int = 1,
     if provenance is not None:
         snap["provenance"] = provenance
     identity = fr.validate_source(s, snap, task)   # the same frozen production logic
+    if fr.is_tag_reader(task):
+        lite = next(a for a in artifacts if a["id"] == s.lite_artifact_id)
+        if any(str(lite[k]) != str(v) for k, v in run["lite_identity"].items()):
+            raise ApiRefuse("Lite identity GET differs from the attempt artifact list")
     # A first collection derives only OBSERVED verdicts (no inventory:success);
     # every other task still requires the full reviewed final contract.
     want_verdicts = (fr.observed_verdicts(snap, task)
@@ -1078,6 +1097,13 @@ def _cleanup_owned(paths: list) -> None:
             paths.remove(p)
 
 
+def _check_platform_members(infos, expected):
+    """Budget only the exact filenames from the reviewed platform group."""
+    return fr.check_declared_members(
+        infos, frozenset(expected), per_member={key: MAX_UPLOAD_READ for key in expected},
+        total_limit=8 * 1024**3)
+
+
 def collect_first_handles(client, snapshot, s, *, workdir: Path,
                           task: fr.TaskContext = fr.INVENTORY_COLLECTION) -> dict:
     """First-pass STREAMING inventory: 15 REST carriers -> 29 handles + evidence.
@@ -1095,7 +1121,7 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
     Returns {"handles": 29 disk handles, "evidence": {...}, "first-pass": {...},
              "carrier-metadata": ...}. No write authority or approval.
     """
-    if task is not fr.INVENTORY_COLLECTION:
+    if task is not fr.INVENTORY_COLLECTION and task is not fr.TAG_COLLECTION and task is not fr.TAG_COMPLETE:
         raise ApiRefuse("first streaming collection needs the reviewed task")
     if s.plan_sha256 is not None or s.inventory_id or s.inventory_outer_sha256 \
             or s.sums_sha256 or s.parity_sha256:
@@ -1107,7 +1133,7 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
     par_name = fr.parity_artifact_name(s.run_id)
     inv_name = fr.inventory_artifact_name(s.run_id)
     wanted = set(groups) | {lite_name, par_name}
-    if any(a.get("name") == inv_name for a in snapshot["artifacts"]):
+    if task is not fr.TAG_COMPLETE and any(a.get("name") == inv_name for a in snapshot["artifacts"]):
         raise ApiRefuse("an inventory carrier already exists before first collection")
     metas = {}
     for name in sorted(wanted):
@@ -1116,7 +1142,7 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
             raise ApiRefuse("archive name is not unique in REST metadata")
         metas[name] = rows[0]
     contributor = "contributor-snapshot-" + s.run_id + "-1"
-    if len(snapshot["artifacts"]) != 15 or contributor not in {
+    if len(snapshot["artifacts"]) != (16 if task is fr.TAG_COMPLETE else 15) or contributor not in {
             a.get("name") for a in snapshot["artifacts"]}:
         raise ApiRefuse("first collection needs exactly the 15 REST carriers")
     # A NEW private directory owned by this call: no foreign file, link or
@@ -1138,17 +1164,19 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
             # path may precede it.
             with zipfile.ZipFile(path, "r") as zf:
                 infos = zf.infolist()
-                gate = fr.check_declared_members(
-                    infos, frozenset(
-                        set(groups[name]) if name in groups else (
-                            {f"photocraft-lite-{s.version}.zip",
-                             f"photocraft-lite-{s.version}.zip.sha256",
-                             "ci-provenance.json", "verification.json"}
-                            if name == lite_name else {"parity.json"})),
-                    per_member={"parity.json": fr.LITE_JSON_BUDGET},
-                    total_limit=(fr.LITE_REPORT_BUDGET
-                                 if name in (lite_name, par_name)
-                                 else 8 * 1024**3))
+                if name in groups:
+                    gate = _check_platform_members(infos, groups[name])
+                elif name == lite_name:
+                    product = f"photocraft-lite-{s.version}.zip"
+                    sidecar = product + ".sha256"
+                    gate = fr.check_declared_members(
+                        infos, frozenset({product, sidecar, "ci-provenance.json",
+                                          "verification.json"}),
+                        per_member={product: fr.LITE_INNER_BUDGET,
+                                    sidecar: fr.LITE_SIDECAR_BUDGET},
+                        total_limit=fr.LITE_REPORT_BUDGET)
+                else:
+                    gate = fr.check_declared_members(infos, frozenset({"parity.json"}))
             if name == lite_name:
                 declared = gate
                 fr.check_lite_declared_sizes(declared)
@@ -1251,8 +1279,18 @@ def collect_first_handles(client, snapshot, s, *, workdir: Path,
         # The frozen independent parity raw copy supplied by the OFFLINE
         # transport layer, never by the carrier itself.
         independent = snapshot.get("parity-raw-bytes")
-        if not isinstance(independent, bytes) or independent != parity_bytes:
+        if task is fr.TAG_COMPLETE:
+            # Job outputs are unavailable after completion. Compare to the
+            # digest in the separate inventory, then regenerate both files
+            # from the real members and compare every byte on readback.
+            if hashlib.sha256(parity_bytes).hexdigest() != snapshot.get("inventory-parity-sha256"):
+                raise ApiRefuse("parity bytes differ from the completed inventory")
+        elif not isinstance(independent, bytes) or independent != parity_bytes:
             raise ApiRefuse("parity carrier lacks the independent raw-byte copy")
+        if fr.is_tag_reader(task) and parity_bytes != (
+                json.dumps(report, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False).encode() + b"\n"):
+            raise ApiRefuse("tag parity must be canonical JSON with one LF")
         # The SAME pure deterministic generator used by the in-memory path.
         rows = {n: {"bytes": h.bytes, "sha256": h.sha256}
                 for n, h in handles.items()}
@@ -1463,7 +1501,7 @@ def verify_first_pass_carrier(client, s, snapshot, carrier: dict,
                               handles: dict, *, workdir: Path,
                               task: fr.TaskContext = fr.INVENTORY_COLLECTION,
                               metadata_only: bool = False) -> dict:
-    """OFFLINE read-back of the simulated 16th carrier against first-pass data.
+    """Read back the 16th carrier against independent first-pass data.
 
     Re-reads the carrier by its real immutable ID from the injected offline
     client, verifies its outer digest, then compares its plan.json and
@@ -1471,7 +1509,7 @@ def verify_first_pass_carrier(client, s, snapshot, carrier: dict,
     disk handles and the independent parity raw bytes. `metadata_only` never
     reports a complete result. No write authorization or approval is given.
     """
-    if task is not fr.INVENTORY_COLLECTION:
+    if task is not fr.INVENTORY_COLLECTION and task is not fr.TAG_READBACK and task is not fr.TAG_COMPLETE:
         raise ApiRefuse("first-pass carrier needs the reviewed collection task")
     if not isinstance(carrier, dict) or not isinstance(handles, dict):
         raise ApiRefuse("first-pass carrier needs real evidence and 29 handles")
@@ -1492,6 +1530,12 @@ def verify_first_pass_carrier(client, s, snapshot, carrier: dict,
     if str(a.get("id")) != inv_id or a.get("name") != name \
             or a.get("digest") != "sha256:" + outer:
         raise ApiRefuse("16th carrier does not match one real offline artifact")
+    if fr.is_tag_reader(task):
+        wr = a.get("workflow_run") or {}
+        if (a.get("expired") is not False or a.get("expires_at") != rows[0]["expires_at"]
+                or a.get("size_in_bytes") != rows[0]["size_in_bytes"]
+                or any(str(wr.get(k)) != v for k, v in rows[0]["workflow_run"].items())):
+            raise ApiRefuse("inventory identity GET differs from the attempt artifact list")
     ev = carrier.get("evidence")
     if not isinstance(ev, dict):
         raise ApiRefuse("16th carrier has no first-pass evidence")
@@ -1511,6 +1555,8 @@ def verify_first_pass_carrier(client, s, snapshot, carrier: dict,
                 per_member={"plan.json": fr.LITE_JSON_BUDGET,
                             "SHA256SUMS.txt": fr.LITE_JSON_BUDGET},
                 total_limit=fr.LITE_REPORT_BUDGET)
+            if any(i.external_attr & 0x10 for i in zf.infolist()):
+                raise ApiRefuse("inventory has a directory attribute")
         members = outer_members(path, max_uncompressed=fr.LITE_REPORT_BUDGET)
         if set(members) != set(gate) or any(
                 size != gate[key] for key, (size, _sha) in members.items()):
