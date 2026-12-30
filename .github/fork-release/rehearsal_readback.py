@@ -177,7 +177,7 @@ def check_source_plan(src: dict, *, version: str, source_sha: str,
 
 
 def check_lite_provenance(prov: dict, *, version: str, source_sha: str,
-                          build_id: str, build_attempt: str) -> None:
+                          tree_sha: str, build_id: str, build_attempt: str) -> None:
     if not isinstance(prov, dict):
         _refuse("Lite provenance is not a real object")
     want = {"caller_github_repository": fr.REPOSITORY,
@@ -188,10 +188,11 @@ def check_lite_provenance(prov: dict, *, version: str, source_sha: str,
             "caller_github_run_id": build_id,
             "caller_github_run_attempt": build_attempt,
             "source-ref": REHEARSAL_REF, "source-sha": source_sha,
+            "source-tree": tree_sha, "merge-sha": "",
             "event-name": EVENT, "run-id": build_id,
             "run-attempt": build_attempt, "version": version}
     for k, v in want.items():
-        if str(prov.get(k, "")) != str(v):
+        if k not in prov or prov[k] != v:
             _refuse("Lite provenance differs on " + k)
 
 
@@ -212,7 +213,7 @@ def check_all(*, run: dict, artifacts: list, jobs: list, plan: dict,
                       build_id=build_id, build_attempt=build_attempt,
                       upstream=upstream, tag_commit=tag_commit,
                       main_commit=main_commit, workflow_sha=workflow_sha)
-    check_lite_provenance(provenance, version=version, source_sha=source_sha,
+    check_lite_provenance(provenance, version=version, source_sha=source_sha, tree_sha=tree_sha,
                           build_id=build_id, build_attempt=build_attempt)
     return {"scope": SCOPE, "event": EVENT, "path": WORKFLOW_PATH,
             "workflow-id": WORKFLOW_ID, "head-branch": HEAD_BRANCH,

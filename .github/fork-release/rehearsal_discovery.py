@@ -203,10 +203,29 @@ def verify_workflow_blob(contents: dict, m: str) -> str:
     # check_contents_get below, never from response self-reporting.
     if "ref" in contents:
         _refuse("workflow contents carries an invented top-level ref")
+    size = contents.get("size")
+    if contents.get("type") != "file" or type(size) is not int or size <= 0:
+        _refuse("workflow contents must declare a file with a positive byte size")
+
+    # The Contents API wraps at 60 columns and terminates every line with LF.
+    # Accept compact Base64 too, but never discard other whitespace.
+    encoded = contents["content"]
+    if "\n" in encoded:
+        if not encoded.endswith("\n"):
+            _refuse("workflow contents base64 has no final LF")
+        lines = encoded[:-1].split("\n")
+        if not 1 <= len(lines[-1]) <= 60 or any(len(line) != 60 for line in lines[:-1]):
+            _refuse("workflow contents base64 has invalid line lengths")
+        encoded = "".join(lines)
     try:
-        blob = base64.b64decode(contents["content"], validate=True)
-    except (ValueError, TypeError):
+        blob = base64.b64decode(encoded, validate=True)
+    except ValueError:
         _refuse("workflow contents base64 is malformed")
+    # Strict decoding alone can accept nonzero pad bits or redundant padding.
+    if base64.b64encode(blob).decode("ascii") != encoded:
+        _refuse("workflow contents base64 is not canonical")
+    if len(blob) != size:
+        _refuse("workflow contents byte count differs from its declared size")
     h = hashlib.sha1()
     h.update(b"blob " + str(len(blob)).encode() + b"\0")
     h.update(blob)

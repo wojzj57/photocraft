@@ -246,6 +246,37 @@ def _meta(doc, name):
     return got[0]
 
 
+def check_platform_members(infos, expected):
+    """Only the reviewed platform filenames get the per-asset budget."""
+    return fr.check_declared_members(
+        infos, frozenset(expected), per_member={key: ga.MAX_UPLOAD_READ for key in expected},
+        total_limit=8 * 1024**3)
+
+
+def verify_parity_products(raw: bytes, *, snapshot, handles, version, head, tree,
+                           run_id, workdir) -> tuple[dict, dict]:
+    """Use the two bound product files, never the report itself, as module evidence."""
+    if not raw.endswith(b"\n") or raw.count(b"\n") != 1:
+        _refuse("uploaded parity.json is not one canonical line")
+    report = fr._json(raw.decode("utf-8"))
+    if not isinstance(report, dict) or report.get("passed") is not True:
+        _refuse("parity report is not a real seven-case pass")
+    web = handles[f"photocraft-web-{version}.zip"]
+    lite = handles[f"photocraft-lite-{version}.zip"]
+    web_row = _meta(snapshot, "release-web")
+    lite_row = _meta(snapshot, fr.lite_artifact_name(version, head, run_id, "1"))
+    expected = {"version": version, "head": head, "tree": tree, "run-id": run_id,
+                "run-attempt": "1", "web-artifact-id": str(web_row["id"]),
+                "lite-artifact-id": str(lite_row["id"])}
+    if any(report.get(k) != v for k, v in expected.items()):
+        _refuse("parity report is not bound to this run and its Web/Lite artifacts")
+    return report, fr.pe.verify_digests(
+        report, web_artifact_sha256=web_row["digest"].removeprefix("sha256:"),
+        lite_artifact_sha256=lite_row["digest"].removeprefix("sha256:"),
+        web_zip_sha256=web.sha256, lite_zip_sha256=lite.sha256,
+        web_zip_path=web.path, lite_zip_path=lite.path, version=version, workdir=workdir)
+
+
 def compose(*, identity: Path, originals: Path, source: Path | None,
             out: Path, task: fr.TaskContext = fr.REHEARSAL_COLLECTION) -> dict:
     """Read-only collection: exact scope -> real bytes -> generated plan/sums."""

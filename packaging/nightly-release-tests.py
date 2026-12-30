@@ -2160,7 +2160,7 @@ class ForkPlatformsSemantics(unittest.TestCase):
 # These regressions use only the repo's narrow workflow_entries reader and the
 # real gate `run:` script, never a private out-of-repo path or PyYAML.
 REHEARSAL_WORKFLOW = "fork-platforms-rehearsal.yml"
-REHEARSAL_SHA256 = "d3e355b06eb9433203f48fc6aa7c4c09dc064b54ebad387dd45172db4c799d5b"
+REHEARSAL_SHA256 = "251b5b0760d7d17268a42ca9ba76de1974c62de3d783444870fbc39fe433652c"
 REHEARSAL_MARKER = "[lite-platform-rehearsal]"
 REHEARSAL_CALLER = ".github/workflows/lite-platform-rehearsal.request.txt"
 REHEARSAL_DCO = ("Signed-off-by: wojzj57 <wojzj57@users.noreply.github.com>\n"
@@ -2265,7 +2265,7 @@ class ForkPlatformsRehearsal(unittest.TestCase):
     def test_reviewed_bytes_and_yaml_reader(self):
         lf = self.wf.encode("utf-8").replace(bytes([13, 10]), bytes([10]))
         self.assertEqual(hashlib.sha256(lf).hexdigest(), REHEARSAL_SHA256)
-        self.assertEqual(len(lf), 24102)
+        self.assertEqual(len(lf), 24410)
         self.assertEqual(self.refused, [])
         self.assertGreater(len(self.entries), 40)
         self.assertEqual(workflow_environment_problems(self.wf), [])
@@ -5335,16 +5335,19 @@ class RehearsalRunIdentity(unittest.TestCase):
                 "caller_github_run_id": "52316915803",
                 "caller_github_run_attempt": "1",
                 "source-ref": rr.REHEARSAL_REF, "source-sha": "e" * 40,
+                "source-tree": "d" * 40, "merge-sha": "",
                 "event-name": "push", "run-id": "52316915803",
                 "run-attempt": "1", "version": "0.24.6"}
-        rr.check_lite_provenance(prov, version="0.24.6",
-                                 source_sha="e" * 40,
-                                 build_id="52316915803", build_attempt="1")
-        bad = _c.deepcopy(prov); bad["caller_github_ref"] = "refs/tags/v0.24.6"
+        context = dict(version="0.24.6", source_sha="e" * 40, tree_sha="d" * 40,
+                       build_id="52316915803", build_attempt="1")
+        rr.check_lite_provenance(prov, **context)
+        for key, value in (("caller_github_ref", "refs/tags/v0.24.6"), ("merge-sha", None),
+                           ("merge-sha", "e" * 40), ("source-tree", "e" * 40), ("run-attempt", 1)):
+            with self.subTest(key=key, value=value), self.assertRaises(ga.ApiRefuse):
+                rr.check_lite_provenance({**prov, key: value}, **context)
+        del prov["merge-sha"]
         with self.assertRaises(ga.ApiRefuse):
-            rr.check_lite_provenance(bad, version="0.24.6",
-                                     source_sha="e" * 40,
-                                     build_id="52316915803", build_attempt="1")
+            rr.check_lite_provenance(prov, **context)
 
 
 # ---- Branch replay: formal entry dispatch and strict discovery ---------
@@ -5501,6 +5504,7 @@ class BranchReplay(unittest.TestCase):
             "type": "commit", "sha": "a" * 40}}
         main_commit = {"sha": "a" * 40, "tree": {"sha": "b" * 40}}
         contents = {"path": fr.WORKFLOW_PATH, "sha": sha, "encoding": "base64",
+                    "type": "file", "size": len(content),
                     "content": _b64.b64encode(content).decode()}
         U = rd.discover_u([rel], "v0.24.7", rel)
         self.assertEqual(U, "588001122")
@@ -5581,6 +5585,80 @@ class ReplayVerification(unittest.TestCase):
         self.assertIn("rr.check_lite_provenance(prov", body)
         self.assertIn("rcred.check_contributor_snapshot(", body)
 
+    def test_workflow_contents_single_line_and_github_folding(self):
+        import sys
+        sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, rehearsal_discovery as rd, rehearsal_gets as rg
+
+        def check(obj, m):
+            with self.subTest(size=obj["size"], folded=obj["content"].endswith("\n")):
+                self.assertEqual(rd.verify_workflow_blob(obj, m), obj["sha"])
+                rg.check_contents(obj, m, obj["sha"])
+
+        # Local bytes with the observed Contents shape: 87 full lines and a
+        # final 16-character line. Also cover an exact boundary and a short file.
+        for data in (b"# " + b"x" * 3922 + b"\n", b"x" * 90, b"x"):
+            sha = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+            encoded = base64.b64encode(data).decode("ascii")
+            folded = "".join(encoded[i:i + 60] + "\n" for i in range(0, len(encoded), 60))
+            for text in (encoded, folded):
+                check(dict(type="file", path=fr.WORKFLOW_PATH, encoding="base64",
+                           size=len(data), content=text, sha=sha), "a" * 40)
+
+        # Also accept a local replay of the three GET files without checking
+        # a real response into the repository.
+        captured = os.environ.get("PHOTOCRAFT_TEST_CONTENTS_DIR")
+        if captured:
+            folder = Path(captured)
+            m = rd.discover_m(rd._load(folder / "main-ref.json"),
+                              rd._load(folder / "fork-main.json"))
+            check(rd._load(folder / "workflow.json"), m)
+
+    def test_both_contents_checks_refuse_malformed_or_inconsistent_files(self):
+        import sys
+        sys.path.insert(0, str(ROOT / ".github/fork-release"))
+        import fork_release as fr, github_api as ga
+        import rehearsal_discovery as rd, rehearsal_gets as rg
+
+        data = b"x" * 46
+        sha = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+        text = base64.b64encode(data).decode("ascii")
+        head, tail = text[:60], text[60:]
+        obj = dict(type="file", path=fr.WORKFLOW_PATH, encoding="base64",
+                   size=len(data), content=text, sha=sha)
+        m = "a" * 40
+        invalid = {
+            "space": head + " " + tail, "tab": head + "\t" + tail,
+            "CRLF": head + "\r\n" + tail + "\r\n",
+            "empty line": head + "\n\n" + tail + "\n",
+            "short line": text[:56] + "\n" + text[56:] + "\n",
+            "overlong line": text + "\n", "missing final LF": head + "\n" + tail,
+            "double final LF": head + "\n" + tail + "\n\n",
+            "wrong alphabet": "_" + text[1:], "missing padding": text[:-1],
+            "extra padding": text + "=", "interior padding": head + "=" + tail,
+            "nonzero pad bits": text[:-3] + "B==", "other bytes": "A" + text[1:],
+        }
+        variants = {label: dict(obj, content=value) for label, value in invalid.items()}
+        for field, value in (("type", "dir"), ("size", len(data) + 1),
+                             ("encoding", "utf-8"), ("path", "other.yml"),
+                             ("sha", "b" * 40), ("ref", m), ("content", 123)):
+            variants[field] = dict(obj, **{field: value})
+        for key in ("type", "size"):
+            variants["missing " + key] = {k: v for k, v in obj.items() if k != key}
+        variants["float size"] = dict(obj, size=float(len(data)))
+        variants["boolean size"] = dict(obj, content="eA==", size=True,
+                                        sha=hashlib.sha1(b"blob 1\0x").hexdigest())
+        for label, bad in variants.items():
+            with self.subTest(label=label, stage="discovery"), self.assertRaises(ga.ApiRefuse):
+                rd.verify_workflow_blob(bad, m)
+            with self.subTest(label=label, stage="gets"), self.assertRaises(ga.ApiRefuse):
+                rg.check_contents(bad, m, bad["sha"])
+        with self.assertRaises(ga.ApiRefuse):
+            rg.check_contents(obj, m, "c" * 40)
+        with self.assertRaises(ga.ApiRefuse):
+            rd.check_contents_get("GET", rd.FORK + "/contents/" + fr.WORKFLOW_PATH,
+                                  {"ref": "b" * 40}, m)
+
     def test_strict_discovery_gets_and_paging_refusals(self):
         """Runtime GET gate, array-of-arrays paging, no response self-anchor."""
         import sys as _sys, copy as _c
@@ -5622,6 +5700,7 @@ class ReplayVerification(unittest.TestCase):
         h = _hl.sha1(); h.update(b"blob " + str(len(content)).encode() + b"\0")
         h.update(content); sha = h.hexdigest()
         obj = {"path": fr.WORKFLOW_PATH, "sha": sha, "encoding": "base64",
+               "type": "file", "size": len(content),
                "content": _b64.b64encode(content).decode()}
         self.assertEqual(rd.verify_workflow_blob(obj, "a" * 40), sha)
         bad = dict(obj, ref="a" * 40)

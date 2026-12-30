@@ -20,8 +20,6 @@ field refuses with a short desensitised reason (never full API content).
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -29,6 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fork_release as fr  # noqa: E402
 import github_api as ga  # noqa: E402
+import rehearsal_discovery as rd  # noqa: E402
 
 
 def _refuse(reason: str):
@@ -77,31 +76,9 @@ def check_fork_main_ref(ref: dict, m: str) -> None:
 
 def check_contents(obj: dict, m: str, wsha: str) -> None:
     """contents GET anchored to the verified M, with real decoded blob bytes."""
-    if not isinstance(obj, dict) or obj.get("path") != fr.WORKFLOW_PATH:
-        _refuse("workflow contents is not the reviewed path")
-    if obj.get("encoding") != "base64" or not isinstance(obj.get("content"), str):
-        _refuse("workflow contents has no reviewed base64 content")
-    if obj.get("sha") != wsha:
+    # Recompute from this GET and compare with the independently discovered SHA.
+    if rd.verify_workflow_blob(obj, m) != wsha:
         _refuse("workflow contents sha differs from the reviewed blob")
-    # The real contents GET has no top-level `ref`: M is bound by the
-    # checked request parameter (check_contents_get), not by a response
-    # field that an untrusted body could self-report.
-    if "ref" in obj:
-        _refuse("workflow contents carries an invented top-level ref")
-    try:
-        blob = base64.b64decode(obj["content"], validate=True)
-    except (ValueError, TypeError):
-        _refuse("workflow contents base64 is malformed")
-    if not blob or not _git_blob_sha(blob, wsha):
-        _refuse("workflow contents blob bytes differ from the reviewed sha")
-
-
-def _git_blob_sha(blob: bytes, want: str) -> bool:
-    """Git blob SHA1 of the reviewed workflow content (exact, no network)."""
-    h = hashlib.sha1()
-    h.update(b"blob " + str(len(blob)).encode() + b"\0")
-    h.update(blob)
-    return h.hexdigest() == want
 
 
 def main(argv=None) -> int:

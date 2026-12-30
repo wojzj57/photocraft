@@ -1509,3 +1509,231 @@ class TestIssue26R2HistoricalIsolation(unittest.TestCase):
                          ("triggering_actor_type", fr.DRAFT_AUTHOR_TYPE)):
             with self.subTest(key=key), self.assertRaises(fr.Refuse):
                 fr.validate_source(s, {**snap, "run": {**snap["run"], key: bad}})
+
+
+class TestRehearsalProducts(Base):
+    """Reuse the local ZIP fixtures as one push batch, with a GET-only transport."""
+
+    def setUp(self):
+        super().setUp()
+        import rehearsal_readback as rr
+        import rehearsal_inventory as ri
+        import re
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.rows = [a for a in self.snapshot["artifacts"] if a["name"] != self.inv_name]
+        self.jobs = [dict(id=i, name=name, status="completed", conclusion="success",
+                          run_id=R, run_attempt=B, head_sha=F)
+                     for i, name in enumerate(sorted(fr.REHEARSAL_JOB_SET.expected), 1)]
+        next(j for j in self.jobs if j["name"] == ri.FINALIZER).update(
+            status="in_progress", conclusion=None)
+        for a in self.archives:
+            if a.name != self.inv_name:
+                (self.root / (a.artifact_id + ".zip")).write_bytes(a.data)
+        for a in self.rows:
+            a["workflow_run"]["head_branch"] = rr.HEAD_BRANCH
+        credits = dict(schema=1, repo=fr.REPOSITORY, head=F, branch=rr.HEAD_BRANCH,
+                       head_date=self.source.published_at, commits=1, unattributed_commits=0,
+                       contributors=[{"login": "sample"}], models=[])
+        self.carrier(ri.CONTRIBUTOR(R), {"contributors.json": json.dumps(credits).encode()})
+        self.provenance.update({"event-name": "push", "source-ref": rr.REHEARSAL_REF,
+                                "caller_github_event_name": "push",
+                                "caller_github_ref": rr.REHEARSAL_REF})
+        lite = self.lite_outputs["zip-name"]
+        digest = self.carrier(self.lite_name, {
+            lite: self.assets[lite], lite + ".sha256": self.assets[lite + ".sha256"],
+            "verification.json": self.assets["verification.json"],
+            "ci-provenance.json": json.dumps(self.provenance).encode()})
+        self.parity["lite-artifact-sha256"] = digest
+        self.carrier(self.par_name, {"parity.json": json.dumps(self.parity).encode() + b"\n"})
+
+        # Only resolve the binding step's own simple needs expressions. A
+        # preceding step's env (including its token) never reaches this one.
+        wf = Path(__file__).parents[1] / "workflows/fork-platforms-rehearsal.yml"
+        job = wf.read_text(encoding="utf-8").split("\n  inventory:\n", 1)[1]
+        step, = (s for s in job.split("\n      - ") if "rehearsal_originals.py" in s)
+        outputs = {"gate.outputs.version": V, "gate.outputs.source_sha": F,
+                   "lite.outputs.artifact-id": LITE_ID, "lite.outputs.artifact-digest": digest,
+                   "lite.outputs.artifact-name": self.lite_name}
+        self.env = dict(GITHUB_RUN_ID=R, GITHUB_REPOSITORY=fr.REPOSITORY,
+                        GITHUB_REPOSITORY_ID=fr.REPOSITORY_ID, TREE_SHA=Y)
+        header = step.split("\n        run:", 1)[0]
+        self.assertNotIn("GH_TOKEN", header)
+        header = header.partition("\n        env:\n")[2]
+        for key, expr in re.findall(r"(?m)^          (\w+): \${{ needs\.([\w.-]+) }}$", header):
+            self.env[key] = outputs[expr]
+
+    def carrier(self, name, members, *, pack=zip_bytes):
+        data = pack(members)
+        digest = hashlib.sha256(data).hexdigest()
+        row = next(a for a in self.rows if a["name"] == name)
+        row.update(digest="sha256:" + digest, size_in_bytes=len(data))
+        (self.root / (row["id"] + ".zip")).write_bytes(data)
+        return digest
+
+    def collect(self, **overrides):
+        import rehearsal_originals as ro
+        env = {**self.env, **overrides}
+        return ro.build(self.rows, self.jobs, {k: v for k, v in env.items() if v is not None},
+                        self.root)
+
+    def read_back(self, identity, originals, *, inventory_zip=zip_bytes):
+        import form_rehearsal as form
+        import github_api as ga
+        import rehearsal_inventory as ri
+        import rehearsal_readback as rr
+        import urllib.parse
+
+        def document(name, value):
+            path = self.root / name
+            path.write_text(json.dumps(value), encoding="utf-8")
+            return path
+
+        source = {**identity, "U": U, "T": T, "M": M, "workflow-sha": WSHA,
+                  "workflow-path": fr.WORKFLOW_PATH, "workflow-id": fr.WORKFLOW_ID,
+                  "shared-pin": fr.SHARED_PIN, "published_at": self.source.published_at,
+                  "tag": TAG, "prerelease": False}
+        result = ri.compose(identity=document("identity", identity),
+                            originals=document("originals", originals),
+                            source=document("source", source), out=self.root / "inventory")
+        self.rows.append(next(a for a in self.snapshot["artifacts"] if a["name"] == self.inv_name))
+        self.rows[-1]["workflow_run"]["head_branch"] = rr.HEAD_BRANCH
+        self.carrier(self.inv_name, {"plan.json": result["plan_bytes"],
+                                     fr.SHA256SUMS_NAME: result["sums"]}, pack=inventory_zip)
+        for job in self.jobs:
+            job.update(status="completed", conclusion="success")
+        base = ga.REPO + "/actions/runs/" + R
+        repo = {"id": fr.REPOSITORY_ID}
+        responses = {
+            base: dict(id=R, workflow_id=rr.WORKFLOW_ID, name=rr.WORKFLOW_NAME,
+                       event="push", path=rr.WORKFLOW_PATH, head_branch=rr.HEAD_BRANCH,
+                       head_sha=F, run_attempt=B, status="completed", conclusion="success",
+                       actor=dict(id=fr.ACTOR_ID, login=fr.ACTOR, type=fr.ACTOR_TYPE),
+                       repository=repo, head_repository=repo),
+            base + "/artifacts": dict(artifacts=self.rows, total_count=len(self.rows)),
+            base + "/attempts/1/jobs": dict(jobs=self.jobs, total_count=len(self.jobs)),
+            ga.UPSTREAM + "/releases/" + U: dict(self.snapshot["upstream"], name=V, body="test"),
+            ga.UPSTREAM + "/git/ref/tags/" + TAG: dict(ref=REF, object=dict(type="commit", sha=T)),
+            ga.REPO + "/git/commits/" + M: dict(sha=M),
+            ga.REPO + "/contents/" + fr.WORKFLOW_PATH: dict(sha=WSHA, ref=M),
+        }
+
+        def get(req):
+            self.assertEqual(req.method, "GET")
+            path = urllib.parse.urlsplit(req.url).path
+            if path in responses:
+                body = json.dumps(responses[path]).encode()
+            else:
+                body = (self.root / (path.split("/")[-2] + ".zip")).read_bytes()
+            return ga.Response(200, {}, body, req.url)
+
+        work = self.root / "read"
+        work.mkdir()
+        return form.read_rehearsal(ga.Client(get), build_id=R, build_attempt=B,
+                                   caller=fr.REPOSITORY, ref=rr.REHEARSAL_REF,
+                                   task_label=fr.REHEARSAL_JOB_SET.label, workdir=work)
+
+    def test_step_outputs_bind_a_large_platform_product_through_the_receipt(self):
+        import github_api as ga
+        group = "release-arch-aarch64"
+        member, = self.groups[group]
+        self.carrier(group, {member: b"x" * (fr.LITE_JSON_BUDGET + 1)})
+        for key, bad in (("VERSION", "1.0.0"), ("SOURCE_SHA", Y), ("LITE_ID", INV_ID),
+                         ("LITE_NAME", self.inv_name), ("LITE_DIGEST", "0" * 64)):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ga.ApiRefuse, "has no " + key):
+                    self.collect(**{key: None})
+                with self.assertRaises(ga.ApiRefuse):
+                    self.collect(**{key: bad})
+        batch = self.read_back(*self.collect())
+        self.assertTrue(batch.handles_verified)
+        self.assertFalse(batch.history_complete)
+        self.assertEqual(len(batch.assets), 29)
+
+    def read_inventory_modes(self, link=None, *, dos_attrs=None):
+        # Only vary central directory metadata. Keep the generated bytes and
+        # both flat filenames unchanged, even for DOS directory markers.
+        def pack(members):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                for name, data in members.items():
+                    info = zipfile.ZipInfo(name)
+                    if dos_attrs is not None:
+                        info.create_system = 0
+                        info.external_attr = dos_attrs.get(name, 0x20)
+                    else:
+                        info.create_system = 3
+                        info.external_attr = (0o120777 if name == link else 0o600) << 16
+                    zf.writestr(info, data)
+            return buf.getvalue()
+
+        return self.read_back(*self.collect(), inventory_zip=pack)
+
+    def test_inventory_accepts_stored_files_without_unix_type_bits(self):
+        self.assertTrue(self.read_inventory_modes().handles_verified)
+
+    def test_inventory_accepts_dos_archive_files(self):
+        self.assertTrue(self.read_inventory_modes(dos_attrs={}).handles_verified)
+
+    def test_inventory_refuses_dos_directory_on_plan(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "special or encrypted ZIP member: plan.json"):
+            self.read_inventory_modes(dos_attrs={"plan.json": 0x30})
+
+    def test_inventory_refuses_dos_directory_on_sums(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "special or encrypted ZIP member: SHA256SUMS"):
+            self.read_inventory_modes(dos_attrs={fr.SHA256SUMS_NAME: 0x30})
+
+    def test_inventory_refuses_link_metadata_on_plan(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "special or encrypted ZIP member: plan.json"):
+            self.read_inventory_modes("plan.json")
+
+    def test_inventory_refuses_link_metadata_on_sums(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "special or encrypted ZIP member: SHA256SUMS"):
+            self.read_inventory_modes(fr.SHA256SUMS_NAME)
+
+    def test_truncated_inventory_is_a_controlled_read_refusal(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "invalid Actions archive"):
+            self.read_back(*self.collect(), inventory_zip=lambda m: zip_bytes(m)[:-16])
+
+    def test_platform_exception_is_bounded_and_does_not_apply_to_parity(self):
+        import github_api as ga
+        import rehearsal_inventory as ri
+        expected = self.groups["release-web"]
+        info = zipfile.ZipInfo(expected[0])
+        info.file_size = ga.MAX_UPLOAD_READ
+        ri.check_platform_members([info], expected)
+        info.file_size += 1
+        with self.assertRaisesRegex(fr.Refuse, "exceeds its budget"):
+            ri.check_platform_members([info], expected)
+        self.carrier(self.par_name, {"parity.json": b" " * (fr.LITE_JSON_BUDGET + 1)})
+        with self.assertRaisesRegex(fr.Refuse, "exceeds its budget: parity.json"):
+            self.collect()
+
+    def test_resealed_web_digest_fails_collection_and_readback(self):
+        self.reject_resealed_claim("web-wasm-sha256")
+
+    def test_resealed_lite_digest_fails_collection_and_readback(self):
+        self.reject_resealed_claim("lite-wasm-sha256")
+
+    def reject_resealed_claim(self, field):
+        import base64
+        identity, originals = self.collect()
+        report = {**self.parity, field: "0" * 64}
+        raw = json.dumps(report).encode() + b"\n"
+        self.carrier(self.par_name, {"parity.json": raw})
+        with self.assertRaisesRegex(fr.Refuse, field):
+            self.collect()
+        # Model a previously accepted bad report. Generate its matching
+        # inventory so the read cannot refuse just on a stale plan hash.
+        forged = {**originals, "parity-report": report,
+                  "parity-raw-bytes": base64.b64encode(raw).decode(),
+                  "digests": {**originals["digests"], field: report[field]}}
+        with self.assertRaisesRegex(fr.Refuse, field):
+            self.read_back(identity, forged)

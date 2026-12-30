@@ -152,10 +152,7 @@ def compose(a) -> dict:
     web_zip = ep._web_carrier(web_outer, f"photocraft-web-{ident['version']}.zip")
     lite_members, lite_carrier = ep._lite_carrier(lite_outer, ident["version"])
     lite_zip = lite_members[f"photocraft-lite-{ident['version']}.zip"]
-    carrier = identity.check_lite_carrier(
-        lite_members, ident["version"], ident["head"], ident["tree"],
-        ident["head"], ident["run-id"], ident["run-attempt"],
-        f"lite-{ident['version']}-{ident['head'][:12]}-{ident['run-id']}-1")
+    carrier = identity.check_lite_carrier(lite_members, ident, event_name=EVENT)
     if carrier["zip-sha256"] != lite_carrier["zip-sha256"]:
         _refuse("Lite carrier digest chain is inconsistent")
     web_wasm, web_info = zipio.restore_web(web_zip, ident["version"],

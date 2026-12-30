@@ -67,6 +67,13 @@ def _refuse(reason: str):
     raise ga.ApiRefuse("rehearsal read: " + reason)
 
 
+def _open_archive(path: Path) -> zipfile.ZipFile:
+    try:
+        return zipfile.ZipFile(path, "r")
+    except zipfile.BadZipFile as exc:
+        _refuse(f"invalid Actions archive: {exc}")
+
+
 def _paged(client, path: str, purpose: str) -> list:
     rows = client.pages(path, purpose)
     if not isinstance(rows, list) or not rows:
@@ -102,7 +109,24 @@ def read_rehearsal(client, *, build_id: str, build_attempt: str,
         _refuse("no inventory carrier in the verified metadata")
     (inv_path, _d) = ga.download_archive(client, snapshot, fr.Source(
         run_id=build_id, run_attempt=build_attempt), inv_name, workdir=workdir)
+    with _open_archive(inv_path) as zf:
+        infos = zf.infolist()
+        inventory_sizes = fr.check_declared_members(
+            infos, frozenset({"plan.json", fr.SHA256SUMS_NAME}))
+        # Apply the outer_members file rules to BOTH entries before reading
+        # either payload. Some ordinary ZIP producers omit Unix type bits.
+        for info in infos:
+            mode = (info.external_attr >> 16) & 0o170000
+            encrypted = info.flag_bits & (0x01 | 0x40)  # Encryption or strong encryption
+            # A DOS directory flag can be present without a trailing slash.
+            dos_directory = info.create_system == 0 and info.external_attr & 0x10
+            if encrypted or mode not in (0, 0o100000) or info.is_dir() or dos_directory:
+                _refuse("special or encrypted ZIP member: " + info.filename)
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                _refuse("unexpected compression for " + info.filename)
     plan_bytes = fp._member(inv_path, "plan.json")
+    if len(plan_bytes) != inventory_sizes["plan.json"]:
+        _refuse("inventory member length mismatch: plan.json")
     plan = fr._json(plan_bytes.decode("utf-8"))
     src = plan.get("source")
     if not isinstance(src, dict):
@@ -115,6 +139,9 @@ def read_rehearsal(client, *, build_id: str, build_attempt: str,
     lite_name = fr.lite_artifact_name(version, F, build_id, build_attempt)
     (lite_path, _ld) = ga.download_archive(client, snapshot, fr.Source(
         run_id=build_id, run_attempt=build_attempt), lite_name, workdir=workdir)
+    with _open_archive(lite_path) as zf:
+        declared = {i.filename: i.file_size for i in zf.infolist()}
+        fr.check_lite_declared_sizes(declared)
     prov = fr._json(fp._member(lite_path, "ci-provenance.json").decode("utf-8"))
     # Independent upstream/main/tag facts from the reviewed GET-only client,
     # NOT from the carrier plan itself: plan.source.U must equal the Release
@@ -162,24 +189,23 @@ def read_rehearsal(client, *, build_id: str, build_attempt: str,
     wanted = set(groups) | {par_name}
     handles = {}
     for name in sorted(wanted):
-        path, digest = ga.download_archive(client, snapshot, fr.Source(
+        path, _ = ga.download_archive(client, snapshot, fr.Source(
             run_id=build_id, run_attempt=build_attempt), name, workdir=workdir)
-        with zipfile.ZipFile(path, "r") as zf:
+        with _open_archive(path) as zf:
             infos = zf.infolist()
-            fr.check_declared_members(
-                infos, frozenset(set(groups[name]) if name in groups
-                                 else {"parity.json"}),
-                per_member={"parity.json": fr.LITE_JSON_BUDGET},
-                total_limit=(fr.LITE_REPORT_BUDGET if name == par_name
-                             else 8 * 1024**3))
+            if name in groups:
+                ri.check_platform_members(infos, groups[name])
+            else:
+                fr.check_declared_members(infos, frozenset({"parity.json"}))
             members = ga.outer_members(path)
         expect = set(groups[name]) if name in groups else {"parity.json"}
         if set(members) != expect:
             _refuse("carrier's exact flat member set mismatch: " + name)
-        with zipfile.ZipFile(path, "r") as zf:
+        with _open_archive(path) as zf:
             for key, (size, sha) in members.items():
                 if name == par_name:
-                    continue  # parity.json is read separately below
+                    parity_raw = zf.read(key)
+                    continue
                 dest = workdir / (str(next(a["id"] for a in arts
                                           if a["name"] == name)) + "-" + key)
                 fd = dest.open("xb"); fd.close()
@@ -197,10 +223,8 @@ def read_rehearsal(client, *, build_id: str, build_attempt: str,
     # schema/head/tree/zip/abi/finalWasm/source/packager, CLI/ABI/version
     # inner checks), ci-provenance.json, the product ZIP and its sidecar.
     # Declared central-directory sizes are checked BEFORE any member read.
-    with zipfile.ZipFile(lite_path, "r") as zf:
-        declared = {i.filename: i.file_size for i in zf.infolist()}
-        fr.check_lite_declared_sizes(declared)
-        lite_members = ga.outer_members(lite_path)
+    with _open_archive(lite_path) as zf:
+        lite_members = ga.outer_members(lite_path, max_uncompressed=fr.LITE_REPORT_BUDGET)
         zip_name = f"photocraft-lite-{version}.zip"
         want = {zip_name, zip_name + ".sha256",
                 "ci-provenance.json", "verification.json"}
@@ -231,7 +255,7 @@ def read_rehearsal(client, *, build_id: str, build_attempt: str,
             got, lite_outputs, declared_sizes=declared)
         if got["ci-provenance.json"] != fp._member(lite_path, "ci-provenance.json"):
             _refuse("Lite semantic provenance differs from the downloaded member")
-        rr.check_lite_provenance(prov, version=version, source_sha=F,
+        rr.check_lite_provenance(prov, version=version, source_sha=F, tree_sha=Y,
                                  build_id=build_id, build_attempt=build_attempt)
         # Only the two publishable members become asset handles.
         for key in (zip_name, zip_name + ".sha256"):
@@ -255,7 +279,7 @@ def read_rehearsal(client, *, build_id: str, build_attempt: str,
     (cpath, _cd) = ga.download_archive(client, snapshot, fr.Source(
         run_id=build_id, run_attempt=build_attempt),
         contrib_name, workdir=workdir)
-    with zipfile.ZipFile(cpath, "r") as zf:
+    with _open_archive(cpath) as zf:
         infos = zf.infolist()
         fr.check_declared_members(infos, frozenset({"contributors.json"}),
                                   total_limit=fr.LITE_REPORT_BUDGET)
@@ -292,6 +316,8 @@ def read_rehearsal(client, *, build_id: str, build_attempt: str,
     sums = fr.sums_from_fingerprints(
         {n: h.sha256 for n, h in handles.items()})
     downloaded_sums = fp._member(inv_path, "SHA256SUMS.txt")
+    if len(downloaded_sums) != inventory_sizes[fr.SHA256SUMS_NAME]:
+        _refuse("inventory member length mismatch: SHA256SUMS.txt")
     if downloaded_sums != sums:
         _refuse("downloaded SHA256SUMS.txt differs from the recomputed 28 bytes")
     inv_path.unlink(missing_ok=True)
@@ -315,22 +341,15 @@ def read_rehearsal(client, *, build_id: str, build_attempt: str,
             or tuple(sorted(plan_rows, key=lambda r: r["name"])) != fps:
         _refuse("carrier plan.json does not reproduce the verified 29")
     # 5. Real parity carrier: ONE serialization口径 with trailing LF.
-    par_rows = [a for a in arts if a["name"] == par_name]
-    if len(par_rows) != 1:
-        _refuse("parity carrier is not unique in REST metadata")
-    (par_path, _pd) = ga.download_archive(client, snapshot, fr.Source(
-        run_id=build_id, run_attempt=build_attempt), par_name, workdir=workdir)
-    parity_raw = fp._member(par_path, "parity.json")
-    if not parity_raw.endswith(b"\n") or parity_raw.count(b"\n") != 1 \
-            or parity_raw.find(b"\n") != len(parity_raw) - 1:
-        _refuse("uploaded parity.json is not one canonical line")
-    report = fr._json(parity_raw.decode("utf-8"))
-    if report.get("passed") is not True:
-        _refuse("parity report is not a real seven-case pass")
     parity_sha256 = hashlib.sha256(parity_raw).hexdigest()
-    if plan.get("parity", {}).get("parity-json-sha256") != parity_sha256:
+    planned = plan.get("parity")
+    if not isinstance(planned, dict) or planned.get("parity-json-sha256") != parity_sha256:
         _refuse("plan parity SHA differs from the real uploaded bytes")
-    par_path.unlink(missing_ok=True)
+    _, digests = ri.verify_parity_products(
+        parity_raw, snapshot=snapshot, handles=handles, version=version,
+        head=F, tree=Y, run_id=build_id, workdir=workdir)
+    if any(planned.get(k) != v for k, v in digests.items()):
+        _refuse("plan parity digests differ from the verified products")
     # 6. Reviewed receipt + independently sealed upstream, from REAL facts.
     plan_sha256 = hashlib.sha256(plan_bytes).hexdigest()
     sums_sha256 = hashlib.sha256(sums).hexdigest()

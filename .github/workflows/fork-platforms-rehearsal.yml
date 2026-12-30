@@ -333,6 +333,12 @@ jobs:
           digest-mismatch: error
       - name: Bind the 15 immutable carriers and 28 real asset digests
         shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+          LITE_ID: ${{ needs.lite.outputs.artifact-id }}
+          LITE_NAME: ${{ needs.lite.outputs.artifact-name }}
+          LITE_DIGEST: ${{ needs.lite.outputs.artifact-digest }}
         run: |
           set -euo pipefail
           # Local rename to <immutable-id>.zip for the strict byte binder.

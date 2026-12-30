@@ -26,7 +26,9 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -34,6 +36,7 @@ import fork_release as fr  # noqa: E402
 import github_api as ga  # noqa: E402
 import rehearsal_inventory as ri  # noqa: E402
 import rehearsal_credits as rcred  # noqa: E402
+import rehearsal_readback as rr  # noqa: E402
 
 SCOPE = ri.SCOPE
 
@@ -62,6 +65,11 @@ def _rows(path: Path) -> list:
 
 def build(rows: list, jobs: list, env: dict, download_dir: Path) -> tuple[dict, dict]:
     """Bind the exact R identity and 28 real byte fingerprints."""
+    with tempfile.TemporaryDirectory(dir=download_dir.parent) as tmp:
+        return _build(rows, jobs, env, download_dir, Path(tmp))
+
+
+def _build(rows, jobs, env, download_dir, scratch):
     for k in ("VERSION", "SOURCE_SHA", "TREE_SHA", "GITHUB_RUN_ID",
               "GITHUB_REPOSITORY", "GITHUB_REPOSITORY_ID", "LITE_ID",
               "LITE_NAME", "LITE_DIGEST"):
@@ -97,7 +105,7 @@ def build(rows: list, jobs: list, env: dict, download_dir: Path) -> tuple[dict, 
                 env["SOURCE_SHA"]):
             _refuse("carrier REST row is from another run, repo or commit")
         meta[r["name"]] = r
-    if str(meta[lite]["id"]) != env["LITE_ID"] \
+    if env["LITE_NAME"] != lite or str(meta[lite]["id"]) != env["LITE_ID"] \
             or str(meta[lite]["digest"]).removeprefix("sha256:") != env["LITE_DIGEST"]:
         _refuse("Lite REST row differs from the verified job output")
     # Exact 20-name job contract; the finalizer is the one in_progress row.
@@ -113,6 +121,7 @@ def build(rows: list, jobs: list, env: dict, download_dir: Path) -> tuple[dict, 
     fingerprints, seen_ids = {}, set()
     web = f"photocraft-web-{env['VERSION']}.zip"
     lite_zip = f"photocraft-lite-{env['VERSION']}.zip"
+    products = {}
     for name in sorted(want):
         r = meta[name]
         aid = str(r["id"])
@@ -122,30 +131,43 @@ def build(rows: list, jobs: list, env: dict, download_dir: Path) -> tuple[dict, 
         outer = download_dir / (aid + ".zip")
         if outer.is_symlink() or not outer.is_file():
             _refuse("real downloaded archive is missing: " + name)
-        blob = outer.read_bytes()
-        got = hashlib.sha256(blob).hexdigest()
+        with outer.open("rb") as stream:
+            got = hashlib.file_digest(stream, "sha256").hexdigest()
         if got != str(r["digest"]).removeprefix("sha256:") \
-                or len(blob) != r["size_in_bytes"]:
+                or outer.stat().st_size != r["size_in_bytes"]:
             _refuse("downloaded bytes differ from the REST digest/size")
         with zipfile.ZipFile(outer, "r") as zf:
             infos = zf.infolist()
             if name in groups:
-                expect = set(groups[name])
+                ri.check_platform_members(infos, groups[name])
             elif name == lite:
                 expect = {lite_zip, lite_zip + ".sha256",
                           "ci-provenance.json", "verification.json"}
+                if len(infos) != len(expect) or {i.filename for i in infos} != expect:
+                    _refuse("carrier flat member set mismatch: " + name)
+                fr.check_lite_declared_sizes({i.filename: i.file_size for i in infos})
             elif name == parity:
-                expect = {"parity.json"}
+                fr.check_declared_members(infos, frozenset({"parity.json"}))
             else:  # contributor snapshot (input only, no publishable asset)
                 # The reviewed upload-artifact strips the parent directory
                 # for a single file: the real ZIP has a flat contributors.json
                 # member, not contributors/contributors.json.
                 expect = {"contributors.json"}
-            flat = {i.filename: i for i in infos if not i.is_dir()}
-            if set(flat) != expect:
-                _refuse("carrier flat member set mismatch: " + name)
-            for key, info in flat.items():
-                data = zf.read(key)
+                fr.check_declared_members(infos, frozenset(expect))
+            # Validate paths, types, CRC, sizes and hashes in chunks. Only the
+            # two inner product ZIPs need temporary files for bounded Wasm reads.
+            members = ga.outer_members(outer)
+            for key, (size, digest) in members.items():
+                if key in (web, lite_zip):
+                    path = scratch / key
+                    if ga.stream_asset(zf, zf.getinfo(key), path) != (size, digest):
+                        _refuse("streamed product differs from its verified bytes: " + key)
+                    products[key] = ga.AssetHandle(key, path, size, digest)
+                if name == lite and key == "ci-provenance.json":
+                    rr.check_lite_provenance(
+                        fr._json(zf.read(key).decode("utf-8")), version=env["VERSION"],
+                        source_sha=env["SOURCE_SHA"], tree_sha=env["TREE_SHA"],
+                        build_id=env["GITHUB_RUN_ID"], build_attempt="1")
                 if key == "contributors.json":
                     # SHARED pure contract with the completed-run read view:
                     # exact reviewed snapshot object, schema=1, repo/head/
@@ -154,7 +176,7 @@ def build(rows: list, jobs: list, env: dict, download_dir: Path) -> tuple[dict, 
                     # is emitted or kept (only counts/reasons).
                     try:
                         rcred.check_contributor_snapshot(
-                            data, repo=fr.REPOSITORY,
+                            zf.read(key), repo=fr.REPOSITORY,
                             head=env["SOURCE_SHA"],
                             branch="wojzj57/photocraft-lite-distribution")
                     except fr.Refuse as e:
@@ -162,27 +184,17 @@ def build(rows: list, jobs: list, env: dict, download_dir: Path) -> tuple[dict, 
                 if name in groups or key in (lite_zip, lite_zip + ".sha256"):
                     if key in fingerprints:
                         _refuse("asset streamed twice")
-                    fingerprints[key] = {"bytes": len(data),
-                                        "sha256": hashlib.sha256(data).hexdigest()}
+                    fingerprints[key] = {"bytes": size, "sha256": digest}
+            if name == parity:
+                parity_raw = zf.read("parity.json")
     want28 = set(fr.expected_asset_names(env["VERSION"])) - {fr.SHA256SUMS_NAME}
     if set(fingerprints) != want28 or len(fingerprints) != 28:
         _refuse("originals are not the reviewed 28-file matrix")
     # The parity report and its six independently recomputed digests.
-    parity_outer = download_dir / (str(meta[parity]["id"]) + ".zip")
-    with zipfile.ZipFile(parity_outer, "r") as zf:
-        parity_raw = zf.read("parity.json")
-    report = fr._json(parity_raw.decode("utf-8"))
-    digests = {
-        "web-artifact-sha256": str(meta["release-web"]["digest"]).removeprefix("sha256:"),
-        "lite-artifact-sha256": str(meta[lite]["digest"]).removeprefix("sha256:"),
-        "web-zip-sha256": fingerprints[web]["sha256"],
-        "lite-zip-sha256": fingerprints[lite_zip]["sha256"],
-        "web-wasm-sha256": report.get("web-wasm-sha256"),
-        "lite-wasm-sha256": report.get("lite-wasm-sha256"),
-    }
-    import parity_evidence as pe
-    for k in pe.DIGEST_FIELDS:
-        fr._check_sha256(digests.get(k))
+    report, digests = ri.verify_parity_products(
+        parity_raw, snapshot={"artifacts": rows}, handles=products, version=env["VERSION"],
+        head=env["SOURCE_SHA"], tree=env["TREE_SHA"], run_id=env["GITHUB_RUN_ID"],
+        workdir=scratch)
     identity = {"scope": SCOPE, "version": env["VERSION"],
                 "head": env["SOURCE_SHA"], "tree": env["TREE_SHA"],
                 "run-id": env["GITHUB_RUN_ID"], "run-attempt": "1",
@@ -198,8 +210,6 @@ def build(rows: list, jobs: list, env: dict, download_dir: Path) -> tuple[dict, 
     # a bare json.dumps would not, so two serializations would produce two
     # different parity SHA256 values and break the completed-run read-back.
     import base64 as _b64
-    if fr._json(parity_raw.decode("utf-8")) != report:
-        _refuse("parity report does not parse from its real uploaded bytes")
     originals = {"fingerprints": fingerprints, "digests": digests,
                  "parity-report": report,
                  "parity-raw-bytes": _b64.b64encode(parity_raw).decode("ascii")}
@@ -219,7 +229,8 @@ def main(argv=None) -> int:
             if path.exists() or path.is_symlink():
                 _refuse("output already exists: " + path.name)
             path.write_text(json.dumps(obj, sort_keys=True), encoding="utf-8")
-    except (ga.ApiRefuse, fr.Refuse, OSError, ValueError, KeyError, TypeError) as e:
+    except (ga.ApiRefuse, fr.Refuse, OSError, ValueError, KeyError, TypeError,
+            zipfile.BadZipFile, zlib.error) as e:
         print("refused: " + str(e), file=sys.stderr)
         return 1
     print(json.dumps({"scope": SCOPE, "carriers": len(identity["artifacts"]),

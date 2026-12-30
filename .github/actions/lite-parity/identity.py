@@ -137,14 +137,29 @@ def parse_identity(values: dict) -> dict:
     return out
 
 
-def check_lite_carrier(members: dict, version: str, head: str, tree: str,
-                       merge_sha: str, run_id: str, run_attempt: str,
-                       artifact_name: str) -> dict:
-    """Bind the four real Lite artifact members to each other and this run.
+def check_lite_carrier(members: dict, ident: dict, *, event_name: str) -> dict:
+    """Bind all four members to the parsed job identity, never to their own claims."""
+    version, head, tree = ident["version"], ident["head"], ident["tree"]
+    run_id, run_attempt = ident["run-id"], ident["run-attempt"]
+    artifact_name = f"lite-{version}-{head[:12]}-{run_id}-{run_attempt}"
+    if ident["lite-artifact-name"] != artifact_name:
+        raise Refuse("Lite artifact name differs from the run identity")
 
-    The caller supplies the exact bytes read from the outer descriptor ZIP.
-    No member is executed; only JSON, one sidecar line and hashes are checked.
-    """
+    # lite.yml checks out the PR tip, but GITHUB_SHA and GITHUB_REF describe
+    # its merge. Branch pushes and tag dispatches have no merge commit.
+    branch = ident["head-branch"]
+    if event_name == "pull_request":
+        source_ref = branch
+        caller_ref = f"refs/pull/{ident['pr-number']}/merge"
+        merge_sha = caller_sha = ident["merge-sha"]
+    elif event_name in ("push", "workflow_dispatch"):
+        prefix = "refs/heads/" if event_name == "push" else "refs/tags/"
+        source_ref = caller_ref = prefix + branch
+        merge_sha = ""
+        caller_sha = head
+    else:
+        raise Refuse("unexpected Lite caller event")
+
     zip_name = f"photocraft-lite-{version}.zip"
     sidecar_name = zip_name + ".sha256"
     expected = {zip_name, sidecar_name, "ci-provenance.json", "verification.json"}
@@ -164,19 +179,15 @@ def check_lite_carrier(members: dict, version: str, head: str, tree: str,
         "zip-sha256": digest, "version": version,
         "source-sha": head, "source-tree": tree,
         "merge-sha": merge_sha, "run-id": run_id,
-        "run-attempt": run_attempt,
+        "run-attempt": run_attempt, "event-name": event_name, "source-ref": source_ref,
+        "caller_github_repository": REPOSITORY, "caller_github_repository_id": REPOSITORY_ID,
+        "caller_github_event_name": event_name, "caller_github_ref": caller_ref,
+        "caller_github_sha": caller_sha, "caller_github_run_id": run_id,
+        "caller_github_run_attempt": run_attempt,
     }
     for k, v in checks.items():
-        if prov.get(k) != v:
+        if k not in prov or prov[k] != v:
             raise Refuse(f"Lite provenance disagrees on {k}")
-    if prov.get("caller_github_repository") not in (None, REPOSITORY) or \
-            prov.get("caller_github_repository_id") not in (None, REPOSITORY_ID):
-        raise Refuse("Lite provenance names another repository")
-    if prov.get("caller_github_run_id") not in (None, run_id) or \
-            prov.get("caller_github_run_attempt") not in (None, run_attempt):
-        raise Refuse("Lite provenance is from another run or attempt")
-    if prov.get("caller_github_event_name") not in (None, "pull_request", "workflow_call"):
-        raise Refuse("Lite provenance has an unexpected event")
     if verdict.get("schema") != 1 or verdict.get("version") != version or \
             verdict.get("head") != head or verdict.get("tree") != tree:
         raise Refuse("Lite verification report is not bound to H/Y/V")
