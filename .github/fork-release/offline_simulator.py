@@ -13,6 +13,7 @@ authorization flag. It never opens a socket and never imports
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import io
@@ -50,7 +51,26 @@ def zip_bytes(members: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
-def inner_lite(version, head, tree) -> bytes:
+def lite_facts(version, head, tree):
+    """The frozen source/packager facts shared by report and inner manifest.
+
+    Real verification.json and the inner manifest carry the SAME source and
+    packager objects; the kit/recipe digests are the reviewed compat.toml
+    values, never a self-reported external trust anchor.
+    """
+    locksha, sourcesha = "3" * 64, "4" * 64
+    source = {"kind": "git", "commit": head, "tree": tree,
+              "recipeId": fr.LITE_RECIPE_ID,
+              "adaptedLockSha256": locksha, "adaptedSourceSha256": sourcesha}
+    packager = {"version": fr.LITE_TOOL_VERSION,
+                "kitSha256": fr.LITE_KIT_SHA256,
+                "recipeSha256": fr.LITE_RECIPE_SHA256,
+                "adaptedLockSha256": locksha, "adaptedSourceSha256": sourcesha,
+                "recipeId": fr.LITE_RECIPE_ID}
+    return source, packager
+
+
+def inner_lite(version, head, tree, *, source=None, packager=None) -> bytes:
     """Synthetic 17-member CLI+WASM Lite ZIP (ba484022 contract, no real bytes).
 
     Four plain CLI members join the original 13 under the same root; the
@@ -69,9 +89,11 @@ def inner_lite(version, head, tree) -> bytes:
     blobs = {n: (b"\x00asm\x01\x00\x00\x00" + (n + "-bytes").encode())
              if n == "ag-psd-photocraft_bg.wasm" else (n + "-bytes").encode()
              for n in names + cli}
+    source, packager = lite_facts(version, head, tree)
     blobs["manifest.json"] = json.dumps({
         "product": "photocraft-lite", "schema": 1, "interface": 1, "version": version,
-        "target": "wasm32-unknown-unknown", "source": {"commit": head, "tree": tree},
+        "target": "wasm32-unknown-unknown", "source": source,
+        "packager": packager,
         "limits": {"export": "flat PNG only", "gui": False, "import": "PSD bytes only",
                    "renderer": "CPU"},
         "cli": {"schema": 1, "version": version, "entry": "photocraft-lite.mjs",
@@ -92,16 +114,18 @@ def inner_lite(version, head, tree) -> bytes:
 
 
 def cli_acceptance(version, inner):
-    """Synthetic cliAcceptance record bound to the 17-member sample's own bytes.
+    """Synthetic cliAcceptance bound to the 17-member sample's own bytes.
 
-    Shape only: the ba484022 CLI contract's 32 checks and 15 negative cases
-    are read-only static data here; the five digests are computed from this
-    locally built sample, never from a real product ZIP or a real attachment.
-    The adapter's `_check_cli_acceptance` remains the production check.
+    The exact 32 check names, 15 (label, category, exit) negative cases and
+    summary come from the FROZEN contract in fork_release; the five digests
+    are computed from this locally built sample, never from a real product ZIP
+    or attachment. The adapter's `_check_cli_acceptance` is the production
+    check; this only builds a shape-correct offline fixture.
     """
-    checks = [{"name": f"check-{i}", "pass": True} for i in range(32)]
-    cases = [{"label": f"case-{i}", "category": "usage", "exit": 1}
-             for i in range(15)]
+    checks = [{"name": n, "pass": True}
+              for n in sorted(fr.LITE_CLI_CHECK_NAMES)]
+    cases = [{"label": label, "category": category, "exit": exit}
+             for label, category, exit in sorted(fr.LITE_CLI_CASES)]
     return {"schema": 1, "version": version,
             "wasmSha256": hashlib.sha256(inner["ag-psd-photocraft_bg.wasm"]).hexdigest(),
             "packageJsonSha256": hashlib.sha256(inner["package.json"]).hexdigest(),
@@ -187,6 +211,35 @@ def parity_report(V, F, Y, R, B, web_id, lite_id, digests):
     return report
 
 
+def workflow_contents(*, main):
+    """Offline Contents fixture for the two reviewed fork-release layouts."""
+    raw = (Path(__file__).parents[1] / "workflows/fork-release.yml").read_bytes()
+    raw = raw.replace(b"\r\n", b"\n")
+    # This legacy fixture exercises the previous four-job definition,
+    # never the new read-only tag jobs or their task identity.
+    raw = raw.split(b"\n  parity:\n", 1)[0]
+    if hashlib.sha256(raw).hexdigest() != fr.LOCAL_PLATFORM_LAYOUT:
+        raise ValueError("legacy workflow fixture differs from the reviewed layout")
+    if main:
+        # The reviewed main snapshot still delegated the platform build.
+        # Reconstruct only that job fragment from the repository's older YAML.
+        first = raw.index(b"    permissions:", raw.index(b"\n  platforms:\n"))
+        last = raw.index(b"      craft-fonts-ref:", first)
+        raw = raw[:first] + b"""    # GitHub checks the callee's declared permissions even for steps disabled by dry-run.
+    permissions:
+      contents: write
+      packages: write
+    uses: storytold/craft-common-actions/.github/workflows/release.yml@88148a57ef09ef407d73c0f385e04cc7f4c2720a
+    with:
+      dry-run: true
+      app-name: photocraft
+      app-title: PhotoCraft
+""" + raw[last:]
+    return dict(path=fr.WORKFLOW_PATH, type="file", size=len(raw), encoding="base64",
+                sha=hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest(),
+                content=base64.b64encode(raw).decode("ascii"))
+
+
 @dataclass
 class Fixture:
     fail: dict = field(default_factory=dict)
@@ -203,7 +256,8 @@ class Fixture:
         self.M = "b" * 40
         self.F = "c" * 40
         self.Y = "d" * 40
-        self.WSHA = "e" * 40
+        self.workflow = workflow_contents(main=False)
+        self.WSHA = self.workflow["sha"]
         self.WRITER = "f" * 40
         self.U = "477390301"
         self.R = "51000000001"
@@ -272,10 +326,14 @@ class Fixture:
         self.assets[f"photocraft-lite-{self.V}.zip.sha256"] = sidecar
         self.inner = fr._zip_members(z, root=f"photocraft-lite-{self.V}",
                                      subdirs=("licenses",))
+        # Real verification.json shape: the packager is the TOOL (version
+        # 0.1.0, four digests + recipeId, NO packager.sha256); source and
+        # packager objects are EXACTLY the same as the inner manifest's.
+        source, packager = lite_facts(self.V, self.F, self.Y)
         self.verification = {"schema": 1, "version": self.V, "head": self.F,
                              "tree": self.Y,
-                             "source": {"kind": "git", "commit": self.F, "tree": self.Y},
-                             "packager": {"version": self.V, "sha256": "6" * 64},
+                             "source": source,
+                             "packager": packager,
                              "zip": {"sha256": zipsha, "bytes": len(z)},
                              "abi": {"interfaceVersion": 1, "engineVersion": 1,
                                      "hasLiteMarker": True},
@@ -283,9 +341,11 @@ class Fixture:
                                  self.inner["ag-psd-photocraft_bg.wasm"]).hexdigest(),
                                  "bytes": len(self.inner["ag-psd-photocraft_bg.wasm"])},
                              "verification": {
-                                 "summary": {"total": 7, "passed": 7, "failed": 0},
-                                 "checks": [{"pass": True, "name": f"case-{i}"}
-                                            for i in range(7)],
+                                 "summary": {"total": len(fr.LITE_WASM_CHECK_NAMES),
+                                             "passed": len(fr.LITE_WASM_CHECK_NAMES),
+                                             "failed": 0},
+                                 "checks": [{"pass": True, "name": n} for n in
+                                            sorted(fr.LITE_WASM_CHECK_NAMES)],
                                  "errors": []},
                              "cliAcceptance": cli_acceptance(self.V, self.inner)}
         self.provenance = {
@@ -357,6 +417,12 @@ class Fixture:
                     "html_url": f"https://github.com/{fr.REPOSITORY}/actions/runs/{self.R}",
                     "conclusion": "success", "created_at": "2026-12-18T02:00:00Z",
                     "updated_at": "2026-12-18T03:00:00Z"}
+        self.run["referenced_workflows"] = [
+            {"path": fr.SHARED_WORKFLOWS + "refresh-contributors.yml@" + fr.SHARED_PIN,
+             "sha": fr.SHARED_PIN},
+            *[{"path": f"{fr.REPOSITORY}/.github/workflows/{name}@{self.F}",
+               "sha": self.F, "ref": "refs/tags/" + self.TAG}
+              for name in ("fork-platforms.yml", "lite.yml")]]
         self.jobs = self._jobs()
 
     def new_task_record(self, *, phase, J="2"):
@@ -384,9 +450,14 @@ class Fixture:
         self.phase, self.J = phase, str(J)
         js = fr.NEW_TASK_JOB_SET
         current = ("inventory" if phase == "inventory-collection" else "draft")
-        # At inventory collection downstream platform jobs have not started;
-        # ALL required prerequisites plus the current inventory job are listed.
-        wanted = (js.upstream | {current}
+        # First collection: ALL 20 production jobs of the reviewed v1 set
+        # (19 completed successes + the in_progress inventory), plus the
+        # exact skipped rows. The optional shared Mac placeholder may appear
+        # as an exact completed/skipped row; no real Mac runner is simulated.
+        # Inventory collection: the 20 production roles with inventory as
+        # the sole in_progress checkpoint. Draft entry / publisher final keep
+        # the full expected set with their own phase semantics.
+        wanted = (js.expected - {js.write_job}
                   if phase == "inventory-collection" else js.expected)
         rows = []
         for i, n in enumerate(sorted(wanted)):
@@ -587,11 +658,17 @@ class Fixture:
         if path.startswith("/repos/" + fr.UPSTREAM_REPOSITORY + "/releases/"):
             return reply(self.upstream)
         if path.startswith("/repos/" + fr.UPSTREAM_REPOSITORY + "/git/ref/tags/"):
-            return reply({"object": {"type": "commit", "sha": self.T}})
+            tag = path.rsplit("/", 1)[1]
+            if tag != self.TAG:
+                return reply({"message": "not found"}, 404)
+            return reply({"ref": "refs/tags/" + tag,
+                          "object": {"type": "commit", "sha": self.T}})
         if path == ga.REPO + "/git/ref/tags/" + self.TAG:
-            return reply({"object": {"type": "tag", "sha": self.WSHA}})
+            return reply({"ref": "refs/tags/" + self.TAG,
+                          "object": {"type": "tag", "sha": self.WSHA}})
         if path == ga.REPO + "/git/tags/" + self.WSHA:
-            return reply({"object": {"type": "commit", "sha": self.F}})
+            return reply({"sha": self.WSHA, "object": {
+                "type": "commit", "sha": self.F}})
         if path == ga.REPO + "/git/commits/" + self.F:
             msg = "\n".join([f"Upstream-Release-ID: {self.U}", f"Upstream-Tag: {self.TAG}",
                              f"Upstream-Commit: {self.T}", f"Fork-Main-Commit: {self.M}"])
@@ -604,10 +681,16 @@ class Fixture:
             return reply({"sha": self.T, "tree": {"sha": self.Y}, "message": "upstream T",
                           "parents": []})
         if path == ga.REPO + "/contents/" + fr.WORKFLOW_PATH:
-            return reply({"path": fr.WORKFLOW_PATH, "sha": self.WSHA})
+            return reply(self.workflow)
         if path == ga.REPO + "/actions/runs/" + self.R:
             return reply(self.run)
         if path.endswith("/attempts/1/jobs"):
+            # The current NEW-task attempt J serves its REAL checkpoint rows;
+            # the synthetic attempt-1 retry shape is only for older phases.
+            if getattr(self, "phase", "") in ("inventory-collection", "draft-entry") \
+                    and str(getattr(self, "J", "2")) == "1":
+                return self._page(req, q, self._attempt_jobs().get("1", []),
+                                  "jobs", "jobs")
             if getattr(self, "phase", "") == "publisher-final":
                 return self._page(req, q, self._attempt_jobs().get("1", []),
                                   "jobs", "jobs")
@@ -629,13 +712,16 @@ class Fixture:
                          "/check-runs/90000000001"}]
             return self._page(req, q, rows, "jobs", "jobs")
         if path.endswith("/attempts/" + str(getattr(self, "J", "2")) + "/jobs"):
-            if getattr(self, "phase", "") == "publisher-final":
+            if getattr(self, "phase", "") in ("inventory-collection", "draft-entry",
+                                              "publisher-final"):
                 return self._page(req, q, self._attempt_jobs().get(self.J, []),
                                   "jobs", "jobs")
             # Same-run checkpoint: only started jobs on this attempt, plus a
             # reviewed draft-only retry shape for the historical J=2 sample.
             rows = self.jobs if getattr(self, "phase", "") else [
-                {"id": "901", "run_id": self.R, "run_attempt": "2",
+                # A retried job gets its own real numeric ID; never reuse an
+                # attempt-1 ID from the historical synthetic sample.
+                {"id": "903", "run_id": self.R, "run_attempt": "2",
                  "head_sha": self.F, "name": "draft", "conclusion": "success",
                  "status": "completed",
                  "check_run_url": ga.API_ROOT + ga.REPO +
@@ -673,15 +759,58 @@ class Fixture:
             return reply(r) if r else reply({"message": "not found"}, 404)
         return reply({"message": "unlisted offline endpoint"}, 404)
 
+    def add_inventory_carrier(self, carrier: dict):
+        """OFFLINE SIMULATION ONLY: exclusive, non-overwriting 16th carrier.
+
+        Records the real immutable ID, outer SHA and bytes of a carrier built
+        from the first-pass plan/sums. A duplicate name or ID is refused; no
+        existing archive is replaced or deleted. No write authority is given.
+        """
+        inv_id = str(carrier.get("inventory-id", ""))
+        outer = carrier.get("inventory-outer-sha256")
+        blob = carrier.get("carrier-bytes")
+        name = fr.inventory_artifact_name(self.R)
+        if not fr.DECIMAL_RE.fullmatch(inv_id) \
+                or not isinstance(outer, str) or not fr.SHA256_RE.fullmatch(outer) \
+                or not isinstance(blob, bytes) \
+                or hashlib.sha256(blob).hexdigest() != outer:
+            raise OfflineRefuse("simulated 16th carrier has no real digest")
+        if any(a["id"] == inv_id or a["name"] == name for a in self.artifacts_meta):
+            raise OfflineRefuse("simulated 16th carrier would overwrite an archive")
+        rec = {"id": inv_id, "name": name, "size_in_bytes": len(blob),
+               "digest": "sha256:" + outer, "expired": False,
+               "expires_at": "2999-01-01T00:00:00Z",
+               "workflow_run": {"id": self.R, "head_sha": self.F,
+                                "head_branch": self.TAG,
+                                "repository_id": fr.REPOSITORY_ID,
+                                "head_repository_id": fr.REPOSITORY_ID}}
+        self.artifacts_meta.append(rec)
+        self.archive_bytes[inv_id] = blob
+        return rec
+
     def _page(self, req, q, rows, key, purpose):
+        """Real REST paged shape: bare array or {list, total_count} + Link.
+
+        Named-list endpoints (jobs/artifacts/workflow_runs) carry a stable
+        total_count on EVERY page; release and release-asset endpoints stay
+        bare arrays. The original query's filters are kept in the next Link.
+        """
         page = int(q.get("page", ["1"])[0])
         size, start = 5, (page - 1) * 5
         chunk = rows[start:start + size]
-        value = {key: chunk} if key else chunk
+        if key is None:
+            value = chunk
+        else:
+            value = {key: chunk, "total_count": len(rows)}
         headers = {}
         if start + size < len(rows):
-            nxt = ga.API_ROOT + urllib.parse.urlsplit(req.url).path + \
-                  f"?per_page=100&page={page + 1}"
+            # Preserve the original fixed filters (only per_page/page change).
+            filters = {k: v[0] for k, v in q.items()
+                       if k not in ("per_page", "page")}
+            nxt_q = urllib.parse.urlencode(sorted({**filters,
+                                                   "per_page": ga.PER_PAGE,
+                                                   "page": str(page + 1)}.items()))
+            nxt = ga.API_ROOT + urllib.parse.urlsplit(req.url).path + "?" + nxt_q
             headers["Link"] = f'<{nxt}>; rel="next"'
         return ga.Response(200, headers, json.dumps(value).encode(), req.url)
 

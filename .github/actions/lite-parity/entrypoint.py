@@ -161,9 +161,8 @@ def compose(a, mode: str) -> dict:
         lite_members, lite_carrier = _lite_carrier(lite_outer, ident["version"])
         lite_zip = lite_members[f"photocraft-lite-{ident['version']}.zip"]
         carrier = identity.check_lite_carrier(
-            lite_members, ident["version"], ident["head"], ident["tree"],
-            ident.get("merge-sha", ident["head"]), ident["run-id"],
-            ident["run-attempt"], ident["lite-artifact-name"])
+            lite_members, ident,
+            event_name=rehearsal.EVENT_NAME if mode == PR_REHEARSAL else "workflow_dispatch")
         if carrier["zip-sha256"] != lite_carrier["zip-sha256"]:
             raise report.Refuse("Lite carrier digest chain is inconsistent")
         web_wasm, web_info = zipio.restore_web(web_zip, ident["version"],

@@ -170,9 +170,14 @@ class Request:
 
 @dataclass(frozen=True)
 class Response:
-    """A real response is a status, headers and a bounded byte stream."""
+    """A real response is a status, headers and a bounded byte stream.
+
+    `headers` is an http.client.HTTPMessage (the real sender preserves all
+    repeated header names), or a plain offline dict. NEVER dict(r.headers):
+    that collapses repeated `Link` lines and loses pagination evidence.
+    """
     status: int
-    headers: dict
+    headers: object
     body: object = b""            # bytes (offline) or file-like stream (real)
     url: str = ""
 
@@ -349,14 +354,49 @@ class Client:
         return self.json_call("GET", path, purpose, params=params)
 
     def pages(self, path, purpose, *, params=None):
-        """Follow Link rel="next" only on the same fixed API path and host."""
-        items, page, url = [], 1, None
+        """Follow a verified Link rel="next", always rebuilding the URI locally.
+
+        Real REST Link headers may use the numeric repository path
+        `/repositories/{id}/...` while this adapter's allowlist uses
+        `/repos/{owner}/{repo}/...`. Only the equivalent, ID-verified suffix
+        is accepted; the next URI is reconstructed from THIS adapter's fixed
+        path, host and original filter parameters. A malformed Link, a repeat,
+        a page-number jump or a failed later page is an explicit ApiRefuse,
+        never an empty or truncated list.
+        """
+        base = dict(params or {})
+        if "per_page" in base or "page" in base:
+            raise ApiRefuse("pagination parameters are fixed by the adapter")
+        q = {"per_page": PER_PAGE, **base}
+        if set(q) - {"per_page", "page", "status", "ref", "name"}:
+            raise ApiRefuse("untrusted pagination filter")
+        # The real REST shape is fixed by THIS endpoint, not by a response:
+        # releases and release assets are bare arrays; jobs, artifacts and
+        # workflow runs are objects with one exact named list and total_count.
+        # Exact suffix contracts, derived only from the fixed callers.
+        if path == REPO + "/releases" or (
+                path.startswith(REPO + "/releases/") and path.endswith("/assets")):
+            shape, key = "array", None
+        elif path.startswith(REPO + "/actions/runs/") and "/attempts/" in path \
+                and path.endswith("/jobs"):
+            shape, key = "object", "jobs"
+        elif path.startswith(REPO + "/actions/workflows/") and path.endswith("/runs"):
+            shape, key = "object", "workflow_runs"
+        elif path.startswith(REPO + "/actions/runs/") and path.endswith("/artifacts"):
+            shape, key = "object", "artifacts"
+        else:
+            raise ApiRefuse("unlisted paged read endpoint")
+        items, page, seen_ids, seen_urls = [], 1, set(), set()
+        total = None
         while True:
             if page > MAX_PAGES:
                 raise ApiRefuse(f"read-page-{page}: pagination budget exceeded")
-            if url is None:
-                url = API_ROOT + path + "?" + urllib.parse.urlencode(
-                    sorted({"per_page": PER_PAGE, **(params or {})}.items()))
+            # Only the locally rebuilt, fixed URI is ever sent.
+            url = API_ROOT + path + "?" + urllib.parse.urlencode(
+                sorted({**q, "page": str(page)}.items()))
+            if url in seen_urls:
+                raise ApiRefuse(f"read-page-{page}: repeated next page")
+            seen_urls.add(url)
             req = self.build("GET", url, purpose + f"-page-{page}")
             resp = self._send(req)
             try:
@@ -367,45 +407,188 @@ class Client:
                 except (UnicodeDecodeError, ValueError, TypeError) as e:
                     raise ApiRefuse(f"read-page-{page}: malformed response body: "
                                     + redact(str(e), self._secrets())) from None
-                key = next((k for k in ("jobs", "artifacts", "workflow_runs")
-                            if isinstance(chunk, dict) and k in chunk), None)
-                rows = chunk[key] if key else chunk
-                if not isinstance(rows, list):
-                    raise ApiRefuse(f"read-page-{page}: unexpected response shape")
-                items.extend(rows)
-                nxt = _next_link(resp.headers.get("Link", ""), path, page)
+                if shape == "array":
+                    if not isinstance(chunk, list):
+                        raise ApiRefuse(f"read-page-{page}: unexpected response shape")
+                    rows, count = chunk, None
+                else:
+                    if not isinstance(chunk, dict) or not isinstance(chunk.get(key), list):
+                        raise ApiRefuse(f"read-page-{page}: unexpected response shape")
+                    # A paged object has exactly this list and its stable count.
+                    if set(chunk) != {key, "total_count"}:
+                        raise ApiRefuse(f"read-page-{page}: unexpected response shape")
+                    rows = chunk[key]
+                    count = chunk["total_count"]
+                    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                        raise ApiRefuse(f"read-page-{page}: malformed total_count")
+                    if total is None:
+                        total = count
+                    elif count != total:
+                        raise ApiRefuse(f"read-page-{page}: total_count drifted")
+                    if len(items) + len(rows) > total:
+                        raise ApiRefuse(f"read-page-{page}: rows exceed total_count")
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise ApiRefuse(f"read-page-{page}: malformed row")
+                    # Real REST IDs are external positive numeric IDs (an int
+                    # in JSON); the reviewed offline fixtures use their
+                    # canonical decimal string. Never a bool, float, empty,
+                    # leading-zero, negative or foreign value.
+                    ident = row.get("id")
+                    if isinstance(ident, bool) or not isinstance(ident, (int, str)) \
+                            or (isinstance(ident, int) and ident <= 0):
+                        raise ApiRefuse(f"read-page-{page}: malformed row ID")
+                    # Normalise the accepted external int / fixture decimal
+                    # string to one canonical positive ID before seen_ids.
+                    canonical = str(ident)
+                    if not fr.DECIMAL_RE.fullmatch(canonical) or int(canonical) <= 0:
+                        raise ApiRefuse(f"read-page-{page}: malformed row ID")
+                    if canonical in seen_ids:
+                        raise ApiRefuse(f"read-page-{page}: duplicate or conflicting row")
+                    seen_ids.add(canonical)
+                    items.append(row)
+                # Headers: an HTTPMessage may carry the SAME name more than
+                # once, and its dict() collapses them. Read every value of
+                # every case-insensitive Link name, then verify each part.
+                links = _link_header_values(resp.headers)
+                nxt = _next_link(links, path, page, q)
             finally:
                 resp.close()
             if nxt is None:
+                if total is not None and len(items) != total:
+                    raise ApiRefuse(f"read-page-{page}: truncated paged response")
                 return items
-            url, page = nxt, page + 1
+            if not rows:
+                raise ApiRefuse(f"read-page-{page}: empty page still has a next link")
+            if nxt != page + 1:
+                raise ApiRefuse(f"read-page-{page}: non-consecutive next page")
+            page = nxt
 
 
-def _next_link(header: str, path: str, page: int):
-    if not header:
+def _link_header_values(headers) -> list[str]:
+    """Every value of every case-insensitive Link header, in wire order.
+
+    `urllib_sender` supplies the real `http.client.HTTPMessage` (an email
+    Message) whose `get_all` returns repeated names; `dict(headers)` would
+    silently drop a second Link line. Offline dicts are accepted too. A
+    conflicting duplicate name is handled as multiple parts, never merged.
+    """
+    if headers is None:
+        return []
+    if hasattr(headers, "get_all"):
+        try:
+            values = headers.get_all("Link") or []
+        except (TypeError, ValueError, AttributeError) as e:
+            raise ApiRefuse("unreadable Link response headers") from None
+    elif hasattr(headers, "items"):
+        values = [v for k, v in headers.items() if str(k).lower() == "link"]
+    else:
+        raise ApiRefuse("unreadable Link response headers")
+    if not all(isinstance(v, str) for v in values):
+        raise ApiRefuse("unreadable Link response headers")
+    return list(values)
+
+
+def _next_link(header: str | list, path: str, page: int, q: dict | None = None):
+    """Verify every Link part and return the one next page number, never a URL.
+
+    `q` is the caller's ORIGINAL fixed query (per_page, page-less filters).
+    Every comma-separated part of every Link header value must match the
+    exact grammar: a mixed malformed fragment, a truncated or repeated
+    rel="next", a wrong port (including 0), credentials, an invalid URL or
+    a wrong repository is an explicit ApiRefuse, never a silent discard.
+    Only the owner path or the equivalent, ID-verified numeric path with the
+    same suffix is accepted; the next URI is rebuilt by the caller.
+    """
+    q = {"per_page": PER_PAGE} if q is None else q
+    values = [header] if isinstance(header, str) else (
+        list(header) if isinstance(header, (list, tuple)) else [])
+    if not isinstance(header, (str, list, tuple)):
+        raise ApiRefuse(f"read-page-{page}: malformed pagination link")
+    if not any(v.strip() for v in values if isinstance(v, str)):
         return None
+    owner = "/repos/" + fr.REPOSITORY
+    numeric = "/repositories/" + fr.REPOSITORY_ID
     found = []
-    for part in header.split(","):
-        m = _LINK_RE.search(part)
-        if m and "next" in m.group(2).lower().split():
-            found.append(m.group(1))
+    for value in values:
+        if not isinstance(value, str):
+            raise ApiRefuse(f"read-page-{page}: malformed pagination link")
+        for part in value.split(","):
+            m = _LINK_RE.fullmatch(part.strip())
+            if m is None:
+                raise ApiRefuse(f"read-page-{page}: malformed pagination link")
+            try:
+                rels = _link_rels(m)
+            except ApiRefuse:
+                raise ApiRefuse(f"read-page-{page}: malformed pagination link") from None
+            if "next" not in rels:
+                # prev/last/first are legal, but never trusted as a route.
+                continue
+            url = m.group(1)
+            try:
+                p = urllib.parse.urlsplit(url)
+                port = p.port
+            except ValueError:
+                raise ApiRefuse(f"read-page-{page}: untrusted pagination link") from None
+            if p.scheme != "https" or p.hostname != "api.github.com" or port is not None \
+                    or p.netloc != "api.github.com" or p.username or p.password \
+                    or p.fragment or not p.path.startswith("/") \
+                    or "//" in p.path or any(c.isspace() for c in url):
+                raise ApiRefuse(f"read-page-{page}: untrusted pagination link")
+            # Owner path, or the numeric-ID path of the SAME verified
+            # repository, with an identical suffix. No arbitrary URL.
+            root = next((x for x in (owner, numeric) if p.path.startswith(x + "/")), None)
+            if root is None or p.path != path.replace(owner, root, 1) \
+                    or not path.startswith(owner + "/"):
+                raise ApiRefuse(f"read-page-{page}: untrusted pagination repository or path")
+            try:
+                pairs = urllib.parse.parse_qsl(
+                    p.query, keep_blank_values=True, strict_parsing=True)
+            except ValueError:
+                raise ApiRefuse(f"read-page-{page}: untrusted pagination query") from None
+            names = [k for k, _ in pairs]
+            if len(names) != len(set(names)) or set(names) != (set(q) | {"page"}):
+                raise ApiRefuse(f"read-page-{page}: untrusted pagination query")
+            got = dict(pairs)
+            if any(got[k] != str(v) for k, v in q.items()):
+                raise ApiRefuse(f"read-page-{page}: pagination filter drifted")
+            next_page = got["page"]
+            if not fr.DECIMAL_RE.fullmatch(next_page) or int(next_page) != page + 1:
+                raise ApiRefuse(f"read-page-{page}: non-consecutive next page")
+            found.append(int(next_page))
     if not found:
         return None
     if len(found) != 1:
-        raise ApiRefuse(f"read-page-{page}: ambiguous pagination link")
-    url = found[0]
-    p = urllib.parse.urlsplit(url)
-    if p.scheme != "https" or p.hostname != "api.github.com" or p.path != path \
-            or p.username or p.password or p.fragment:
-        raise ApiRefuse(f"read-page-{page}: untrusted pagination link")
-    q = urllib.parse.parse_qs(p.query)
-    if q.get("per_page") != [PER_PAGE] or q.get("page") != [str(page + 1)] \
-            or set(q) - {"per_page", "page", "status", "ref"}:
-        raise ApiRefuse(f"read-page-{page}: untrusted pagination query")
-    return url
+        raise ApiRefuse(f"read-page-{page}: repeated next page")
+    return found[0]
 
 
-_LINK_RE = _re.compile(r"<([^>]*)>\s*;\s*rel=\"?([^\";]+)\"?")
+# Exactly one complete `<uri>; rel="..."`, or `<uri>; rel=...` with both
+# quotes absent. No unclosed quote on either side, no trailing junk.
+_LINK_RE = _re.compile(r"<([^>]*)>\s*;\s*rel=(?:\"([^\"]+)\"|([^\";\s]+))")
+_LINK_RELS = frozenset({"next", "last", "prev", "first"})
+
+
+def _link_rels(m) -> list[str]:
+    """The exact, closed rel token list of one well-formed Link part."""
+    raw = m.group(2) if m.group(2) is not None else m.group(3)
+    rels = raw.lower().split()
+    if not rels or not set(rels) <= _LINK_RELS or len(rels) != len(set(rels)):
+        raise ApiRefuse("unrecognised pagination link relation")
+    return rels
+
+
+class ActionsReader(Client):
+    """Use the job identity only on direct Actions reads for this Fork."""
+
+    def build(self, method, url, purpose, *, body=None, content_type=None, with_auth=True):
+        if method != "GET" or body is not None:
+            raise ApiRefuse("the Actions reader only supports GET")
+        if with_auth and not url.startswith(API_ROOT + "/"):
+            raise ApiRefuse("expected a direct API request")
+        scoped = (with_auth and not purpose.endswith("-redirect")
+                  and url.startswith(API_ROOT + REPO + "/actions/"))
+        return super().build(method, url, purpose, with_auth=scoped)
 
 
 def urllib_sender(request: Request, *, timeout: float = 20.0) -> Response:
@@ -423,9 +606,10 @@ def urllib_sender(request: Request, *, timeout: float = 20.0) -> Response:
                                  headers=dict(request.headers), method=request.method)
     try:
         r = opener.open(req, timeout=timeout)
-        return Response(r.status, dict(r.headers), r, r.url)
+        # Keep the real HTTPMessage: repeated Link/Location names survive.
+        return Response(r.status, r.headers, r, r.url)
     except urllib.error.HTTPError as e:
-        return Response(e.code, dict(e.headers), e, request.url)
+        return Response(e.code, e.headers, e, request.url)
 
 
 # ---------------------------------------------------------------------------
@@ -433,29 +617,67 @@ def urllib_sender(request: Request, *, timeout: float = 20.0) -> Response:
 # ---------------------------------------------------------------------------
 
 def _deref_tag(client, tag, *, root, purpose="tag-ref"):
-    """Resolve refs/tags/<tag> -> annotated tag -> commit, bounded and typed."""
+    """Resolve refs/tags/<tag> -> annotated tag -> one real commit.
+
+    Every response object must have an exact ref/type and a canonical 40-hex
+    SHA of positive length; an annotated tag's own returned `sha` must equal
+    the SHA it was fetched by. Loops, over-limit chains, missing objects,
+    wrong types and wrong-pointing refs are explicit ApiRefuse. The GET range
+    and the 4-hop bound are unchanged.
+    """
+    if not isinstance(tag, str) or not fr.TAG_RE.fullmatch(tag):
+        raise ApiRefuse("tag is not a reviewed version tag")
     ref = client.get(f"{root}/git/ref/tags/{tag}", purpose)
+    if not isinstance(ref, dict) or ref.get("ref") != "refs/tags/" + tag \
+            or not isinstance(ref.get("object"), dict):
+        raise ApiRefuse("tag ref is not the exact reviewed ref object")
     seen = set()
-    obj = ref.get("object") or {}
-    kind, sha = obj.get("type"), str(obj.get("sha", ""))
+    obj = ref["object"]
     for _ in range(4):
+        kind, sha = obj.get("type"), obj.get("sha")
+        if not isinstance(kind, str) or not isinstance(sha, str) \
+                or not fr.SHA1_RE.fullmatch(sha):
+            raise ApiRefuse("tag does not dereference to one commit")
         if kind == "commit":
-            fr._check_sha(sha)
+            if sha == "0" * 40:
+                raise ApiRefuse("tag does not dereference to one commit")
             return sha
-        if kind != "tag" or sha in seen or not fr.SHA1_RE.fullmatch(sha):
+        if kind != "tag" or sha in seen:
             raise ApiRefuse("tag does not dereference to one commit")
         seen.add(sha)
-        t = client.get(f"{root}/git/tags/{sha}", purpose + "-annotated")
-        obj = t.get("object") or {}
-        kind, sha = obj.get("type"), str(obj.get("sha", ""))
+        obj_data = client.get(f"{root}/git/tags/{sha}", purpose + "-annotated")
+        if not isinstance(obj_data, dict) \
+                or str(obj_data.get("sha")) != sha \
+                or not isinstance(obj_data.get("object"), dict):
+            raise ApiRefuse("annotated tag object ID or target does not agree")
+        obj = obj_data["object"]
     raise ApiRefuse("tag dereference loop")
 
 
 def _trailers(message: str) -> dict:
-    """Four exact trailer lines from the read-only commit object; no duplicates."""
+    """Four exact trailer lines from the read-only commit's FINAL trailer block.
+
+    Only the trailing contiguous block of `Key: value` lines is considered;
+    body text that merely looks like a trailer is data, not evidence. The four
+    required keys must appear exactly once with canonical spacing. Other
+    normal signed-off lines in the trailer block are allowed.
+    """
     want = ("Upstream-Release-ID", "Upstream-Tag", "Upstream-Commit", "Fork-Main-Commit")
+    lines = str(message).splitlines()
+    end = len(lines)
+    while end and not lines[end - 1].strip():
+        end -= 1
+    start = end
+    while start:
+        line = lines[start - 1]
+        if not line or ":" not in line or line != line.strip() \
+                or line.split(":", 1)[0].strip() != line.split(":", 1)[0] \
+                or "  " in line.split(":", 1)[0]:
+            break
+        start -= 1
+    block = lines[start:end]
     found = {}
-    for line in str(message).splitlines():
+    for line in block:
         for key in want:
             prefix = key + ": "
             if line.startswith(prefix):
@@ -467,13 +689,55 @@ def _trailers(message: str) -> dict:
     return found
 
 
-def _upstream(client, s) -> dict:
+def _upstream(client, s, *, frozen: dict | None = None) -> dict:
+    """GET the upstream Release + tag, then verify EVERY frozen field twice.
+
+    `frozen` is the independently sealed initial read-back for this batch;
+    a later GET may never replace it. No synthetic fallback is given for a
+    missing new-source field; an invalid read is an explicit ApiRefuse.
+    """
     u = client.get(f"{UPSTREAM}/releases/{s.upstream_release_id}", "upstream-release")
+    if not isinstance(u, dict) or not u:
+        raise ApiRefuse("upstream Release read-back is missing or malformed")
     sha = _deref_tag(client, s.tag, root=UPSTREAM, purpose="upstream-tag-ref")
-    return {"id": str(u.get("id")), "draft": u.get("draft"), "tag_name": u.get("tag_name"),
-            "published_at": u.get("published_at"), "prerelease": u.get("prerelease"),
-            "repository": fr.UPSTREAM_REPOSITORY, "tag_commit": sha,
-            "name": u.get("name", ""), "body": u.get("body", "")}
+    out = {**u, "tag_commit": sha}
+    try:
+        return fr.verify_upstream_release(out, s, frozen=frozen)
+    except fr.Refuse as e:
+        raise ApiRefuse(redact(str(e), client._secrets())) from None
+
+
+def _operator_identity(obj, label: str) -> dict:
+    """One official run `actor` / `triggering_actor` object, verified alone.
+
+    Both are the ORIGINAL human operator, but they are distinct REST objects
+    (first dispatch vs. this attempt's trigger). Login, external numeric ID
+    and type are checked separately for each; a bool, float, wrong login,
+    wrong ID, wrong type, missing or non-object value is an explicit read
+    failure, never a fallback to the other object or to a snapshot field.
+    The official REST `id` is an external numeric ID (JSON int); the
+    reviewed offline fixtures also use its canonical decimal string.
+    """
+    # The frozen policy and its tests expect `Refuse` for an untrusted run
+    # identity; an adapter read failure is never caught and treated as absence.
+    def refuse(why: str):
+        raise fr.Refuse(f"run {label} {why}: {label}")
+
+    if not isinstance(obj, dict):
+        refuse("identity is not an official REST object")
+    login, ident, kind = obj.get("login"), obj.get("id"), obj.get("type")
+    if login != fr.ACTOR or kind != fr.ACTOR_TYPE:
+        refuse("login or type mismatch")
+    # bool is an int subclass: the external numeric ID is a positive JSON int
+    # or, in the reviewed fixtures, its canonical decimal string. Never a
+    # bool, float, "044139210", negative, empty or a foreign object's ID.
+    if isinstance(ident, bool) or not isinstance(ident, (int, str)) \
+            or (isinstance(ident, int) and ident <= 0) \
+            or (isinstance(ident, str) and not fr.DECIMAL_RE.fullmatch(ident)):
+        refuse("numeric ID is malformed")
+    if str(ident) != fr.ACTOR_ID:
+        refuse("numeric ID mismatch")
+    return {"login": login, "id": str(ident), "type": kind}
 
 
 def _run(client, s, upstream) -> dict:
@@ -513,24 +777,41 @@ def _run(client, s, upstream) -> dict:
                       ("head_sha", s.source_sha), ("head_branch", s.tag)):
         if str(wr.get(key)) != str(want):
             raise ApiRefuse(f"Lite artifact workflow_run read-back mismatch on {key}")
+    # The original `actor` (first dispatch) and `triggering_actor` (this
+    # attempt's source) are two DIFFERENT official REST objects. Parse and
+    # verify each one's login, numeric ID and type independently; neither may
+    # substitute for the other. The frozen plain snapshot keeps its existing
+    # key names and adds only the two labelled retry-source facts.
+    actor = _operator_identity(r.get("actor"), "actor")
+    trigger = _operator_identity(r.get("triggering_actor"), "triggering_actor")
+    # An adapter-side identity failure must reach the frozen logic as a
+    # refusal too: no caller may catch it and continue with a weaker read.
+    if actor["login"] != s.actor or trigger["login"] != s.actor:
+        raise fr.Refuse("run actor or triggering_actor login mismatch")
     out = {
         "id": str(r.get("id")), "workflow_id": str(r.get("workflow_id")),
-        "path": r.get("path"), "event": r.get("event"),
+        "path": r.get("path"), "event": r.get("event"), "name": r.get("name"),
         "head_branch": r.get("head_branch"), "head_sha": r.get("head_sha"),
         "repository_id": str(wr.get("repository_id")),
         "head_repository_id": str(wr.get("head_repository_id")),
         "run_attempt": str(r.get("run_attempt")),
-        "triggering_actor": (r.get("triggering_actor") or {}).get("login"),
-        "actor": (r.get("actor") or {}).get("login"),
-        "actor_id": str((r.get("triggering_actor") or {}).get("id", "")),
-        "actor_type": (r.get("triggering_actor") or {}).get("type"),
+        "triggering_actor": trigger["login"],
+        "actor": actor["login"],
+        "actor_id": actor["id"],
+        "actor_type": actor["type"],
+        "triggering_actor_id": trigger["id"],
+        "triggering_actor_type": trigger["type"],
         "conclusion": r.get("conclusion"),
         "status": r.get("status"),
     }
     out.update({
         "upstream_release_id": s.upstream_release_id,  # external handoff record
         "tree_sha": tree,                              # GET git/commits/{F}
+        "workflow_contents": wf,                      # F-anchored declaration
+        "referenced_workflows": r.get("referenced_workflows"),
         "workflow_sha": wf.get("sha"),                 # GET contents/{path}?ref=F
+        "lite_identity": {key: lite.get(key) for key in
+                          ("id", "name", "digest", "size_in_bytes", "expired", "expires_at")},
         "ref_type": s.ref_type,                        # external dispatch record
         "prerelease": upstream["prerelease"],          # GET upstream release U
         "trailers": _trailers(c.get("message", "")),   # GET git/commits/{F}
@@ -539,7 +820,8 @@ def _run(client, s, upstream) -> dict:
 
 
 TRUSTED_RUN_FIELDS = frozenset({
-    "upstream_release_id", "ref_type", "trailers", "tree_sha", "workflow_sha", "prerelease",
+    "upstream_release_id", "ref_type", "trailers", "tree_sha", "workflow_sha",
+    "workflow_contents", "prerelease", "triggering_actor_id", "triggering_actor_type",
 })
 
 
@@ -562,17 +844,35 @@ def build_snapshot(client, s, *, lite_outputs: dict, write_attempts: int = 1,
         rows = client.pages(f"{REPO}/actions/runs/{s.run_id}/attempts/{a}/jobs",
                             "attempt-jobs")
         for j in rows:
-            # WIRING-26 §2: REST has check_run_url, not job.check_run_id.
-            # Keep the numeric tail so the real `github.job` context can be
-            # compared against a unique check-run role offline.
-            url = j.get("check_run_url") or ""
-            crid = url.rstrip("/").rsplit("/", 1)[-1] if url else ""
+            # WIRING-26 section 2: REST has check_run_url, not job.check_run_id.
+            # Derive the check ID STRICTLY from the fixed repository's exact
+            # HTTPS api.github.com path; a candidate-supplied check_run_id is
+            # a conflict, never a fallback. Keep real runner evidence.
+            url = j.get("check_run_url")
+            if url:
+                # REAL GET shape: the check ID is derived ONLY from the exact
+                # reviewed URL. Any candidate-supplied check_run_id is a
+                # conflict, never a preferred value or fallback.
+                if "check_run_id" in j:
+                    raise ApiRefuse("attempt-jobs row carries a synthetic check_run_id")
+                try:
+                    crid = fr.check_run_id_from_url(url, fr.REPOSITORY)
+                except (fr.Refuse, ApiRefuse) as e:
+                    raise ApiRefuse("attempt-jobs check_run_url: "
+                                    + redact(str(e), client._secrets())) from None
+            else:
+                # Historical offline-only fixture, explicitly separate: no
+                # URL, so its own check_run_id is accepted as-is. No new
+                # path is given a fallback here.
+                crid = str(j.get("check_run_id") or "")
             jobs.append({"id": str(j.get("id")), "run_id": str(j.get("run_id")),
                          "run_attempt": str(j.get("run_attempt")), "name": j.get("name"),
                          "conclusion": j.get("conclusion"), "status": j.get("status"),
-                         "check_run_id": str(j.get("check_run_id") or crid),
-                         "check_run_url": j.get("check_run_url"),
-                         "head_sha": j.get("head_sha")})
+                         "check_run_id": crid, "check_run_url": url,
+                         "head_sha": j.get("head_sha"),
+                         "runner_name": j.get("runner_name"),
+                         "runner_group_name": j.get("runner_group_name"),
+                         "labels": j.get("labels")})
     arts = client.pages(f"{REPO}/actions/runs/{s.run_id}/artifacts", "artifacts")
     artifacts = []
     for a in arts:
@@ -593,7 +893,16 @@ def build_snapshot(client, s, *, lite_outputs: dict, write_attempts: int = 1,
     if provenance is not None:
         snap["provenance"] = provenance
     identity = fr.validate_source(s, snap, task)   # the same frozen production logic
-    if tuple(identity.get("verdicts", ())) != tuple(task.job_set.verdicts):
+    if fr.is_tag_reader(task):
+        lite = next(a for a in artifacts if a["id"] == s.lite_artifact_id)
+        if any(str(lite[k]) != str(v) for k, v in run["lite_identity"].items()):
+            raise ApiRefuse("Lite identity GET differs from the attempt artifact list")
+    # A first collection derives only OBSERVED verdicts (no inventory:success);
+    # every other task still requires the full reviewed final contract.
+    want_verdicts = (fr.observed_verdicts(snap, task)
+                     if task is fr.INVENTORY_COLLECTION
+                     else tuple(task.job_set.verdicts))
+    if tuple(identity.get("verdicts", ())) != want_verdicts:
         raise ApiRefuse("derived production verdicts are not explicit successes")
     return snap
 
@@ -749,8 +1058,14 @@ def outer_members(path: Path, *, max_uncompressed: int = 8 * 1024**3) -> dict:
     return out
 
 
-def stream_asset(zf, info, dest: Path) -> tuple[int, str]:
-    """Stream exactly one verified member to disk; return (size, sha256)."""
+def stream_asset(zf, info, dest: Path, *, owned: bool = False) -> tuple[int, str]:
+    """Stream one verified member to disk; return (size, sha256).
+
+    `owned=True` means the caller already created `dest` exclusively and owns
+    it, so "wb" reopens only OUR file. Default "wb" retains the historical
+    offline rehearsal behaviour; callers that need no-overwrite guarantees
+    create the file first with "xb" inside their own private directory.
+    """
     h, size = hashlib.sha256(), 0
     with zf.open(info, "r") as src, dest.open("wb") as f:
         while True:
@@ -765,7 +1080,270 @@ def stream_asset(zf, info, dest: Path) -> tuple[int, str]:
     return size, h.hexdigest()
 
 
-def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
+def _cleanup_owned(paths: list) -> None:
+    """Delete ONLY files this call created; never touch foreign names/links."""
+    seen = set()
+    for p in list(paths):
+        try:
+            if p.is_symlink():
+                p.unlink(missing_ok=True)
+            elif p.is_file():
+                p.unlink(missing_ok=True)
+            seen.add(p)
+        except OSError:
+            pass
+    for p in seen:
+        while p in paths:
+            paths.remove(p)
+
+
+def _check_platform_members(infos, expected):
+    """Budget only the exact filenames from the reviewed platform group."""
+    return fr.check_declared_members(
+        infos, frozenset(expected), per_member={key: MAX_UPLOAD_READ for key in expected},
+        total_limit=8 * 1024**3)
+
+
+def collect_first_handles(client, snapshot, s, *, workdir: Path,
+                          task: fr.TaskContext = fr.INVENTORY_COLLECTION) -> dict:
+    """First-pass STREAMING inventory: 15 REST carriers -> 29 handles + evidence.
+
+    An explicit reviewed task is required; the historical COMPLETED_RUN_TASK
+    is never a default. There is no inventory carrier, no prior plan/sums/
+    inventory ID or outer SHA. Each of the 14 producing carriers is
+    downloaded ONCE by real ID into a NEW private work directory created for
+    this call; only already-verified metadata/members are streamed to disk.
+    The 29th sums handle and the canonical plan/sums/parity/fingerprint
+    evidence are GENERATED by the shared pure `fr.generate_first_pass` from
+    those verified rows, never read back as a whole multi-GB corpus and
+    never taken from a second in-memory fixture.
+
+    Returns {"handles": 29 disk handles, "evidence": {...}, "first-pass": {...},
+             "carrier-metadata": ...}. No write authority or approval.
+    """
+    if task is not fr.INVENTORY_COLLECTION and task is not fr.TAG_COLLECTION and task is not fr.TAG_COMPLETE:
+        raise ApiRefuse("first streaming collection needs the reviewed task")
+    if s.plan_sha256 is not None or s.inventory_id or s.inventory_outer_sha256 \
+            or s.sums_sha256 or s.parity_sha256:
+        raise ApiRefuse("first collection must not carry a prior inventory receipt")
+    fr.validate_source(s, snapshot, task)
+    observed = fr.check_first_collection_jobs(snapshot, task)
+    groups = fr.expected_groups(s.version)
+    lite_name = fr.lite_artifact_name(s.version, s.source_sha, s.run_id, s.run_attempt)
+    par_name = fr.parity_artifact_name(s.run_id)
+    inv_name = fr.inventory_artifact_name(s.run_id)
+    wanted = set(groups) | {lite_name, par_name}
+    if task is not fr.TAG_COMPLETE and any(a.get("name") == inv_name for a in snapshot["artifacts"]):
+        raise ApiRefuse("an inventory carrier already exists before first collection")
+    metas = {}
+    for name in sorted(wanted):
+        rows = [a for a in snapshot["artifacts"] if a["name"] == name]
+        if len(rows) != 1:
+            raise ApiRefuse("archive name is not unique in REST metadata")
+        metas[name] = rows[0]
+    contributor = "contributor-snapshot-" + s.run_id + "-1"
+    if len(snapshot["artifacts"]) != (16 if task is fr.TAG_COMPLETE else 15) or contributor not in {
+            a.get("name") for a in snapshot["artifacts"]}:
+        raise ApiRefuse("first collection needs exactly the 15 REST carriers")
+    # A NEW private directory owned by this call: no foreign file, link or
+    # concurrent placeholder can be overwritten by "wb" or POSIX rename.
+    import tempfile as _tempfile
+    private = Path(_tempfile.mkdtemp(prefix="first-pass-", dir=str(workdir)))
+    handles, owned, archive_rows = {}, [], []
+    downloaded_ids, parity_bytes = [], None
+    success = False
+    report, cases, evidence, pa_row = None, None, None, None
+    try:
+        for name in sorted(wanted):
+            path, digest = download_archive(client, snapshot, s, name,
+                                            workdir=private)
+            owned.append(path)
+            downloaded_ids.append(str(metas[name]["id"]))
+            # The FULL central-directory gate runs BEFORE outer_members (the
+            # first decompression of any member). No `_zip_members`/read_bytes
+            # path may precede it.
+            with zipfile.ZipFile(path, "r") as zf:
+                infos = zf.infolist()
+                if name in groups:
+                    gate = _check_platform_members(infos, groups[name])
+                elif name == lite_name:
+                    product = f"photocraft-lite-{s.version}.zip"
+                    sidecar = product + ".sha256"
+                    gate = fr.check_declared_members(
+                        infos, frozenset({product, sidecar, "ci-provenance.json",
+                                          "verification.json"}),
+                        per_member={product: fr.LITE_INNER_BUDGET,
+                                    sidecar: fr.LITE_SIDECAR_BUDGET},
+                        total_limit=fr.LITE_REPORT_BUDGET)
+                else:
+                    gate = fr.check_declared_members(infos, frozenset({"parity.json"}))
+            if name == lite_name:
+                declared = gate
+                fr.check_lite_declared_sizes(declared)
+                members = outer_members(path,
+                                        max_uncompressed=fr.LITE_REPORT_BUDGET)
+            else:
+                members = outer_members(path)
+            a = metas[name]
+            wr = a["workflow_run"]
+            if digest != str(a["digest"]).removeprefix("sha256:") \
+                    or str(wr.get("id")) != s.run_id \
+                    or wr.get("head_sha") != s.source_sha \
+                    or wr.get("head_branch") != s.tag \
+                    or str(wr.get("repository_id")) != s.repository_id \
+                    or str(wr.get("head_repository_id")) != s.repository_id:
+                raise ApiRefuse(f"artifact {name}: REST or workflow_run mismatch")
+            expect = set(groups[name]) if name in groups else (
+                {f"photocraft-lite-{s.version}.zip",
+                 f"photocraft-lite-{s.version}.zip.sha256",
+                 "ci-provenance.json", "verification.json"}
+                if name == lite_name else {"parity.json"})
+            if set(members) != expect:
+                raise ApiRefuse(f"artifact {name}: exact flat member set mismatch")
+            if name in groups:
+                archive_rows.append({"role": "platform", "artifact-id": str(a["id"]),
+                                     "name": a["name"],
+                                     "bytes": a["size_in_bytes"], "sha256": digest,
+                                     "expires_at": a["expires_at"],
+                                     "members": sorted(members)})
+            elif name == lite_name:
+                lo = snapshot["lite_outputs"]
+                # The SAME bounded shared verifier; only the four Lite members
+                # are read, into this call's private directory.
+                got, sem = {}, []
+                with zipfile.ZipFile(path, "r") as zf:
+                    infos = zf.infolist()
+                    for info in infos:
+                        dest = private / ("semantic-" + info.filename)
+                        fd = dest.open("xb"); fd.close()
+                        sem.append(dest); owned.append(dest)
+                        size, sha = stream_asset(zf, info, dest, owned=True)
+                        if size != declared[info.filename] \
+                                or size != members[info.filename][0] \
+                                or sha != members[info.filename][1]:
+                            raise ApiRefuse("semantic member differs from its hash")
+                        got[info.filename] = dest.read_bytes()
+                fr.verify_lite_report(s, got, lo, snapshot, task=task,
+                                      declared_sizes=declared)
+                archive_rows.append({
+                    "role": "lite", "artifact-id": str(a["id"]), "name": a["name"],
+                    "bytes": a["size_in_bytes"], "sha256": digest,
+                    "expires_at": a["expires_at"], "members": sorted(got),
+                    "lite-outputs": dict(sorted(lo.items()))})
+            else:
+                pa_row = a
+            # Stream the publishable members ONCE as real disk handles.
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    key = info.filename
+                    if name in groups or key in (
+                            f"photocraft-lite-{s.version}.zip",
+                            f"photocraft-lite-{s.version}.zip.sha256"):
+                        dest = private / (str(a["id"]) + "-" + key)
+                        fd = dest.open("xb"); fd.close()
+                        owned.append(dest)
+                        size, sha = stream_asset(zf, info, dest, owned=True)
+                        if size != members[key][0] or sha != members[key][1]:
+                            raise ApiRefuse(f"streamed member differs from its hash: {key}")
+                        if key in handles:
+                            raise ApiRefuse(f"asset streamed twice: {key}")
+                        handles[key] = AssetHandle(key, dest, size, sha)
+                    elif key == "parity.json":
+                        dest = private / "first-parity.json"
+                        fd = dest.open("xb"); fd.close()
+                        owned.append(dest)
+                        size, sha = stream_asset(zf, info, dest, owned=True)
+                        if size != gate[key] or size > fr.LITE_JSON_BUDGET:
+                            raise ApiRefuse("parity report exceeds its declared budget")
+                        parity_bytes = dest.read_bytes()
+        if tuple(sorted(handles)) != tuple(sorted(set(
+                fr.expected_asset_names(s.version)) - {fr.SHA256SUMS_NAME})):
+            raise ApiRefuse("streamed handles are not the reviewed 28-file matrix")
+        # Independent parity verification from the REAL disk handles, no
+        # second downloaded copy and no self-reported digest as a trust anchor.
+        assert parity_bytes is not None
+        if len(parity_bytes) > fr.LITE_JSON_BUDGET:
+            raise ApiRefuse("parity carrier exceeds its bounded size")
+        report = fr._json(parity_bytes.decode("utf-8"))
+        cases = report.get("cases")
+        evidence = _streamed_parity_digests(
+            s, snapshot, private, handles,
+            f"photocraft-web-{s.version}.zip",
+            f"photocraft-lite-{s.version}.zip")
+        for k, v in evidence.items():
+            if report.get(k) != v:
+                raise ApiRefuse(f"parity report disagrees with the real input on {k}")
+        if report.get("web-artifact-id") != str(metas["release-web"]["id"]) \
+                or report.get("lite-artifact-id") != str(metas[lite_name]["id"]):
+            raise ApiRefuse("parity report does not name this run's real Web/Lite IDs")
+        # The frozen independent parity raw copy supplied by the OFFLINE
+        # transport layer, never by the carrier itself.
+        independent = snapshot.get("parity-raw-bytes")
+        if task is fr.TAG_COMPLETE:
+            # Job outputs are unavailable after completion. Compare to the
+            # digest in the separate inventory, then regenerate both files
+            # from the real members and compare every byte on readback.
+            if hashlib.sha256(parity_bytes).hexdigest() != snapshot.get("inventory-parity-sha256"):
+                raise ApiRefuse("parity bytes differ from the completed inventory")
+        elif not isinstance(independent, bytes) or independent != parity_bytes:
+            raise ApiRefuse("parity carrier lacks the independent raw-byte copy")
+        if fr.is_tag_reader(task) and parity_bytes != (
+                json.dumps(report, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False).encode() + b"\n"):
+            raise ApiRefuse("tag parity must be canonical JSON with one LF")
+        # The SAME pure deterministic generator used by the in-memory path.
+        rows = {n: {"bytes": h.bytes, "sha256": h.sha256}
+                for n, h in handles.items()}
+        class _Parity:
+            artifact_id = str(pa_row["id"])
+            name = pa_row["name"]
+            size_in_bytes = pa_row["size_in_bytes"]
+            digest = str(pa_row["digest"]).removeprefix("sha256:")
+            expires_at = pa_row["expires_at"]
+        first = fr.generate_first_pass(
+            s, snapshot, rows, archive_rows, _Parity(), parity_bytes,
+            report, cases, evidence, task=task, observed=observed)
+        sums_path = private / "SHA256SUMS.txt"
+        with sums_path.open("xb") as f:
+            f.write(first["sums"])
+        owned.append(sums_path)
+        handles[fr.SHA256SUMS_NAME] = AssetHandle(
+            fr.SHA256SUMS_NAME, sums_path, len(first["sums"]),
+            first["sums-sha256"])
+        if canonical_fingerprints(handles) != first["fingerprints"]:
+            raise ApiRefuse("29 handles differ from the generated first-pass plan")
+        ev = {"plan-bytes": first["plan_bytes"], "sums-bytes": first["sums"],
+              "plan-sha256": first["plan-sha256"],
+              "sums-sha256": first["sums-sha256"],
+              "parity-sha256": first["parity-sha256"],
+              "fingerprints": first["fingerprints"]}
+        success = True
+        return {"handles": handles, "evidence": ev, "first-pass": first,
+                "carrier-metadata": {"downloaded-ids": tuple(downloaded_ids),
+                                     "carriers": tuple(sorted(wanted)),
+                                     "lite-name": lite_name,
+                                     "parity-name": par_name,
+                                     "workdir": str(private)}}
+    except (ApiRefuse, fr.Refuse, OSError, ValueError) as e:
+        # ONLY this call's files are cleaned; the private directory itself is
+        # removed when empty. Foreign files/links in `workdir` are untouched.
+        _cleanup_owned(owned)
+        raise ApiRefuse("first-pass collection failed: "
+                        + redact(str(e), client._secrets())) from None
+    finally:
+        # ONLY on failure: remove this call's private directory, which is
+        # exclusively ours; foreign files/links in `workdir` are untouched.
+        # Success keeps the directory because the 29 handles live there.
+        if not success:
+            _cleanup_owned(owned)
+            try:
+                private.rmdir()
+            except OSError:
+                pass
+
+
+def build_handles(client, snapshot, s, *, workdir: Path,
+                  task: fr.TaskContext = fr.COMPLETED_RUN_TASK) -> dict:
     """The ONE production inventory path: 29 disk handles, never 4 GB in RAM.
 
     Each carrier is downloaded once by immutable ID, verified by REST digest
@@ -788,7 +1366,23 @@ def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
     handles = {}
     for name in sorted(wanted):
         path, digest = download_archive(client, snapshot, s, name, workdir=workdir)
-        members = outer_members(path)
+        # Lite: check the central directory's DECLARED uncompressed sizes
+        # BEFORE outer_members decompresses anything. Other carriers keep
+        # their existing bounded budget (8 GiB) and one download per ID.
+        declared = None
+        if name == lite_name:
+            try:
+                with zipfile.ZipFile(path, "r") as zf:
+                    declared = {i.filename: i.file_size for i in zf.infolist()}
+                fr.check_lite_declared_sizes(declared)
+            except (ApiRefuse, fr.Refuse, OSError, ValueError,
+                    zipfile.BadZipFile) as e:
+                path.unlink(missing_ok=True)
+                raise ApiRefuse("Lite declared-size check failed: "
+                                + redact(str(e), client._secrets())) from None
+            members = outer_members(path, max_uncompressed=fr.LITE_REPORT_BUDGET)
+        else:
+            members = outer_members(path)
         a = metas[name][0]
         wr = a["workflow_run"]
         if digest != str(a["digest"]).removeprefix("sha256:") \
@@ -803,19 +1397,92 @@ def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
             {"parity.json"} if name == par_name else {"plan.json", "SHA256SUMS.txt"})
         if set(members) != expect:
             raise ApiRefuse(f"artifact {name}: exact flat member set mismatch")
-        with zipfile.ZipFile(path, "r") as zf:
-            for info in zf.infolist():
-                key = info.filename
-                if name in groups or key in (
-                        f"photocraft-lite-{s.version}.zip",
-                        f"photocraft-lite-{s.version}.zip.sha256"):
-                    dest = workdir / (str(a["id"]) + "-" + key)
-                    size, sha = stream_asset(zf, info, dest)
-                    if size != members[key][0] or sha != members[key][1]:
-                        raise ApiRefuse(f"streamed member differs from its hash: {key}")
-                    if key in handles:
-                        raise ApiRefuse(f"asset streamed twice: {key}")
-                    handles[key] = AssetHandle(key, dest, size, sha)
+        if name == lite_name:
+            # The SAME bounded semantic verifier as the in-memory inventory
+            # pass. Every scratch and final path belongs to a NEW private
+            # directory created by this call, so no foreign name, dangling
+            # link or concurrent placeholder can be overwritten by "wb" or
+            # by POSIX rename. Ownership is acquired only AFTER exclusive
+            # creation succeeds; all owned paths are cleaned on any failure,
+            # including a failure between the two adoptions.
+            got, owned, adopted = {}, [], {}
+            publish = (f"photocraft-lite-{s.version}.zip",
+                       f"photocraft-lite-{s.version}.zip.sha256")
+            private = None
+            try:
+                import tempfile as _tempfile
+                private = Path(_tempfile.mkdtemp(
+                    prefix="lite-semantic-", dir=str(workdir)))
+                with zipfile.ZipFile(path, "r") as zf:
+                    infos = zf.infolist()
+                    for info in infos:
+                        dest = private / ("semantic-" + info.filename)
+                        # Exclusive create, then register ownership before
+                        # stream_asset can write a single byte.
+                        fd = dest.open("xb")
+                        fd.close()
+                        owned.append(dest)
+                    for key in publish:
+                        if key in handles:
+                            raise ApiRefuse(f"asset streamed twice: {key}")
+                    for info, dest in zip(infos, owned):
+                        size, sha = stream_asset(zf, info, dest)
+                        if size != declared[info.filename] \
+                                or size != members[info.filename][0] \
+                                or sha != members[info.filename][1]:
+                            raise ApiRefuse("semantic member differs from its hash")
+                        got[info.filename] = dest.read_bytes()
+                fr.verify_lite_report(s, got, snapshot["lite_outputs"], snapshot,
+                                      task=task,
+                                      declared_sizes=declared)
+                # Adopt publishable members by rename into the workdir, with
+                # exclusive-create ("x") destinations: no overwrite of a
+                # foreign placeholder, no POSIX rename clobber.
+                for key, f in zip((i.filename for i in infos), list(owned)):
+                    if key in publish:
+                        final = workdir / (str(a["id"]) + "-" + key)
+                        if final.exists() or final.is_symlink():
+                            raise ApiRefuse(f"asset destination already exists: {key}")
+                        with final.open("xb") as out_f:
+                            out_f.write(f.read_bytes())
+                        f.unlink()
+                        owned.remove(f)
+                        adopted[key] = final
+                        handles[key] = AssetHandle(key, final, members[key][0], members[key][1])
+                    else:
+                        f.unlink()
+                        owned.remove(f)
+            except (ApiRefuse, fr.Refuse, OSError, ValueError) as e:
+                _cleanup_owned(owned)
+                # Also remove any already-adopted final file of THIS call.
+                for key in publish:
+                    if key in adopted:
+                        try:
+                            adopted[key].unlink(missing_ok=True)
+                            handles.pop(key, None)
+                        except OSError:
+                            pass
+                path.unlink(missing_ok=True)
+                raise ApiRefuse(f"Lite semantic check failed: "
+                                + redact(str(e), client._secrets())) from None
+            finally:
+                if private is not None:
+                    try:
+                        private.rmdir()
+                    except OSError:
+                        pass
+        if name != lite_name:
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    key = info.filename
+                    if name in groups:
+                        dest = workdir / (str(a["id"]) + "-" + key)
+                        size, sha = stream_asset(zf, info, dest)
+                        if size != members[key][0] or sha != members[key][1]:
+                            raise ApiRefuse(f"streamed member differs from its hash: {key}")
+                        if key in handles:
+                            raise ApiRefuse(f"asset streamed twice: {key}")
+                        handles[key] = AssetHandle(key, dest, size, sha)
         path.unlink()   # the outer ZIP is no longer needed; only verified files stay
     if tuple(sorted(handles)) != tuple(sorted(set(
             fr.expected_asset_names(s.version)) - {fr.SHA256SUMS_NAME})):
@@ -828,6 +1495,135 @@ def build_handles(client, snapshot, s, *, workdir: Path) -> dict:
         fr.SHA256SUMS_NAME, sums_path, len(sums), hashlib.sha256(sums).hexdigest())
     canonical_fingerprints(handles)   # the shared 29-row view, no asset reads
     return handles
+
+
+def verify_first_pass_carrier(client, s, snapshot, carrier: dict,
+                              handles: dict, *, workdir: Path,
+                              task: fr.TaskContext = fr.INVENTORY_COLLECTION,
+                              metadata_only: bool = False) -> dict:
+    """Read back the 16th carrier against independent first-pass data.
+
+    Re-reads the carrier by its real immutable ID from the injected offline
+    client, verifies its outer digest, then compares its plan.json and
+    SHA256SUMS.txt bytes with the generated first-pass evidence, the 29 real
+    disk handles and the independent parity raw bytes. `metadata_only` never
+    reports a complete result. No write authorization or approval is given.
+    """
+    if task is not fr.INVENTORY_COLLECTION and task is not fr.TAG_READBACK and task is not fr.TAG_COMPLETE:
+        raise ApiRefuse("first-pass carrier needs the reviewed collection task")
+    if not isinstance(carrier, dict) or not isinstance(handles, dict):
+        raise ApiRefuse("first-pass carrier needs real evidence and 29 handles")
+    inv_id = str(carrier.get("inventory-id", ""))
+    outer = carrier.get("inventory-outer-sha256")
+    if not fr.DECIMAL_RE.fullmatch(inv_id) \
+            or not isinstance(outer, str) or not fr.SHA256_RE.fullmatch(outer):
+        raise ApiRefuse("16th carrier has no real immutable ID or outer SHA")
+    name = fr.inventory_artifact_name(s.run_id)
+    # The declared inventory ID/outer MUST be the real REST row selected by
+    # exact name in this snapshot, not a same-name/different-ID substitute.
+    rows = [x for x in snapshot.get("artifacts", []) if x.get("name") == name]
+    if len(rows) != 1 or str(rows[0].get("id")) != inv_id \
+            or str(rows[0].get("digest")) != "sha256:" + outer \
+            or rows[0].get("expired") is not False or not rows[0].get("expires_at"):
+        raise ApiRefuse("16th carrier is not the real named REST artifact")
+    a = client.get(f"{REPO}/actions/artifacts/{inv_id}", "first-pass-carrier")
+    if str(a.get("id")) != inv_id or a.get("name") != name \
+            or a.get("digest") != "sha256:" + outer:
+        raise ApiRefuse("16th carrier does not match one real offline artifact")
+    if fr.is_tag_reader(task):
+        wr = a.get("workflow_run") or {}
+        if (a.get("expired") is not False or a.get("expires_at") != rows[0]["expires_at"]
+                or a.get("size_in_bytes") != rows[0]["size_in_bytes"]
+                or any(str(wr.get(k)) != v for k, v in rows[0]["workflow_run"].items())):
+            raise ApiRefuse("inventory identity GET differs from the attempt artifact list")
+    ev = carrier.get("evidence")
+    if not isinstance(ev, dict):
+        raise ApiRefuse("16th carrier has no first-pass evidence")
+    # A carrier may not keep a stale self-reported byte blob: any recorded
+    # `carrier-bytes` must itself hash to the declared outer SHA. The real
+    # proof is still the independent by-ID download below, never self-report.
+    recorded = carrier.get("carrier-bytes")
+    if recorded is not None and (not isinstance(recorded, bytes)
+                                 or hashlib.sha256(recorded).hexdigest() != outer):
+        raise ApiRefuse("16th carrier bytes differ from the declared outer SHA")
+    path, _ = download_archive(client, snapshot, s, name, workdir=workdir)
+    try:
+        # Full central-directory gate BEFORE decompression/read_bytes.
+        with zipfile.ZipFile(path, "r") as zf:
+            gate = fr.check_declared_members(
+                zf.infolist(), frozenset({"plan.json", "SHA256SUMS.txt"}),
+                per_member={"plan.json": fr.LITE_JSON_BUDGET,
+                            "SHA256SUMS.txt": fr.LITE_JSON_BUDGET},
+                total_limit=fr.LITE_REPORT_BUDGET)
+            if any(i.external_attr & 0x10 for i in zf.infolist()):
+                raise ApiRefuse("inventory has a directory attribute")
+        members = outer_members(path, max_uncompressed=fr.LITE_REPORT_BUDGET)
+        if set(members) != set(gate) or any(
+                size != gate[key] for key, (size, _sha) in members.items()):
+            raise ApiRefuse("16th carrier declared sizes differ from streamed")
+        got, owned = {}, []
+        import tempfile as _tempfile
+        cdir = Path(_tempfile.mkdtemp(prefix="carrier-first-", dir=str(workdir)))
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    dest = cdir / info.filename
+                    fd = dest.open("xb"); fd.close()
+                    owned.append(dest)
+                    size, sha = stream_asset(zf, info, dest, owned=True)
+                    if size != gate[info.filename] \
+                            or size != members[info.filename][0] \
+                            or sha != members[info.filename][1]:
+                        raise ApiRefuse("carrier member differs from its hash")
+                    if size <= fr.LITE_JSON_BUDGET:
+                        got[info.filename] = dest.read_bytes()
+                    else:
+                        raise ApiRefuse("16th carrier member exceeds read budget")
+        finally:
+            _cleanup_owned(owned)
+            try:
+                cdir.rmdir()
+            except OSError:
+                pass
+        if got["plan.json"] != ev["plan-bytes"] \
+                or got["SHA256SUMS.txt"] != ev["sums-bytes"]:
+            raise ApiRefuse("16th carrier bytes differ from the first-pass evidence")
+        fps = canonical_fingerprints(handles)
+        if tuple(sorted(fps, key=lambda r: r["name"])) != ev["fingerprints"]:
+            raise ApiRefuse("29 handles differ from the first-pass fingerprints")
+        if any(r["name"] == fr.SHA256SUMS_NAME and r["sha256"] != ev["sums-sha256"]
+               for r in fps):
+            raise ApiRefuse("global sums handle differs from first-pass evidence")
+        if metadata_only:
+            return {"carrier-verified": False, "metadata-only": True,
+                    "inventory-id": inv_id, "plan-assets": 29}
+        # Real disk handles, each re-read once in bounded chunks; the
+        # independent parity raw bytes are bound by the frozen plan.
+        for n, h in handles.items():
+            if not isinstance(h, AssetHandle) or h.name != n or not h.path.is_file() \
+                    or h.path.stat().st_size != h.bytes:
+                raise ApiRefuse(f"first-pass handle is not a real file: {n}")
+            digest, size = hashlib.sha256(), 0
+            with h.path.open("rb") as src:
+                while (piece := src.read(DOWNLOAD_CHUNK)):
+                    size += len(piece)
+                    digest.update(piece)
+            if size != h.bytes or digest.hexdigest() != h.sha256:
+                raise ApiRefuse(f"first-pass handle changed on disk: {n}")
+        plan = fr._json(got["plan.json"].decode("utf-8"))
+        rows = plan.get("assets")
+        if not isinstance(rows, list) or len(rows) != 29 \
+                or tuple(sorted(rows, key=lambda r: r["name"])) != fps:
+            raise ApiRefuse("carrier plan does not reproduce the 29 fingerprints")
+        if hashlib.sha256(got["plan.json"]).hexdigest() != ev["plan-sha256"]:
+            raise ApiRefuse("carrier plan SHA differs from first-pass evidence")
+        return {"carrier-verified": True, "inventory-id": inv_id,
+                "inventory-outer-sha256": outer, "plan-assets": 29,
+                "streamed-handles": len(handles),
+                "sums-sha256": ev["sums-sha256"],
+                "parity-sha256": ev["parity-sha256"]}
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def verify_inventory_receipt(client, s, snapshot, *, workdir: Path,
@@ -975,8 +1771,13 @@ def _asset(a, release_id: str | None = None) -> dict:
     return out
 
 
-def read_view(client, s, *, trusted_record: dict | None = None) -> fr.ReadView:
-    """A COMPLETE view. Read/page errors are never turned into absence."""
+def read_view(client, s, *, trusted_record: dict | None = None,
+              frozen_upstream: dict | None = None) -> fr.ReadView:
+    """A COMPLETE view. Read/page errors are never turned into absence.
+
+    `frozen_upstream` is the independently sealed initial upstream read-back
+    of THIS batch; every later read-back must equal it field by field.
+    """
     errors = []
 
     def guarded(label, fn, default):
@@ -995,7 +1796,9 @@ def read_view(client, s, *, trusted_record: dict | None = None) -> fr.ReadView:
         client.get(f"{REPO}/releases/{did}", "release-by-id")) if did else None, None)
     assets = guarded("assets", lambda: [_asset(a, did) for a in
                      client.pages(f"{REPO}/releases/{did}/assets", "assets")] if did else [], [])
-    upstream_ok = guarded("upstream-recheck", lambda: _upstream(client, s) and True, False)
+    upstream_ok = guarded(
+        "upstream-recheck",
+        lambda: _upstream(client, s, frozen=frozen_upstream) and True, False)
     tags_ok = guarded("tag-recheck", lambda:
                       _deref_tag(client, s.tag, root=REPO, purpose="fork-tag-ref") == s.source_sha,
                       False)
@@ -1073,16 +1876,20 @@ def _attempt_record_ok(s, rec: dict) -> bool:
 class ReadTransport:
     """`apply_draft_plan` recheck transport: GET-only, no write entry."""
 
-    def __init__(self, client, s, *, trusted_record=None):
+    def __init__(self, client, s, *, trusted_record=None,
+                 frozen_upstream=None):
         self.client, self.s = client, s
         self.trusted_record = trusted_record
+        self.frozen_upstream = frozen_upstream
         self.views = []
         self.writes = []   # dry-run guard reads this; a GET-only adapter never appends
 
     def read(self, kind, key=None):
         if kind != "state":
             return fr.ReadResult(False, error=f"unsupported read kind: {kind}")
-        view = read_view(self.client, self.s, trusted_record=self.trusted_record)
+        view = read_view(self.client, self.s,
+                         trusted_record=self.trusted_record,
+                         frozen_upstream=self.frozen_upstream)
         self.views.append(view)
         if view.read_errors or not (view.upstream_ok and view.tags_ok and
                                    view.authorization_ok and view.concurrency_ok):
@@ -1126,7 +1933,8 @@ def _file_sha(name: str) -> str:
     return hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest()
 
 
-def check_authorization(s, auth: WriteAuthorization, *, client) -> None:
+def check_authorization(s, auth: WriteAuthorization, *, client,
+                        frozen_upstream=None) -> None:
     """Fail closed. No `enabled`, `test` or `dry-run` switch can bypass this.
 
     B1/A5: `client` is REQUIRED and the upstream `published_at` from the real
@@ -1142,9 +1950,10 @@ def check_authorization(s, auth: WriteAuthorization, *, client) -> None:
         raise ApiRefuse("trusted config does not match this candidate")
     if s.enabled_since != auth.enabled_since or set(s.excluded_history) != set(auth.excluded_history):
         raise ApiRefuse("trusted enable bound or historical exclusion differs")
-    published = _upstream(client, s)["published_at"]
-    if _utc(published) <= _utc(auth.enabled_since):
-        raise ApiRefuse("candidate is not strictly after the approved enable time")
+    # A5/B1: the ONLY time source is the real upstream read-back, which is
+    # now verified field-by-field against the frozen Source, not just its
+    # published_at string.
+    _upstream(client, s, frozen=frozen_upstream)
     if _version_tuple(s.version) <= (0, 24, 6):
         raise ApiRefuse("only a new version after the approved enable time is in scope")
     if not fr.SHA1_RE.fullmatch(auth.writer_commit) or not isinstance(auth.trusted_record, dict):
@@ -1196,9 +2005,15 @@ class WriteTransport(ReadTransport):
     """The strictly limited HTTP write entry. Requires explicit authorization."""
 
     def __init__(self, read_client, write_client, s, auth, expected, receipt,
-                 *, trusted_record=None):
-        check_authorization(s, auth, client=read_client)
-        super().__init__(read_client, s, trusted_record=trusted_record or auth.trusted_record)
+                 *, trusted_record=None, frozen_upstream=None):
+        if frozen_upstream is None:
+            raise ApiRefuse("first write attempt needs the independently sealed upstream")
+        self.frozen_upstream = frozen_upstream
+        check_authorization(s, auth, client=read_client,
+                            frozen_upstream=frozen_upstream)
+        super().__init__(read_client, s,
+                         trusted_record=trusted_record or auth.trusted_record,
+                         frozen_upstream=frozen_upstream)
         self.read_client = read_client
         receipt.bind(s, expected)   # A1: no self-consistent alternate byte set
         if tuple(sorted(expected)) != fr.expected_asset_names(s.version):
@@ -1212,7 +2027,9 @@ class WriteTransport(ReadTransport):
         rec = auth.trusted_record
         self.draft_id = str(rec["draft-id"]) if rec.get("draft-id") else None
         self.persist = None
-        self.upstream = _upstream(read_client, s)
+        # The caller's independently sealed record is the ONLY source for
+        # the create payload; never rebuilt from a later GET response.
+        self.upstream = fr.frozen_upstream_mapping(frozen_upstream)
         self.attempt_store = AttemptStore()   # DEFAULT: no durable store, keep OFF
 
     def read(self, kind, key=None):
@@ -1224,7 +2041,8 @@ class WriteTransport(ReadTransport):
         return res
 
     def write(self, kind, payload=None):
-        check_authorization(self.s, self.auth, client=self.read_client)
+        check_authorization(self.s, self.auth, client=self.read_client,
+                            frozen_upstream=self.frozen_upstream)
         if not isinstance(payload, dict) or not isinstance(kind, str):
             return fr.ReadResult(False, error="write result unknown: malformed intent")
         what = payload.get("kind")
@@ -1268,6 +2086,13 @@ class WriteTransport(ReadTransport):
                     not isinstance(confirmed, dict) or \
                     confirmed.get("create-attempted") is not True:
                 raise ApiRefuse("create attempt was not durably confirmed for this plan")
+            # LAST read BEFORE the create POST: bind to the sealed source,
+            # verify the Fork tag still points at F, then build the payload
+            # ONLY from that immutable record.
+            _upstream(self.read_client, self.s, frozen=self.frozen_upstream)
+            if _deref_tag(self.read_client, self.s.tag, root=REPO,
+                          purpose="fork-tag-ref") != self.s.source_sha:
+                raise ApiRefuse("Fork tag does not point at the frozen F")
             body = _body(self.s, self.upstream, intent["body-flag"])
             payload = json.dumps({"tag_name": self.s.tag,
                                   "target_commitish": self.s.source_sha,
@@ -1308,6 +2133,16 @@ class WriteTransport(ReadTransport):
         did = self.draft_id
         if did is None or not fr.DECIMAL_RE.fullmatch(str(did)):
             return fr.ReadResult(False, error="write result unknown: no confirmed draft ID")
+        # Last read BEFORE every upload POST, including after a partial
+        # upload: a withdrawn upstream or moved same-name tag stops all
+        # further modifying requests.
+        try:
+            _upstream(self.read_client, self.s, frozen=self.frozen_upstream)
+            if _deref_tag(self.read_client, self.s.tag, root=REPO,
+                          purpose="fork-tag-ref") != self.s.source_sha:
+                raise ApiRefuse("Fork tag does not point at the frozen F")
+        except (ApiRefuse, fr.Refuse, OSError, ValueError, KeyError, TypeError) as e:
+            return fr.ReadResult(False, error=_safe_error(e, self.write_client))
         name = intent.get("name")
         try:
             fr._check_asset_name(name)
@@ -1340,7 +2175,7 @@ class WriteTransport(ReadTransport):
                     or (a.get("digest") is not None
                         and a.get("digest") != "sha256:" + want["sha256"]):
                 raise ApiRefuse("upload response does not match the asset intent")
-            # WIRING-26 §4: a single asset is GET /releases/assets/{A}; the
+            # WIRING-26 section 4: a single asset is GET /releases/assets/{A}; the
             # /releases/{D}/assets/{A} shape is a real 404. Ownership of A by
             # D must first be proven from D's own fully paged asset list.
             owned = [x for x in self.read_client.pages(

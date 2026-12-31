@@ -1,0 +1,467 @@
+# Independent caller candidate: Fork-managed, no-publish platform rehearsal.
+# Lives outside the repository until the sole author decides to integrate it.
+# Does NOT modify fork-release.yml, fork-platforms.yml, lite.yml or any rule.
+#
+# Why a push trigger: a new workflow_dispatch workflow does not exist on the
+# default branch until merged, and old tags cannot load an unmerged callee
+# (build-review/REVIEW.md §7). A push on this exact branch resolves
+# `uses: ./.github/workflows/...` against the same ref's tree, so the same
+# frozen callee can be called BEFORE any merge (official events-that-trigger-
+# workflows: workflow_dispatch = "Last commit on the GITHUB_REF branch or tag").
+#
+# Explicit human selection is REQUIRED: the run only proceeds when the push's
+# commit message carries the exact marker `[lite-platform-rehearsal]` AND the
+# push changes ONLY .github/workflows/lite-platform-rehearsal.request.txt.
+# That file is a non-executing single-file request identifier: changing it
+# requests one rehearsal WITHOUT modifying this pinned workflow (whose LF
+# Ordinary commits, storage-probe-
+# only pushes, tags and other branches never start the expensive build: the
+# gate then succeeds with selected=no and both call jobs are skipped by their
+# explicit positive `if:` on that output (a normal green skip, not a red
+# check). An explicit marker is a separate path with hard, fail-closed checks.
+name: Fork platforms rehearsal (explicit, no release)
+
+on:
+  push:
+    branches:
+      - wojzj57/photocraft-lite-distribution
+    paths:
+      - .github/workflows/lite-platform-rehearsal.request.txt
+
+permissions: {}
+
+concurrency:
+  group: fork-platforms-rehearsal-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Gate first: scope, identity, explicit human choice, input validation.
+  # NO build job is scheduled unless the gate emits the allowed positive
+  # `selected` output; its success alone is never enough.
+  gate:
+    name: Verify rehearsal scope and human selection
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+      selected: ${{ steps.resolve.outputs.selected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: resolve
+        name: Check event, actor, explicit marker and reviewed inputs
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+          GH_EVENT: ${{ github.event_name }}
+          GH_ACTOR: ${{ github.actor }}
+          GH_ACTOR_ID: ${{ github.actor_id }}
+          GH_SHA: ${{ github.sha }}
+          GH_BEFORE: ${{ github.event.before }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          if [[ "$GH_REPO" != wojzj57/photocraft ]]; then
+            echo "wrong repository"; exit 1
+          fi
+          if [[ "$GH_REF" != refs/heads/wojzj57/photocraft-lite-distribution ]]; then
+            echo "wrong ref"; exit 1
+          fi
+          if [[ "$GH_EVENT" != push ]]; then
+            echo "wrong event"; exit 1
+          fi
+          if [[ "$GH_ACTOR" != wojzj57 || "$GH_ACTOR_ID" != 44139210 ]]; then
+            echo "wrong trigger actor"; exit 1
+          fi
+          if [[ ! "$GH_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "non-sha source"; exit 1
+          fi
+          # EXPLICIT human selection: the marker must be on the FIRST line
+          # (subject) of the head commit message, so a mention in the body,
+          # a DCO trailer or a quoted note cannot start the expensive build.
+          # No input, variable, label or comment can set it.
+          first_line="${HEAD_COMMIT_MESSAGE%%$'\n'*}"
+          if [[ "$first_line" != *"[lite-platform-rehearsal]"* ]]; then
+            # Ordinary push: NO explicit selection. This is a normal, green
+            # skip, not a failure; no git diff is attempted (zero before on a
+            # new branch must not surface as an error).
+            echo "no explicit rehearsal selection on the subject: build not started"
+            echo "selected=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # From here on the request IS explicit: every condition is a hard
+          # refusal. An unknown before, unverifiable diff or failed identity
+          # must never turn into a green build.
+          if [[ "$GH_BEFORE" =~ ^0{40}$ ]]; then
+            echo "explicit rehearsal has no verifiable before commit"; exit 1
+          fi
+          if ! git cat-file -e "$GH_BEFORE^{commit}" 2>/dev/null; then
+            echo "explicit rehearsal before commit is unavailable"; exit 1
+          fi
+          # Only the dedicated request file may change in the selected push.
+          if ! changed="$(git diff --name-only "$GH_BEFORE" "$GH_SHA")"; then
+            echo "explicit rehearsal changed files cannot be verified"; exit 1
+          fi
+          if [[ "$changed" != ".github/workflows/lite-platform-rehearsal.request.txt" ]]; then
+            echo "selected push changed unexpected files"; exit 1
+          fi
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "workspace version is not plain SemVer"; exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$GH_SHA" ]]; then
+            echo "checkout does not match this event's SHA"; exit 1
+          fi
+          # The REAL contributor snapshot is produced by the pinned shared
+          # refresh-contributors workflow_call job below (credits); its exact
+          # same-run artifact name is passed to the platform callee. No
+          # synthetic name is ever presented as a real credits artifact.
+          {
+            echo "selected=yes"
+            echo "version=$version"
+            echo "source_sha=$GH_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+  # Real contributor snapshot: the SAME pinned shared workflow_call used by
+  # fork-release.yml, needing only read scopes. Its artifact-name output is
+  # the one reviewed same-run name, never a synthetic placeholder.
+  credits:
+    name: Refresh contributor snapshot (read-only)
+    needs: gate
+    if: needs.gate.outputs.selected == 'yes'
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@88148a57ef09ef407d73c0f385e04cc7f4c2720a
+
+  # The ONE call to the same-version, existing workflow_call callee.
+  # No pinned shared release.yml, no publish input, no tag, no environment.
+  platforms:
+    name: Read-only platform build (explicit rehearsal)
+    needs: [gate, credits]
+    if: needs.gate.outputs.selected == 'yes'
+    uses: ./.github/workflows/fork-platforms.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      version: ${{ needs.gate.outputs.version }}
+      source_sha: ${{ needs.gate.outputs.source_sha }}
+      craft-fonts-ref: cc9269cd8d8258785dac603fba3122e5d2556795
+      contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
+
+  # Lite is an INDEPENDENT, cheap read-only build; it is included only to show
+  # the caller-side reuse boundary and is NOT part of the 12 platform groups.
+  # Removing this job keeps the expensive platform build unchanged.
+  lite:
+    name: Lite read-only build (independent)
+    needs: gate
+    if: needs.gate.outputs.selected == 'yes'
+    uses: ./.github/workflows/lite.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      expected_source_sha: ${{ needs.gate.outputs.source_sha }}
+      rehearsal-selected: ${{ needs.gate.outputs.selected }}
+
+
+  # 15th internal carrier: REAL full-Web vs Lite rendering comparison,
+  # produced only after the 12 platform groups AND Lite were built and
+  # independently verified. READ-ONLY finalizer of this no-publish rehearsal
+  # R; never a production release or write job. The caller owns the two
+  # immutable-ID downloads, the REST metadata rows and the report upload;
+  # no actions: write, environment, secret, service or publish path.
+  parity:
+    name: Compare full Web and Lite (read-only)
+    needs: [gate, platforms, lite]
+    if: needs.gate.outputs.selected == 'yes'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve R's two immutable artifact IDs and REST rows
+        id: ids
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+          LITE_ID: ${{ needs.lite.outputs.artifact-id }}
+          LITE_NAME: ${{ needs.lite.outputs.artifact-name }}
+          LITE_DIGEST: ${{ needs.lite.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --paginate --slurp > "$RUNNER_TEMP/artifacts-pages.json"
+          python3 -I -S -B .github/fork-release/rehearsal_pages.py \
+            --slurped "$RUNNER_TEMP/artifacts-pages.json" --key artifacts \
+            --out "$RUNNER_TEMP/artifacts.json"
+          TREE_SHA="$tree" python3 -I -S -B .github/actions/lite-parity/rehearsal_identity.py \
+            --rows "$RUNNER_TEMP/artifacts.json" \
+            --identity-out "$RUNNER_TEMP/identity.json" \
+            --web-row-out "$RUNNER_TEMP/web.json" \
+            --lite-row-out "$RUNNER_TEMP/lite.json"
+          echo "web-id=$(python3 -I -S -B -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["web-artifact-id"])' "$RUNNER_TEMP/identity.json")" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      - name: Download Web outer archive by immutable ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.ids.outputs.web-id }}
+          path: ${{ runner.temp }}/parity-web-outer
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download Lite outer archive by immutable ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.lite.outputs.artifact-id }}
+          path: ${{ runner.temp }}/parity-lite-outer
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Prepare the exact pinned consumer (read-only)
+        shell: bash
+        env:
+          CONSUMER_COMMIT: 28abc4eda40322866b55efbfd4f17d4e26c61f5e
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout \
+            https://github.com/wojzj57/ag-psd.git "$RUNNER_TEMP/consumer"
+          git -C "$RUNNER_TEMP/consumer" checkout --detach "$CONSUMER_COMMIT"
+          cd "$RUNNER_TEMP/consumer"
+          npm ci --ignore-scripts
+          npm rebuild canvas
+          ./node_modules/.bin/tsc --project tsconfig.json
+      - name: Run the reviewed seven-case parity driver and bind the report
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/parity-scratch" "$RUNNER_TEMP/parity-report"
+          # Single-ID downloads land in the ROOT under a Content-Disposition
+          # basename that need NOT end in .zip; bind exactly one regular file
+          # per directory by real bytes/REST row, never by filename.
+          web="$(python3 -I -S -B .github/actions/lite-parity/single_outer.py \
+            --dir "$RUNNER_TEMP/parity-web-outer" --row "$RUNNER_TEMP/web.json" \
+            --run-id "$GITHUB_RUN_ID" --head "$SOURCE_SHA")"
+          lite="$(python3 -I -S -B .github/actions/lite-parity/single_outer.py \
+            --dir "$RUNNER_TEMP/parity-lite-outer" --row "$RUNNER_TEMP/lite.json" \
+            --run-id "$GITHUB_RUN_ID" --head "$SOURCE_SHA")"
+          python3 -I -S -B .github/actions/lite-parity/rehearsal_caller.py \
+            --identity "$RUNNER_TEMP/identity.json" \
+            --web-outer "$web" --lite-outer "$lite" \
+            --web-metadata "$RUNNER_TEMP/web.json" \
+            --lite-metadata "$RUNNER_TEMP/lite.json" \
+            --consumer "$RUNNER_TEMP/consumer" \
+            --consumer-lock "$RUNNER_TEMP/consumer/package-lock.json" \
+            --fixtures packaging/lite/fixtures \
+            --fonts-dir assets/fonts --compat-toml packaging/lite/compat.toml \
+            --scratch "$RUNNER_TEMP/parity-scratch" \
+            --out "$RUNNER_TEMP/parity-report/parity.json"
+      - name: Upload the 15th internal carrier
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-parity-${{ github.run_id }}-1
+          path: ${{ runner.temp }}/parity-report/parity.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14
+
+
+  # 16th internal carrier: READ-ONLY collection-phase finalizer. Only after
+  # parity (15th carrier) and every other reviewed job succeeded. It reads
+  # this run's exact 15 REST carriers and the real 28 asset bytes by
+  # immutable ID, then GENERATES the canonical plan.json, SHA256SUMS.txt
+  # and 29 ordered fingerprints from the shared pure read-only functions.
+  # No production same-run-write task, approval source, write permission,
+  # tag/PR semantics, environment, secret, service or publish path.
+  inventory:
+    name: Collect inventory carrier (read-only)
+    needs: [gate, credits, platforms, lite, parity]
+    if: needs.gate.outputs.selected == 'yes'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read exact this-run identity and 15 REST carriers
+        id: scope
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+          LITE_ID: ${{ needs.lite.outputs.artifact-id }}
+          LITE_NAME: ${{ needs.lite.outputs.artifact-name }}
+          LITE_DIGEST: ${{ needs.lite.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            > "$RUNNER_TEMP/inventory-run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --paginate --slurp > "$RUNNER_TEMP/artifacts-pages.json"
+          python3 -I -S -B .github/fork-release/rehearsal_pages.py \
+            --slurped "$RUNNER_TEMP/artifacts-pages.json" --key artifacts \
+            --out "$RUNNER_TEMP/artifacts.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/1/jobs?per_page=100" \
+            --paginate --slurp > "$RUNNER_TEMP/jobs-pages.json"
+          python3 -I -S -B .github/fork-release/rehearsal_pages.py \
+            --slurped "$RUNNER_TEMP/jobs-pages.json" --key jobs \
+            --out "$RUNNER_TEMP/jobs.json"
+          # Exactly 15 immutable IDs, never a name or expected-name fallback.
+          ids="$(python3 -I -S -B -c 'import json,sys;print(",".join(str(a["id"]) for a in json.load(open(sys.argv[1],encoding="utf-8"))))' "$RUNNER_TEMP/artifacts.json")"
+          echo "ids=$ids" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      - name: Download the 15 outer archives by immutable ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.scope.outputs.ids }}
+          path: ${{ runner.temp }}/inventory-download
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Bind the 15 immutable carriers and 28 real asset digests
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+          LITE_ID: ${{ needs.lite.outputs.artifact-id }}
+          LITE_NAME: ${{ needs.lite.outputs.artifact-name }}
+          LITE_DIGEST: ${{ needs.lite.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          # Local rename to <immutable-id>.zip for the strict byte binder.
+          python3 -I -S -B .github/fork-release/rehearsal_carriers.py \
+            --rows "$RUNNER_TEMP/artifacts.json" \
+            --download-dir "$RUNNER_TEMP/inventory-download" \
+            --out-dir "$RUNNER_TEMP/inventory-carriers"
+          TREE_SHA="${{ steps.scope.outputs.tree }}" python3 -I -S -B .github/fork-release/rehearsal_originals.py \
+            --rows "$RUNNER_TEMP/artifacts.json" --jobs "$RUNNER_TEMP/jobs.json" \
+            --identity-out "$RUNNER_TEMP/identity.json" \
+            --originals-out "$RUNNER_TEMP/originals.json" \
+            --download-dir "$RUNNER_TEMP/inventory-carriers"
+      - name: Read the reviewed upstream and Git facts (GET only)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # STRICT rehearsal-internal discovery: no sample release ID, main
+          # commit or workflow blob SHA is hardcoded in this run path. The
+          # three request strings below have ONE generation point each:
+          # rehearsal_discovery.py's fixed operation modes call the runtime
+          # gate and write ONLY its verified method/path/query to a file.
+          # No generic URL-selectable entry exists; gh consumes those files
+          # via independent assignments with strict nonzero propagation.
+          python3 -I -S -B .github/fork-release/rehearsal_discovery.py check
+          python3 -I -S -B .github/fork-release/rehearsal_discovery.py releases-get \
+            --out "$RUNNER_TEMP/releases.req"
+          # --paginate --slurp yields an ARRAY OF PAGE ARRAYS; the exact
+          # shape, cross-page duplicates, missing/empty/invalid pages and
+          # gh failures are refused by check_paginated_releases. A single
+          # truncated ?per_page=100 page is never treated as complete.
+          RELEASES_PATH="$(sed -n '2p' "$RUNNER_TEMP/releases.req")"
+          RELEASES_QUERY="$(sed -n '3p' "$RUNNER_TEMP/releases.req")"
+          [[ "$(sed -n '1p' "$RUNNER_TEMP/releases.req")" == GET ]] || {
+            echo "discovery: releases request is not GET" >&2; exit 1; }
+          gh api "${RELEASES_PATH#/}?$RELEASES_QUERY" \
+            --paginate --slurp > "$RUNNER_TEMP/releases.json"
+          gh api "repos/storytold/photocraft/git/ref/tags/v$VERSION" \
+            > "$RUNNER_TEMP/tag-ref.json"
+          python3 -I -S -B .github/fork-release/rehearsal_discovery.py main-ref-get \
+            --out "$RUNNER_TEMP/main-ref.req"
+          MAIN_REF_PATH="$(sed -n '2p' "$RUNNER_TEMP/main-ref.req")"
+          [[ "$(sed -n '1p' "$RUNNER_TEMP/main-ref.req")" == GET ]] || {
+            echo "discovery: main ref request is not GET" >&2; exit 1; }
+          gh api "${MAIN_REF_PATH#/}" > "$RUNNER_TEMP/main-ref.json"
+          # Discover M from the reviewed ref (not a sample constant), then
+          # GET the exact commit and the M-anchored workflow contents.
+          M="$(python3 -I -S -B -c 'import json,sys;r=json.load(open(sys.argv[1],encoding="utf-8"));o=r["object"];print(o["sha"] if o["type"]=="commit" else "")' "$RUNNER_TEMP/main-ref.json")"
+          [[ -n "$M" ]] || { echo "discovery: main ref is not one commit" >&2; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$M" \
+            > "$RUNNER_TEMP/fork-main.json"
+          python3 -I -S -B .github/fork-release/rehearsal_discovery.py contents-get \
+            --m "$M" --out "$RUNNER_TEMP/contents.req"
+          CONTENTS_PATH="$(sed -n '2p' "$RUNNER_TEMP/contents.req")"
+          CONTENTS_QUERY="$(sed -n '3p' "$RUNNER_TEMP/contents.req")"
+          [[ "$(sed -n '1p' "$RUNNER_TEMP/contents.req")" == GET ]] || {
+            echo "discovery: contents request is not GET" >&2; exit 1; }
+          gh api "${CONTENTS_PATH#/}?$CONTENTS_QUERY" > "$RUNNER_TEMP/workflow.json"
+          # Discover U as the UNIQUE exact version tag in the verified
+          # paginated list; an absent/duplicate tag has a precise reason.
+          U="$(python3 -I -S -B .github/fork-release/rehearsal_discovery.py pick-u \
+            --releases "$RUNNER_TEMP/releases.json" --tag "v$VERSION")"
+          gh api "repos/storytold/photocraft/releases/$U" \
+            > "$RUNNER_TEMP/upstream.json"
+          python3 -I -S -B .github/fork-release/rehearsal_discovery.py \
+            --releases "$RUNNER_TEMP/releases.json" --tag "v$VERSION" \
+            --release-by-id "$RUNNER_TEMP/upstream.json" \
+            --main-ref "$RUNNER_TEMP/main-ref.json" \
+            --main-commit "$RUNNER_TEMP/fork-main.json" \
+            --contents "$RUNNER_TEMP/workflow.json" \
+            --out "$RUNNER_TEMP/discovered.json"
+          WSHA="$(python3 -I -S -B -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["workflow-sha"])' "$RUNNER_TEMP/discovered.json")"
+          # Verify each reviewed GET shape with the DISCOVERED U/M/WSHA.
+          python3 -I -S -B .github/fork-release/rehearsal_gets.py \
+            --releases "$RUNNER_TEMP/upstream.json" --tag "v$VERSION" \
+            --release-id "$U" \
+            --tag-ref "$RUNNER_TEMP/tag-ref.json" \
+            --fork-main "$RUNNER_TEMP/fork-main.json" \
+            --fork-main-ref "$RUNNER_TEMP/fork-main.json" \
+            --contents "$RUNNER_TEMP/workflow.json" --m "$M" \
+            --workflow-sha "$WSHA"
+          # Bounded annotated-tag chain: follow ONLY the reviewed fixed
+          # /git/tags/{sha} endpoint, at most 4 hops, exact 40-hex SHA from
+          # the tag ref's object. The SAME ga._deref_tag rule is applied in
+          # rehearsal_source; no arbitrary URL or target_commitish.
+          sha="$(python3 -I -S -B -c 'import json,sys;o=json.load(open(sys.argv[1],encoding="utf-8"))["object"];print(o["sha"] if o["type"]=="tag" else "")' "$RUNNER_TEMP/tag-ref.json")"
+          printf '%s\n' '{}' > "$RUNNER_TEMP/tag-objects.json"
+          hop=0
+          while [[ "$hop" -lt 4 && -n "$sha" ]]; do
+            hop=$((hop + 1))
+            gh api "repos/storytold/photocraft/git/tags/$sha" \
+              > "$RUNNER_TEMP/tag-object-$sha.json"
+            python3 -I -S -B .github/fork-release/rehearsal_tag_chain.py \
+              --tag-object "$RUNNER_TEMP/tag-object-$sha.json" \
+              --objects "$RUNNER_TEMP/tag-objects.json" --sha "$sha"
+            sha="$(python3 -I -S -B -c 'import json,sys;o=json.load(open(sys.argv[1],encoding="utf-8"))["object"];print(o["sha"] if o["type"]=="tag" else "")' "$RUNNER_TEMP/tag-object-$sha.json")"
+          done
+          python3 -I -S -B .github/fork-release/rehearsal_source.py \
+            --run "$RUNNER_TEMP/inventory-run.json" \
+            --identity "$RUNNER_TEMP/identity.json" \
+            --upstream "$RUNNER_TEMP/upstream.json" \
+            --tag-ref "$RUNNER_TEMP/tag-ref.json" \
+            --fork-main "$RUNNER_TEMP/fork-main.json" \
+            --workflow "$RUNNER_TEMP/workflow.json" \
+            --tag-objects "$RUNNER_TEMP/tag-objects.json" \
+            --out "$RUNNER_TEMP/source.json"
+      - name: Generate the 16th carrier from the real, verified originals
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -S -B .github/fork-release/rehearsal_inventory.py \
+            --identity "$RUNNER_TEMP/identity.json" --originals "$RUNNER_TEMP/originals.json" \
+            --source "$RUNNER_TEMP/source.json" \
+            --out "$RUNNER_TEMP/inventory-report"
+      - name: Upload the 16th internal carrier
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-inventory-${{ github.run_id }}-1
+          path: ${{ runner.temp }}/inventory-report/
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 14

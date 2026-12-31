@@ -21,13 +21,15 @@ import zipfile
 import zlib
 
 fr = SourceFileLoader("fork_release", str(Path(__file__).with_name("fork_release.py"))).load_module()
+sim = SourceFileLoader("offline_simulator", str(Path(__file__).with_name("offline_simulator.py"))).load_module()
 
 V = "0.24.7"
 T = "a" * 40
 M = "b" * 40
 F = "c" * 40
 Y = "d" * 40
-WSHA = "e" * 40
+WORKFLOW = sim.workflow_contents(main=False)
+WSHA = WORKFLOW["sha"]
 R = "51000000001"
 B = "1"
 U = "477390301"
@@ -39,6 +41,14 @@ SUMS_SHA = "2" * 64
 PARITY_SHA = "3" * 64
 ZIP_SHA = "9" * 64  # replaced by the real fixture ZIP digest
 LITE_ID = "16470000002"
+
+
+def workflow_refs(ref=REF):
+    pin = "88148a57ef09ef407d73c0f385e04cc7f4c2720a"
+    return [{"path": "storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@"
+                     + pin, "sha": pin},
+            *[{"path": f"{fr.REPOSITORY}/.github/workflows/{name}@{F}", "sha": F, "ref": ref}
+              for name in ("fork-platforms.yml", "lite.yml")]]
 
 
 def zip_bytes(members: dict[str, bytes], *, stored=False, comment=b"") -> bytes:
@@ -61,9 +71,10 @@ def cli_acceptance(version, inner):
     locally built sample, never from a real product ZIP or a real attachment.
     The adapter's `_check_cli_acceptance` remains the production check.
     """
-    checks = [{"name": f"check-{i}", "pass": True} for i in range(32)]
-    cases = [{"label": f"case-{i}", "category": "usage", "exit": 1}
-             for i in range(15)]
+    checks = [{"name": n, "pass": True}
+              for n in sorted(fr.LITE_CLI_CHECK_NAMES)]
+    cases = [{"label": label, "category": category, "exit": exit}
+             for label, category, exit in sorted(fr.LITE_CLI_CASES)]
     return {"schema": 1, "version": version,
             "wasmSha256": hashlib.sha256(inner["ag-psd-photocraft_bg.wasm"]).hexdigest(),
             "packageJsonSha256": hashlib.sha256(inner["package.json"]).hexdigest(),
@@ -171,9 +182,20 @@ def inner_lite(version=V, head=F, tree=Y) -> bytes:
     blobs = {n: (b"\x00asm\x01\x00\x00\x00" + (n + "-bytes").encode())
              if n == "ag-psd-photocraft_bg.wasm" else (n + "-bytes").encode()
              for n in names + cli}
+    source = {"kind": "git", "commit": head, "tree": tree,
+              "recipeId": fr.LITE_RECIPE_ID,
+              "adaptedLockSha256": "3" * 64,
+              "adaptedSourceSha256": "4" * 64}
+    packager = {"version": fr.LITE_TOOL_VERSION,
+                "kitSha256": fr.LITE_KIT_SHA256,
+                "recipeSha256": fr.LITE_RECIPE_SHA256,
+                "adaptedLockSha256": "3" * 64,
+                "adaptedSourceSha256": "4" * 64,
+                "recipeId": fr.LITE_RECIPE_ID}
     blobs["manifest.json"] = json.dumps({
         "product": "photocraft-lite", "schema": 1, "interface": 1, "version": version,
-        "target": "wasm32-unknown-unknown", "source": {"commit": head, "tree": tree},
+        "target": "wasm32-unknown-unknown", "source": source,
+        "packager": packager,
         "limits": {"export": "flat PNG only", "gui": False, "import": "PSD bytes only",
                    "renderer": "CPU"},
         "cli": {"schema": 1, "version": version, "entry": "photocraft-lite.mjs",
@@ -264,8 +286,16 @@ class Base(unittest.TestCase):
                                      subdirs=("licenses",))
         self.verification = {
             "schema": 1, "version": V, "head": F, "tree": Y,
-            "source": {"kind": "git", "commit": F, "tree": Y},
-            "packager": {"version": V, "sha256": "6" * 64},
+            "source": {"kind": "git", "commit": F, "tree": Y,
+                       "recipeId": fr.LITE_RECIPE_ID,
+                       "adaptedLockSha256": "3" * 64,
+                       "adaptedSourceSha256": "4" * 64},
+            "packager": {"version": fr.LITE_TOOL_VERSION,
+                          "kitSha256": fr.LITE_KIT_SHA256,
+                          "recipeSha256": fr.LITE_RECIPE_SHA256,
+                          "adaptedLockSha256": "3" * 64,
+                          "adaptedSourceSha256": "4" * 64,
+                          "recipeId": fr.LITE_RECIPE_ID},
             "zip": {"sha256": real_zip_sha, "bytes": len(zip_blob)},
             "abi": {"interfaceVersion": 1, "engineVersion": 1,
                     "hasLiteMarker": True},
@@ -273,8 +303,10 @@ class Base(unittest.TestCase):
                 self.inner["ag-psd-photocraft_bg.wasm"]).hexdigest(),
                 "bytes": len(self.inner["ag-psd-photocraft_bg.wasm"])},
             "verification": {
-                "summary": {"total": 7, "passed": 7, "failed": 0},
-                "checks": [{"pass": True, "name": f"case-{i}"} for i in range(7)],
+                "summary": {"total": len(fr.LITE_WASM_CHECK_NAMES),
+                            "passed": len(fr.LITE_WASM_CHECK_NAMES), "failed": 0},
+                "checks": [{"pass": True, "name": n} for n in
+                           sorted(fr.LITE_WASM_CHECK_NAMES)],
                 "errors": [],
             },
             "cliAcceptance": cli_acceptance(V, self.inner),
@@ -357,6 +389,7 @@ class Base(unittest.TestCase):
                     "run_attempt": B, "triggering_actor": fr.ACTOR, "actor": fr.ACTOR,
                     "actor_id": fr.ACTOR_ID, "actor_type": fr.ACTOR_TYPE,
                     "status": "completed", "conclusion": "success",
+                    "workflow_contents": WORKFLOW, "referenced_workflows": workflow_refs(),
                     "upstream_release_id": U, "tree_sha": Y, "workflow_sha": WSHA,
                     "ref_type": "tag", "prerelease": False,
                     "trailers": {"Upstream-Release-ID": U, "Upstream-Tag": TAG,
@@ -453,6 +486,14 @@ class TestSourceBinding(Base):
         snap = json.loads(json.dumps(self.snapshot))
         snap[section][key] = value
         return snap
+
+    def test_tag_run_requires_the_reviewed_declaration_and_actual_calls(self):
+        fr.validate_source(self.source, self.snapshot)
+        for key, value in (("workflow_contents", None), ("referenced_workflows", None),
+                           ("referenced_workflows", workflow_refs("refs/heads/main")),
+                           ("referenced_workflows", workflow_refs()[:-1])):
+            with self.subTest(key=key), self.assertRaises(fr.Refuse):
+                fr.validate_source(self.source, self.change("run", key, value))
 
     def test_wrong_repository_event_or_tag_is_refused(self):
         bad = [("event", "pull_request"), ("ref_type", "branch"), ("ref", "refs/heads/main"),
@@ -687,7 +728,9 @@ class TestArchiveGroups(Base):
             v["verification"] = {**v["verification"], **changes}
             return with_lite(**{"verification.json": json.dumps(v).encode()})
         with self.assertRaises(fr.Refuse):
-            with_inner_report(summary={"total": 7, "passed": 6, "failed": 1})
+            with_inner_report(summary={"total": len(fr.LITE_WASM_CHECK_NAMES),
+                                  "passed": len(fr.LITE_WASM_CHECK_NAMES) - 1,
+                                  "failed": 1})
         with self.assertRaises(fr.Refuse):
             with_inner_report(checks=[{"pass": 1}])
         with self.assertRaises(fr.Refuse):
@@ -1337,3 +1380,430 @@ class TestFormalReportStrictness(Base):
             with self.assertRaisesRegex(fr.Refuse, "independently supplied raw copy"):
                 fr.build_inventory(self.trusted, self.snapshot, self.archives,
                                    None, workdir=Path(td))
+
+
+class TestIssue26OperatorIdentity(unittest.TestCase):
+    """Frozen snapshot logic: two labelled, independent operator identities."""
+
+    def _snapshot(self):
+        # Reuse the existing fixture's plain read-only snapshot by class.
+        host = TestSourceBinding(methodName="test_wrong_repository_event_or_tag_is_refused")
+        host.setUp()
+        return host.source, json.loads(json.dumps(host.snapshot))
+
+    def test_triggering_actor_facts_are_exactly_the_reviewed_operator(self):
+        s, snap = self._snapshot()
+        ok = fr.validate_source(s, snap)
+        self.assertEqual(ok["task-mode"], "completed-run-readonly")
+        # The adapter's two labelled retry-source facts are never the bot's.
+        for key, value in (("triggering_actor_id", fr.ACTOR_ID),
+                           ("triggering_actor_type", fr.ACTOR_TYPE)):
+            with self.subTest(key=key):
+                good = {**snap, "run": {**snap["run"], key: value}}
+                fr.validate_source(s, good)
+                for bad in (fr.DRAFT_AUTHOR_ID, fr.DRAFT_AUTHOR_TYPE, "", None,
+                            True, 44139210):
+                    with self.subTest(bad=bad), self.assertRaises(fr.Refuse):
+                        fr.validate_source(
+                            s, {**snap, "run": {**snap["run"], key: bad}})
+
+    def test_same_run_write_requires_labelled_retry_source(self):
+        # A historical sample without the labelled facts stays read-only.
+        s, snap = self._snapshot()
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            legacy = json.loads(json.dumps(snap))
+            legacy["run"].pop(key, None)
+            with self.subTest(key=key):
+                self.assertEqual(fr.validate_source(s, legacy)["task-mode"],
+                                 "completed-run-readonly")
+        # The same-run write contract is a different task context; its adapter
+        # supplies both labels, and missing them is an explicit refusal.
+        self.assertIsNot(fr.SAME_RUN_DRAFT, fr.COMPLETED_RUN_TASK)
+        # Same-run write admission is refused for a snapshot without both
+        # labels (the unlabelled historical shape has no write edge). The
+        # earlier frozen checks may fire first; every path ends in Refuse.
+        good = json.loads(json.dumps(snap))
+        good["run"].update(triggering_actor_id=fr.ACTOR_ID,
+                           triggering_actor_type=fr.ACTOR_TYPE)
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            bad = json.loads(json.dumps(good))
+            bad["run"].pop(key)
+            with self.subTest(key=key), self.assertRaises(fr.Refuse):
+                fr.validate_source(s, bad, fr.SAME_RUN_DRAFT)
+
+
+class TestIssue26R2NewContractIdentity(unittest.TestCase):
+    """Every NEW_TASK_JOB_SET checkpoint needs both labelled retry facts."""
+
+    def _new_contract(self, J="2"):
+        import sys
+        from importlib.machinery import SourceFileLoader
+        # Reuse the already-loaded adapter/simulator: load_module() would
+        # replace ga in sys.modules and cross-contaminate the other suite.
+        ga = sys.modules.get("github_api")
+        sim = sys.modules.get("offline_simulator")
+        if ga is None or sim is None:
+            ga = SourceFileLoader("github_api", str(
+                Path(__file__).with_name("github_api.py"))).load_module()
+            sim = SourceFileLoader("offline_simulator", str(
+                Path(__file__).with_name("offline_simulator.py"))).load_module()
+        f = sim.Fixture()
+        s = f.completed_new_task(J=J)
+        c = ga.Client(f.sender, credential=lambda: sim.READ_TOKEN, log=f.log)
+        snap = ga.build_snapshot(c, s, lite_outputs=f.lite_outputs,
+                                 write_attempts=int(J), provenance=f.provenance,
+                                 task=fr.PUBLISHER_FINAL,
+                                 trusted_record=f.trusted_record)
+        self.assertIs(fr.PUBLISHER_FINAL.job_set, fr.NEW_TASK_JOB_SET)
+        self.assertIs(fr.SAME_RUN_DRAFT.job_set, fr.NEW_TASK_JOB_SET)
+        self.assertIs(fr.INVENTORY_COLLECTION.job_set, fr.NEW_TASK_JOB_SET)
+        self.assertIs(fr.COMPLETED_RUN_TASK.job_set, fr.HISTORICAL_JOB_SET)
+        return s, snap
+
+    def _variants(self, snap):
+        good = json.loads(json.dumps(snap))
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            good["run"][key] = (fr.ACTOR_ID if key.endswith("id")
+                                else fr.ACTOR_TYPE)
+        out = [("complete", good)]
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            missing = json.loads(json.dumps(good))
+            missing["run"].pop(key)
+            out.append(("missing " + key, missing))
+        both = json.loads(json.dumps(good))
+        for key in ("triggering_actor_id", "triggering_actor_type"):
+            both["run"].pop(key)
+        out.append(("missing both", both))
+        for key, bad in (("triggering_actor_id", fr.DRAFT_AUTHOR_ID),
+                         ("triggering_actor_type", fr.DRAFT_AUTHOR_TYPE)):
+            wrong = json.loads(json.dumps(good))
+            wrong["run"][key] = bad
+            out.append(("wrong " + key, wrong))
+        return out
+
+    def test_publisher_final_requires_exact_both_facts_and_history_stays_legacy(self):
+        for J in ("1", "2"):
+            s, snap = self._new_contract(J=J)
+            for name, variant in self._variants(snap):
+                with self.subTest(J=J, variant=name):
+                    if name == "complete":
+                        out = fr.validate_source(s, variant, fr.PUBLISHER_FINAL)
+                        self.assertEqual(out["task-mode"], "completed-run-readonly")
+                        self.assertEqual(out["task-phase"], "publisher-final")
+                    else:
+                        with self.assertRaises(fr.Refuse):
+                            fr.validate_source(s, variant, fr.PUBLISHER_FINAL)
+            # The same new-contract check must also hold at the same-run draft
+            # checkpoint, which uses the identical NEW_TASK_JOB_SET.
+            for name, variant in self._variants(snap):
+                if name != "complete":
+                    with self.subTest(J=J, same_run=name), self.assertRaises(fr.Refuse):
+                        fr.validate_source(s, variant, fr.SAME_RUN_DRAFT)
+            # ONLY the historical read-only sample keeps the old shape.
+            legacy = json.loads(json.dumps(snap))
+            for key in ("triggering_actor_id", "triggering_actor_type"):
+                legacy["run"].pop(key, None)
+            with self.assertRaises(fr.Refuse):
+                fr.validate_source(s, legacy, fr.PUBLISHER_FINAL)
+
+
+class TestIssue26R2HistoricalIsolation(unittest.TestCase):
+    """The unlabelled historical shape stays with COMPLETED_RUN_TASK only."""
+
+    def test_historical_read_only_snapshot_accepts_both_actor_fact_shapes(self):
+        host = TestSourceBinding(
+            methodName="test_wrong_repository_event_or_tag_is_refused")
+        host.setUp()
+        s, snap = host.source, json.loads(json.dumps(host.snapshot))
+        # The frozen historical sample has no triggering_actor_id/type.
+        self.assertEqual(fr.validate_source(s, snap)["task-mode"],
+                         "completed-run-readonly")
+        labelled = json.loads(json.dumps(snap))
+        labelled["run"].update(triggering_actor_id=fr.ACTOR_ID,
+                               triggering_actor_type=fr.ACTOR_TYPE)
+        self.assertEqual(fr.validate_source(s, labelled)["task-mode"],
+                         "completed-run-readonly")
+        # A conflict value is never trusted, even in the read-only sample.
+        for key, bad in (("triggering_actor_id", fr.DRAFT_AUTHOR_ID),
+                         ("triggering_actor_type", fr.DRAFT_AUTHOR_TYPE)):
+            with self.subTest(key=key), self.assertRaises(fr.Refuse):
+                fr.validate_source(s, {**snap, "run": {**snap["run"], key: bad}})
+
+
+class TestRehearsalProducts(Base):
+    """Reuse the local ZIP fixtures as one push batch, with a GET-only transport."""
+
+    def setUp(self):
+        super().setUp()
+        import rehearsal_readback as rr
+        import rehearsal_inventory as ri
+        import re
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.rows = [a for a in self.snapshot["artifacts"] if a["name"] != self.inv_name]
+        self.jobs = [dict(id=i, name=name, status="completed", conclusion="success",
+                          run_id=R, run_attempt=B, head_sha=F)
+                     for i, name in enumerate(sorted(fr.REHEARSAL_JOB_SET.expected), 1)]
+        next(j for j in self.jobs if j["name"] == ri.FINALIZER).update(
+            status="in_progress", conclusion=None)
+        for a in self.archives:
+            if a.name != self.inv_name:
+                (self.root / (a.artifact_id + ".zip")).write_bytes(a.data)
+        for a in self.rows:
+            a["workflow_run"]["head_branch"] = rr.HEAD_BRANCH
+        credits = dict(schema=1, repo=fr.REPOSITORY, head=F, branch=rr.HEAD_BRANCH,
+                       head_date=self.source.published_at, commits=1, unattributed_commits=0,
+                       contributors=[{"login": "sample"}], models=[])
+        self.carrier(ri.CONTRIBUTOR(R), {"contributors.json": json.dumps(credits).encode()})
+        self.provenance.update({"event-name": "push", "source-ref": rr.REHEARSAL_REF,
+                                "caller_github_event_name": "push",
+                                "caller_github_ref": rr.REHEARSAL_REF})
+        lite = self.lite_outputs["zip-name"]
+        digest = self.carrier(self.lite_name, {
+            lite: self.assets[lite], lite + ".sha256": self.assets[lite + ".sha256"],
+            "verification.json": self.assets["verification.json"],
+            "ci-provenance.json": json.dumps(self.provenance).encode()})
+        self.parity["lite-artifact-sha256"] = digest
+        self.carrier(self.par_name, {"parity.json": json.dumps(self.parity).encode() + b"\n"})
+
+        # Only resolve the binding step's own simple needs expressions. A
+        # preceding step's env (including its token) never reaches this one.
+        wf = Path(__file__).parents[1] / "workflows/fork-platforms-rehearsal.yml"
+        job = wf.read_text(encoding="utf-8").split("\n  inventory:\n", 1)[1]
+        step, = (s for s in job.split("\n      - ") if "rehearsal_originals.py" in s)
+        outputs = {"gate.outputs.version": V, "gate.outputs.source_sha": F,
+                   "lite.outputs.artifact-id": LITE_ID, "lite.outputs.artifact-digest": digest,
+                   "lite.outputs.artifact-name": self.lite_name}
+        self.env = dict(GITHUB_RUN_ID=R, GITHUB_REPOSITORY=fr.REPOSITORY,
+                        GITHUB_REPOSITORY_ID=fr.REPOSITORY_ID, TREE_SHA=Y)
+        header = step.split("\n        run:", 1)[0]
+        self.assertNotIn("GH_TOKEN", header)
+        header = header.partition("\n        env:\n")[2]
+        for key, expr in re.findall(r"(?m)^          (\w+): \${{ needs\.([\w.-]+) }}$", header):
+            self.env[key] = outputs[expr]
+
+    def carrier(self, name, members, *, pack=zip_bytes):
+        data = pack(members)
+        digest = hashlib.sha256(data).hexdigest()
+        row = next(a for a in self.rows if a["name"] == name)
+        row.update(digest="sha256:" + digest, size_in_bytes=len(data))
+        (self.root / (row["id"] + ".zip")).write_bytes(data)
+        return digest
+
+    def collect(self, **overrides):
+        import rehearsal_originals as ro
+        env = {**self.env, **overrides}
+        return ro.build(self.rows, self.jobs, {k: v for k, v in env.items() if v is not None},
+                        self.root)
+
+    def read_back(self, identity, originals, *, inventory_zip=zip_bytes,
+                  run_fields=None, observed_workflow=None, main=None):
+        import form_rehearsal as form
+        import github_api as ga
+        import rehearsal_inventory as ri
+        import rehearsal_readback as rr
+        import rehearsal_source as rs
+        import urllib.parse
+
+        def document(name, value):
+            path = self.root / name
+            path.write_text(json.dumps(value), encoding="utf-8")
+            return path
+
+        if main is None:
+            main = sim.workflow_contents(main=True)
+        repo = {"id": fr.REPOSITORY_ID, "full_name": fr.REPOSITORY}
+        run = dict(id=R, workflow_id=rr.WORKFLOW_ID, name=rr.WORKFLOW_NAME,
+                   event="push", path=rr.WORKFLOW_PATH, head_branch=rr.HEAD_BRANCH,
+                   head_sha=F, run_attempt=B, status="in_progress", conclusion=None,
+                   actor=dict(id=fr.ACTOR_ID, login=fr.ACTOR, type=fr.ACTOR_TYPE),
+                   referenced_workflows=workflow_refs(rr.REHEARSAL_REF),
+                   repository=repo, head_repository=repo)
+        tag = dict(ref=REF, object=dict(type="commit", sha=T))
+        anchor = dict(sha=M, tree={"sha": "5" * 40})
+        source = rs.build(identity, self.snapshot["upstream"], tag, anchor, main, run=run)
+        result = ri.compose(identity=document("identity", identity),
+                            originals=document("originals", originals),
+                            source=document("source", source), out=self.root / "inventory")
+        self.rows.append(next(a for a in self.snapshot["artifacts"] if a["name"] == self.inv_name))
+        self.rows[-1]["workflow_run"]["head_branch"] = rr.HEAD_BRANCH
+        self.carrier(self.inv_name, {"plan.json": result["plan_bytes"],
+                                     fr.SHA256SUMS_NAME: result["sums"]}, pack=inventory_zip)
+        for job in self.jobs:
+            job.update(status="completed", conclusion="success")
+        base = ga.REPO + "/actions/runs/" + R
+        responses = {
+            base: dict(run, status="completed", conclusion="success"),
+            base + "/artifacts": dict(artifacts=self.rows, total_count=len(self.rows)),
+            base + "/attempts/1/jobs": dict(jobs=self.jobs, total_count=len(self.jobs)),
+            ga.UPSTREAM + "/releases/" + U: dict(self.snapshot["upstream"], name=V, body="test"),
+            ga.UPSTREAM + "/git/ref/tags/" + TAG: tag,
+            ga.REPO + "/git/commits/" + M: anchor,
+            ga.REPO + "/contents/" + fr.WORKFLOW_PATH: main,
+        }
+
+        if run_fields is not None:
+            responses[base].update(run_fields)
+        if observed_workflow is not None:
+            responses[ga.REPO + "/contents/" + fr.WORKFLOW_PATH] = observed_workflow
+
+        def get(req):
+            self.assertEqual(req.method, "GET")
+            path = urllib.parse.urlsplit(req.url).path
+            if path in responses:
+                body = json.dumps(responses[path]).encode()
+            else:
+                body = (self.root / (path.split("/")[-2] + ".zip")).read_bytes()
+            return ga.Response(200, {}, body, req.url)
+
+        work = self.root / "read"
+        work.mkdir()
+        return form.read_rehearsal(ga.Client(get), build_id=R, build_attempt=B,
+                                   caller=fr.REPOSITORY, ref=rr.REHEARSAL_REF,
+                                   task_label=fr.REHEARSAL_JOB_SET.label, workdir=work)
+
+    @staticmethod
+    def integrated_workflow():
+        import base64
+        raw = (Path(__file__).parents[2] / fr.WORKFLOW_PATH).read_bytes().replace(b"\r\n", b"\n")
+        return dict(path=fr.WORKFLOW_PATH, type="file", size=len(raw), encoding="base64",
+                    sha=hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest(),
+                    content=base64.b64encode(raw).decode("ascii"))
+
+    def test_rehearsal_with_integrated_main_reaches_receipt(self):
+        batch = self.read_back(*self.collect(), main=self.integrated_workflow())
+        self.assertTrue(batch.handles_verified)
+        self.assertFalse(batch.history_complete)
+        self.assertEqual(len(batch.assets), 29)
+
+    def test_legacy_four_job_caller_is_not_a_main_anchor(self):
+        with self.assertRaisesRegex(fr.Refuse, "unreviewed fork release workflow"):
+            self.read_back(*self.collect(), main=sim.workflow_contents(main=False))
+
+    def test_old_inventory_cannot_switch_to_another_reviewed_main_blob(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "workflow"):
+            self.read_back(*self.collect(), observed_workflow=self.integrated_workflow())
+
+    def test_step_outputs_bind_a_large_platform_product_through_the_receipt(self):
+        import github_api as ga
+        group = "release-arch-aarch64"
+        member, = self.groups[group]
+        self.carrier(group, {member: b"x" * (fr.LITE_JSON_BUDGET + 1)})
+        for key, bad in (("VERSION", "1.0.0"), ("SOURCE_SHA", Y), ("LITE_ID", INV_ID),
+                         ("LITE_NAME", self.inv_name), ("LITE_DIGEST", "0" * 64)):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ga.ApiRefuse, "has no " + key):
+                    self.collect(**{key: None})
+                with self.assertRaises(ga.ApiRefuse):
+                    self.collect(**{key: bad})
+        batch = self.read_back(*self.collect())
+        self.assertTrue(batch.handles_verified)
+        self.assertFalse(batch.history_complete)
+        self.assertEqual(len(batch.assets), 29)
+
+    def read_inventory_modes(self, link=None, *, dos_attrs=None):
+        # Only vary central directory metadata. Keep the generated bytes and
+        # both flat filenames unchanged, even for DOS directory markers.
+        def pack(members):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                for name, data in members.items():
+                    info = zipfile.ZipInfo(name)
+                    if dos_attrs is not None:
+                        info.create_system = 0
+                        info.external_attr = dos_attrs.get(name, 0x20)
+                    else:
+                        info.create_system = 3
+                        info.external_attr = (0o120777 if name == link else 0o600) << 16
+                    zf.writestr(info, data)
+            return buf.getvalue()
+
+        return self.read_back(*self.collect(), inventory_zip=pack)
+
+    def test_inventory_accepts_stored_files_without_unix_type_bits(self):
+        self.assertTrue(self.read_inventory_modes().handles_verified)
+
+    def test_completed_read_requires_fresh_call_evidence(self):
+        with self.assertRaisesRegex(fr.Refuse, "workflow evidence"):
+            self.read_back(*self.collect(), run_fields={"referenced_workflows": None})
+
+    def test_completed_read_refuses_a_shared_platform_substitution(self):
+        import rehearsal_readback as rr
+        rows = workflow_refs(rr.REHEARSAL_REF)
+        rows[1] = {"path": fr.SHARED_WORKFLOWS + "release.yml@" + fr.SHARED_PIN,
+                   "sha": fr.SHARED_PIN}
+        with self.assertRaisesRegex(fr.Refuse, "referenced workflows"):
+            self.read_back(*self.collect(), run_fields={"referenced_workflows": rows})
+
+    def test_completed_read_recomputes_the_declared_workflow_blob(self):
+        main = sim.workflow_contents(main=True)
+        with self.assertRaisesRegex(fr.Refuse, "blob bytes"):
+            self.read_back(*self.collect(), observed_workflow=dict(main, content=(
+                "A" + main["content"][1:])))
+
+    def test_inventory_accepts_dos_archive_files(self):
+        self.assertTrue(self.read_inventory_modes(dos_attrs={}).handles_verified)
+
+    def test_inventory_refuses_dos_directory_on_plan(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "special or encrypted ZIP member: plan.json"):
+            self.read_inventory_modes(dos_attrs={"plan.json": 0x30})
+
+    def test_inventory_refuses_dos_directory_on_sums(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "special or encrypted ZIP member: SHA256SUMS"):
+            self.read_inventory_modes(dos_attrs={fr.SHA256SUMS_NAME: 0x30})
+
+    def test_inventory_refuses_link_metadata_on_plan(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "special or encrypted ZIP member: plan.json"):
+            self.read_inventory_modes("plan.json")
+
+    def test_inventory_refuses_link_metadata_on_sums(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "special or encrypted ZIP member: SHA256SUMS"):
+            self.read_inventory_modes(fr.SHA256SUMS_NAME)
+
+    def test_truncated_inventory_is_a_controlled_read_refusal(self):
+        import github_api as ga
+        with self.assertRaisesRegex(ga.ApiRefuse, "invalid Actions archive"):
+            self.read_back(*self.collect(), inventory_zip=lambda m: zip_bytes(m)[:-16])
+
+    def test_platform_exception_is_bounded_and_does_not_apply_to_parity(self):
+        import github_api as ga
+        import rehearsal_inventory as ri
+        expected = self.groups["release-web"]
+        info = zipfile.ZipInfo(expected[0])
+        info.file_size = ga.MAX_UPLOAD_READ
+        ri.check_platform_members([info], expected)
+        info.file_size += 1
+        with self.assertRaisesRegex(fr.Refuse, "exceeds its budget"):
+            ri.check_platform_members([info], expected)
+        self.carrier(self.par_name, {"parity.json": b" " * (fr.LITE_JSON_BUDGET + 1)})
+        with self.assertRaisesRegex(fr.Refuse, "exceeds its budget: parity.json"):
+            self.collect()
+
+    def test_resealed_web_digest_fails_collection_and_readback(self):
+        self.reject_resealed_claim("web-wasm-sha256")
+
+    def test_resealed_lite_digest_fails_collection_and_readback(self):
+        self.reject_resealed_claim("lite-wasm-sha256")
+
+    def reject_resealed_claim(self, field):
+        import base64
+        identity, originals = self.collect()
+        report = {**self.parity, field: "0" * 64}
+        raw = json.dumps(report).encode() + b"\n"
+        self.carrier(self.par_name, {"parity.json": raw})
+        with self.assertRaisesRegex(fr.Refuse, field):
+            self.collect()
+        # Model a previously accepted bad report. Generate its matching
+        # inventory so the read cannot refuse just on a stale plan hash.
+        forged = {**originals, "parity-report": report,
+                  "parity-raw-bytes": base64.b64encode(raw).decode(),
+                  "digests": {**originals["digests"], field: report[field]}}
+        with self.assertRaisesRegex(fr.Refuse, field):
+            self.read_back(identity, forged)

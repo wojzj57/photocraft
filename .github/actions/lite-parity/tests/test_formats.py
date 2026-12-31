@@ -162,12 +162,21 @@ class DescriptorOuterTests(unittest.TestCase):
     def test_sidecar_and_provenance_bind_to_real_zip_digest(self):
         zbytes = b"ZIP"
         sidecar = ("%s  photocraft-lite-0.24.6.zip\n" % sha256(zbytes)).encode()
-        provenance = json.dumps({"zip-sha256": sha256(zbytes), "version": "0.24.6",
-                                 "zip-name": "photocraft-lite-0.24.6.zip",
-                                 "artifact-name": "lite-0.24.6-151f3952f225-48695652290-1",
-                                 "source-sha": "f" * 40, "source-tree": "e" * 40,
-                                 "merge-sha": "d" * 40, "run-id": "48695652290",
-                                 "run-attempt": "1"}).encode()
+        ident = {"version": "0.24.6", "head": "f" * 40, "tree": "e" * 40,
+                 "head-branch": "v0.24.6", "run-id": "48695652290", "run-attempt": "1",
+                 "lite-artifact-name": "lite-0.24.6-ffffffffffff-48695652290-1"}
+        provenance = json.dumps({
+            "zip-sha256": sha256(zbytes), "version": "0.24.6",
+            "zip-name": "photocraft-lite-0.24.6.zip", "artifact-name": ident["lite-artifact-name"],
+            "source-sha": "f" * 40, "source-tree": "e" * 40, "merge-sha": "",
+            "source-ref": "refs/tags/v0.24.6", "event-name": "workflow_dispatch",
+            "run-id": "48695652290", "run-attempt": "1",
+            "caller_github_repository": identity.REPOSITORY,
+            "caller_github_repository_id": identity.REPOSITORY_ID,
+            "caller_github_run_id": "48695652290", "caller_github_run_attempt": "1",
+            "caller_github_sha": "f" * 40, "caller_github_ref": "refs/tags/v0.24.6",
+            "caller_github_event_name": "workflow_dispatch",
+        }).encode()
         verdict = json.dumps({"schema": 1, "version": "0.24.6",
                               "head": "f" * 40, "tree": "e" * 40,
                               "source": {"kind": "git", "commit": "f" * 40,
@@ -178,15 +187,11 @@ class DescriptorOuterTests(unittest.TestCase):
         got = {"photocraft-lite-0.24.6.zip": zbytes,
                "photocraft-lite-0.24.6.zip.sha256": sidecar,
                "ci-provenance.json": provenance, "verification.json": verdict}
-        ok = identity.check_lite_carrier(got, "0.24.6", "f" * 40, "e" * 40,
-                                          "d" * 40, "48695652290", "1",
-                                          "lite-0.24.6-151f3952f225-48695652290-1")
+        ok = identity.check_lite_carrier(got, ident, event_name="workflow_dispatch")
         self.assertEqual(ok["zip-sha256"], sha256(zbytes))
         bad = dict(got, **{"ci-provenance.json": provenance.replace(b'"1"', b'"2"')})
         with self.assertRaises(identity.Refuse):
-            identity.check_lite_carrier(bad, "0.24.6", "f" * 40, "e" * 40,
-                                        "d" * 40, "48695652290", "1",
-                                        "lite-0.24.6-151f3952f225-48695652290-1")
+            identity.check_lite_carrier(bad, ident, event_name="workflow_dispatch")
 
 
 class RehearsalIdentityTests(unittest.TestCase):

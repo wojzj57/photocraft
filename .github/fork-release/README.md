@@ -1,15 +1,82 @@
 # Fork release control logic and HTTP adapter (offline, default OFF)
 
-Fork-specific CI tooling for one all-platform release. It is **not** a Lite
-packaging tool: the Lite product ZIP is read as data only, and the core
-packager must remain independently copyable into the public release without
-this directory. `lite.yml`, `fork-release.yml`, `release.yml`, the Orca
-automation and any other workflow are untouched here. No repository variable,
-credential, ruleset, environment, token, remote setting or real GitHub write is
-created or changed by this directory. **Nothing here is wired into a workflow
-or enabled for production.** The reviewed handoff/environment strategy of
-WIRING-26 §3 is deliberately undecided; only a closed interface and an
-isolated offline test double exist.
+The Fork's read-only rehearsal uses the inventory and source checks here.
+The Lite ZIP is data only. The core packager remains independently copyable.
+Production writing stays disabled. The checks do not grant approval or enable
+a release workflow.
+
+## Read-only tag dispatch
+
+The existing manual tag dispatch adds two report jobs after the platform
+builds and independent Lite verification. Both have only contents and
+Actions read permissions. The confirmation form grants those same reads
+to its preview and confirmation jobs. Its final job retains contents
+read alone. The read identity is scoped to direct Fork Actions GETs.
+
+* **Comparison.** The pinned shared credits job, two local workflow calls,
+  exact tag, run, caller, source trailers and upstream release must agree.
+  At parity, 18 prerequisites must have succeeded and parity alone must
+  be running. The production parity entry checks the two immutable inputs,
+  pinned consumer, ABI probe, seven cases and 20 assertions. The original
+  LF report is passed independently as Base64 in a job output and stored
+  in the 15th Actions artifact.
+* **Collection.** All 19 prerequisite jobs must have succeeded. Inventory
+  alone is running. The 14 local platform jobs expand under the caller ID,
+  for example `platforms / platforms / version`. All 20 actual roles are
+  required, with no skipped roles, Mac runner or draft. Attempt one only.
+  Verify the contributor snapshot and stream the other 14 inputs. Derive
+  six product digests, compare the report bytes, generate global sums from
+  28 verified assets and seal the 29 ordered fingerprints. The two files
+  in artifact 16 are `plan.json` and `SHA256SUMS.txt`. Before leaving this
+  job, verify the actual upload ID and digest against REST and compare
+  both members and all 29 local files with the sealed first pass.
+* **Completed read.** The form separately requires success of all 20 roles
+  and the run. Cross-job outputs are no longer available. Check the original
+  parity bytes against the separate inventory digest, regenerate both
+  files from the products, compare every byte, and bind the receipt.
+  History remains unverified. The read-only tag contexts cannot supply a
+  draft plan, an approval or a retry record.
+
+The previous caller layout stays pinned separately for old fixtures.
+The main anchor is checked against the reviewed shared layout or the new
+integrated layout. Only the new layout at the exact tag commit enters
+these read-only jobs. The cloud job-name expansion, artifact transport and
+effective permissions still need validation on a real run.
+
+## Shared workflow provenance
+
+The plan's existing `source.shared-pin` is the reviewed commit of
+`storytold/craft-common-actions` for the shared reusable workflows.
+The same commit must cover every applicable shared role. Review the
+whole LF definition and its role mapping together when either changes.
+
+| Evidence | Credits | Platforms | Lite |
+|---|---|---|---|
+| Main declaration at M, read during rehearsal | shared refresh-contributors.yml | shared release.yml | local |
+| Branch rehearsal at F | shared refresh-contributors.yml | local fork-platforms.yml at F | local lite.yml at F |
+| Reviewed tag declaration and dispatch at F | shared refresh-contributors.yml | local fork-platforms.yml at F | local lite.yml at F |
+
+The main file describes the release definition at the request anchor. It
+does not establish that the rehearsal ran the shared platform workflow.
+Step-level actions are separate from these three reusable workflows.
+
+The inventory job reads its own run with the existing Actions read access.
+Only the same run and first attempt in progress with a null conclusion can
+supply collection evidence. A completed read obtains the successful run
+again. Both require the exact three `referenced_workflows` entries, including
+the repository, file, full revision, resolved SHA and each local ref.
+Absent or incomplete observations stop collection or readback. A rerun
+cannot substitute for the original rehearsal. The internal source view
+carries the validated call list and workflow file fields for a second
+check before generating the plan. Neither is copied into the plan.
+
+Tag validation reads the tag commit's own release definition and checks
+the current attempt's references separately. Approval also requires the
+actual calls for its independently supplied policy and attempt. Neither
+check grants write access. Older plans with a stale pin remain immutable
+byte evidence with a provenance exception and fail new source admission.
+A change to either approved file digest, callee layout or response shape
+requires review. Never fill a missing call from a declaration.
 
 ## What is in this directory
 
@@ -19,10 +86,175 @@ isolated offline test double exist.
 | `receipt.py` | Externally reviewed first-production `Receipt`: V/R/B, inventory ID/outer SHA, plan SHA, sums SHA, parity SHA and 29 canonical asset fingerprints. |
 | `github_api.py` | Strictly bounded real REST adapter: read endpoints, read view, streaming handles, an explicitly authorized write entry, and the credential/log policy. Its `urllib_sender` is for a future pinned writer only; **no CLI here constructs it**. |
 | `offline_simulator.py` | Independent offline transport whose response SHAPES were read-only checked against `gh api` on run 48695652290 and WIRING-26. It has its own write gate, never opens a socket, and never imports `urllib_sender`. |
-| `rehearse_api.py` | Runnable rehearsal that uses the same production logic and patches `urllib_sender` out for the entire run. Its `FileAttemptStore` is an isolated offline test double, NOT cross-attempt production storage. |
+| `rehearse_api.py` | Runnable rehearsal that uses the same production logic and patches `urllib_sender` out for the entire run. Its `FileAttemptStore` is an isolated offline test double, NOT cross-attempt production storage. Three OFFLINE-ONLY hooks (`fixture`, `approval_gate`, `observer`) let the separately reviewed owner-batch gate drive the SAME real chain; no CLI flag sets them. |
 | `parity_evidence.py` | Std-lib-only inventory-side parity parser: six reviewed top-level digest fields, strict case equality and a bounded single-gzip `app/parts.txt` reader for the real Web module. |
-| `test_fork_release.py` | 41 behaviour tests of the pure logic. |
-| `test_github_api.py` | 40 adapter, receipt, streaming, three-checkpoint, publisher-final, parts.txt, persistence, write-boundary and rehearsal tests. |
+| `test_fork_release.py` | Behaviour tests of the pure logic. |
+| `test_github_api.py` | Adapter, receipt, streaming, three-checkpoint, publisher-final, parts.txt, persistence, write-boundary and rehearsal tests. |
+| `approval.py` | Pure, offline per-round approval judgement: one `necessary-condition-only` verdict from six trust slots, no socket, CLI, sender, credential or file access. |
+| `test_approval.py` | Offline std-lib-only tests of the approval judgement with synthetic data and a socket test double during execution. |
+| `owner_batch.py` | `pc26-owner-batch-v2` approval gate for the #26 owner-approval / first-batch flow. It delegates to the ONE real offline execution chain and adds an independent fixed owner identity, one human approval per attempt, an independent first-verdict anchor, an external cross-instance atomic lease and fail-closed rechecks. Historical v1 in-memory fixtures are retained only as read-only regression objects. |
+| `test_owner_batch.py` | Offline integration tests of the real chain with synthetic data; consumes (never weakens) `approval.py` and the real `expected_asset_names` matrix. |
+
+## Approval module: offline necessary condition only
+
+`approval.py` verifies ONE necessary condition for a later, separately reviewed
+state machine. It checks the fixed early challenge, pending snapshot, publisher
+facts, commitments, independently supplied GET returns, the appended review
+appendix and the stage observation; the writer stage additionally depends on
+the immutable FIRST successful review verdict and a success-output anchor
+independently sealed by the trusted caller from that fixed review job's real
+output. Stable verdict fields are recomputed from this round and compared
+through a canonical projection; seal order and explicit job timing relations
+are verified by event relations, with same-second boundaries allowed. The
+returned verdict is one digest-bound condition: no verdict authorises a write,
+grants a lease, or claims a release may be published. The atomic one-time
+lease, writer DAG dependency, pre-POST recheck, real write token, read-back and
+exclusive consumption all remain `requires` or external proofs.
+
+Replay and consumption boundary: the pure judgement is replayable — verifying
+the same inputs again returns the same digest and never consumes the verdict or
+proves external execution. It does not decide the reviewer, self-review policy
+or batch/attempt strategy, and it does not choose a handoff/environment
+strategy. The approval and mutation adapters remain offline.
+
+Local offline test command (Python 3.11+, isolated mode): the cases are pure
+offline tests with synthetic data; `test_approval.py` imports `approval` first
+and replaces `socket.socket` with a test double in `setUp` for the duration of
+each case. Do not read `-I` as a pre-import network block, and no global patch
+is installed here.
+
+```sh
+python -I -S -B -m unittest discover -s .github/fork-release -p "test_approval.py" -v
+```
+
+## Owner approval and first-batch flow: offline integration (v2/v3)
+
+The #26 decision is that GitHub Actions creates the draft and uploads the
+attachments, the fixed original owner approves by hand, and the owner may both
+initiate and approve. The decision itself authorises no real write; this
+directory develops and verifies the flow **only offline**.
+
+`owner_batch.py` is the approval gate of the ONE real offline execution path.
+`run_attempt` delegates to `rehearse_api.rehearsal(fixture=..., approval_gate=...,
+observer=..., store=..., with_offline_authorization=True)`, which calls
+`fr.draft_plan` / `fr.apply_draft_plan(dry_run=False)` ->
+`ga.WriteTransport` / `ga.WriteAuthorization.check_authorization` ->
+`ga.Client.build/_send/json_call` -> `offline_simulator.Fixture.sender`.  Every
+modifying request asserted by `test_owner_batch.py` is a real `CallLog` row
+from that chain; the historical v1 `SimulatedLedger` and in-memory
+`AttemptLedger` are retained ONLY as read-only regression fixtures and are
+never an execution path. `rehearse_api.py` gained three offline-only hooks;
+its CLI entry and the `urllib_sender` guard are unchanged. The gate's result
+is CONSUMED: `rehearsal` returns early with `approval-gate-refused` unless it
+is an explicit `{"allowed": True, ...}` dict.
+
+The independent caller holds, before any write, an immutable
+`CallerEvidence`: the `fr.FrozenUpstream` first-source record, the
+`rc.Receipt`/29 fingerprints and plan SHA, the real `fr.draft_plan` intent,
+the FIRST successful `approval.ApprovalVerdict` plus its
+`IndependentAnchor`, the pc26-v5 short note, and the caller-sealed complete
+ordered 29-row payload (name/size/sha256, global sums last) computed by
+`seal_ordered_batch` from the real `fr.build_inventory` bytes.
+`verify_owner_decision` calls the reviewed `ap.verify_approval` with the
+caller's real trust slots; `recheck` compares the REAL `expected` bytes and
+every real upload intent against those sealed rows, plus the receipt, plan,
+frozen upstream, anchor, writer verdict and note, before the first POST. The
+approval preview, its note, the `BatchApproval` digest and the exclusive lease
+all bind the same batch digest; no post-approval resealing and no synthetic
+constant byte map. The writer CANNOT rebuild a trusted anchor or batch from
+inputs still awaiting verification. The owner policy is version-isolated as
+`pc26-owner-batch-v2` (`pc26-v5`'s `scope`, `SCHEMA` and four `REQUIRES` are
+untouched); the old `pc26-owner-batch-v1` objects remain historical fixtures.
+
+`ApprovalPreview.display()` is what the human sees and binds before approving:
+repository, version, source (F/Y), run/attempt, inventory, the exact create
+request and its digest, the complete ordered 29 names from
+`fr.expected_asset_names` with each size/sha256, and the H(policy)/H(create)/
+H(source)/H(manifest)/H(batch)/H(preview) summaries. Lite ZIP and its sidecar
+are included; `SHA256SUMS.txt` is last. No draft number is known or invented
+before the create. `record_human_approval` separates the observed *initiator*
+from the *actual approver*: only the frozen official owner identity is accepted
+— there is no general self-review switch that would let another account in,
+even though the owner may initiate and approve the same attempt. The preview
+`create_request` is not a policy display copy: it is the caller-sealed FULL
+create POST payload (title, body, tag, target commit, `draft`, `prerelease`)
+built before approval with the product's own `ga._body` and unique
+`fr.marker(s)` flag from the real `fr.draft_plan`. `recheck` canonically
+compares it with the real create intent and the independent approval original,
+and refuses before the first POST on any conflict. `OwnerPolicy.create_body`
+remains only a static policy field; `WriteTransport._create` still builds and
+reads back the payload itself.
+
+`seal_independent_anchor` accepts ONLY a real `approval.ApprovalVerdict` from
+the first successful review judgement. `check_rerun_order` requires a new
+attempt's approval to be strictly later than every earlier approval AND every
+earlier attempt's EXTERNAL lease to be settled (except an unresolved create
+intent, which is blocked at the gate instead). `fr.apply_draft_plan` itself
+re-reads the state and re-runs `draft_plan` before EVERY POST; a read error
+stops all writes.
+
+One-time consumption uses an `ExternalAttemptStore` implementing the reviewed
+`ga.AttemptStore` contract with exclusive file creation (`O_CREAT | O_EXCL`)
+in a dedicated temporary directory. It is SHARED by independent executor
+instances and also gates `ga.WriteTransport._create` through the same record;
+a new object with an empty in-memory dict cannot reset it. The immutable
+production batch `B` (`ga._attempt_record`, fixed at 1) is distinct from the
+current authorization attempt `J`: `bind_authorization_attempt` binds J, and
+`confirm` checks the claim's R/attempt against J, never against B. `confirm`
+also records the shared create intent before the POST; after a lost create
+response NO new approval (even in a reopened executor with an empty release
+list) may resend create — only a proven, confirmed draft may continue with
+uploads. A read error that stopped the chain before the gate, with zero
+modifying requests, settles the attempt so a later newly-approved J may run.
+The in-repo `test_owner_batch.py` is the reproducible suite: it covers two
+instances, reopening the same ledger, simultaneous competition (one winner),
+legitimate settled J2, and a lost 201 where a new approval must NOT resend
+create (`test_unknown_create_result_never_recreates`,
+`test_unresolved_create_intent_blocks_a_new_approval`). An already confirmed
+draft may only receive missing uploads, but the "server created the draft then
+lost the 201" case is a SAFE STOP in the real chain (the draft identity cannot
+be proven to the gate), NOT an automatic recovery; the only "fill the
+confirmed draft" reconstruction of that shape is an out-of-repo synthetic
+probe, which readers are not required to have. The in-memory
+`SimulatedLedger`/`AttemptLedger` are historical v1 test fixtures only; the
+real ledger here is the local `ExternalAttemptStore` temporary directory, and
+the payloads come from the simulated REST fixture
+`offline_simulator.Fixture`. Local exclusive creation is proven; **cloud
+durable/cross-host exclusion is not**.
+
+`run_attempt` never writes without that attempt's own approval. The first
+attempt sends ONE create request; `ga.WriteTransport._create` reads back by
+the **actual** 201 ID and verifies author/tag/repository/F/marker, then the
+SAME approval uploads the whole ordered 29-asset batch — no pre-made ID and no
+second approval. `publish` stays 0. Replaying the same attempt adds zero
+modifications; a second NEW approval also legitimately completes with zero
+new writes when the same confirmed draft is already complete (the result
+reason text still names the approved 1+29 intent). After a partial failure a NEW attempt needs a NEW approval and
+fills only the missing items of the SAME confirmed draft; it never recreates,
+overwrites or publishes. Old approvals, a missing/replaced/self-computed
+anchor, a changed manifest/target/source or wrong batch, a wrong short note,
+the wrong person and no approval all stop with zero modifying requests.
+
+**Not verified / not claimed:** real GitHub/Actions manual approvals and
+protected-environment comment round-trips, hidden settings, the writer DAG
+and real success-output anchor, `WriteAuthorization`/`WriteTransport` against
+a real sender, a real 201/read-back, artifact durability, cloud field
+availability, token scope, cross-host durable exclusion, cross-request
+transactionality, and publication. No workflow, CI, YAML, permission,
+environment, ruleset, tag, draft, upload, signature, PR, merge, push or
+release was created or changed; nothing is wired into a workflow or enabled
+for production. Local synthetic bytes, a simulated REST fixture, replayable
+pure functions and a temporary-directory ledger are offline evidence only.
+
+```sh
+python -I -S -B -m unittest discover -s .github/fork-release -p "test_owner_batch.py" -v
+python -I -S -B -m unittest discover -s .github/fork-release -p 'test_*.py' -v
+python -I -S -B .github/fork-release/rehearse_api.py
+python -I -S -B .github/fork-release/rehearse_api.py --offline-write-rehearsal
+python -I -S -B -m py_compile .github/fork-release/*.py
+```
+
+## Read and write endpoint shapes
 
 `READ_ENDPOINTS` has 18 GET entries and `WRITE_ENDPOINTS` exactly two POST
 entries: `POST /repos/{repo}/releases` (create draft) and
@@ -149,7 +381,7 @@ task=..., trusted_record=...)` is the one GET-only identity assembly point.
 count; attempts `1..J` of the jobs endpoint are enumerated. `B=1` is fixed for
 production. `HISTORICAL_JOB_SET` is the 20-name, read-only sample of completed
 run 48695652290; `NEW_TASK_JOB_SET` is the strict 21-name contract for a
-future, separately reviewed workflow (`fork-release.yml` is NOT wired yet).
+future, separately reviewed write workflow. The read-only tag dispatch above uses its own job set.
 The historical `lite` name is replaced by the exact expanded
 `lite / Build Lite ZIP (read-only)` and
 `lite / Verify downloaded artifact (independent)`; no broad `lite` prefix,
@@ -300,7 +532,10 @@ python3 .github/fork-release/rehearse_api.py --fail <label>
 sha256sum .github/fork-release/*.py
 ```
 
-81 behaviour tests (41 pure logic + 40 adapter/rehearsal) cover the reviewed
+Run the discovery above to see the current test set rather than relying on a
+fixed count: one pre-existing skip remains when the old real product ZIP is
+absent from this machine, and the two original rehearsals and all old
+regressions are kept unchanged. The descriptions below cover the reviewed
 matrix, real-archive grouping, source and Lite-output binding, sidecar/inner
 verification/provenance/ABI/packager/finalWasm, fixed consumer commit, parity
 negatives, `B=1`/`J=2` retries, exact job names, three-checkpoint contracts
@@ -329,19 +564,10 @@ workflow was triggered and no real Release state was read or written.
 
 ## Deliberately NOT here (remaining integration, separate review)
 
-* No edits to `fork-release.yml`: wiring `validate`→`lite`/`parity`→
-  `inventory`→`draft`, the per-job `permissions` matrix, replacing the
-  destructive `draft-release` action and the exact-tag source gates belong to
-  the next, separately reviewed CI commit at a fixed reference. The read and
-  write adapters are ready to call but **not wired in**. Final expanded job
-  names must be independently reconciled against the final YAML.
-* No trusted configuration, credential, protected environment/approval,
-  ruleset or repository setting change; no change to `release.yml`,
-  `notify-services.yml`, the Orca automation or the original publisher's
-  prompt. `urllib_sender` is never constructed, so real REST paging, signed
-  artifact URLs, an `actions:read` scoped token and release-event side
-  effects have only been checked read-only with `gh api` and against the
-  simulator's real response shapes, not exercised by this adapter.
+* No draft job, release asset upload, signing, repository mutation,
+  trusted write configuration, protected environment or approval change.
+  The only new outputs are internal Actions reports. Offline transfer
+  tests cannot verify actual service responses or permissions.
 * WIRING-26 §3's protected environment and trusted publisher handoff have no
   decided real strategy here: only a closed `AttemptStore` interface and an
   isolated offline test double exist. No new service, policy, token, GitHub
@@ -358,6 +584,7 @@ workflow was triggered and no real Release state was read or written.
   status/conclusion and wrong job IDs are refused. No authorization was
   relaxed. GET-probe wiring belongs to another change; the production paging
   limit is unchanged.
+* The independent synthetic storage probe is only a no-publish observation, not a production write basis. In the first ordinary push's real run (52299154565) both same-name claim artifacts succeeded, so the exactly-one-winner check correctly failed: Actions artifacts did NOT demonstrate exclusive creation. The winner threshold is unchanged, no winner is chosen by hand, and the probe's trigger path is untouched. Neither that mechanism nor its `not-sent` record authorizes a create request; cross-machine/cross-attempt persistence, deletion and expiry windows remain unproven.
 * The Fork does not build, sign or release macOS packages, so no real
   no-publish macOS run or 180-minute budget check is part of this scope.
   A real `workflow_call` cross-job output check, and a real clean-snapshot

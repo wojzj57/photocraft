@@ -1,4 +1,6 @@
 # Read-only PhotoCraft Lite CI adapter. It builds a development Actions artifact
+# (the reviewed Fork rehearsal caller has one narrow, fully-bound push path;
+# ordinary push remains main-only).
 # and verifies the downloaded artifact; it never creates a tag, Release, draft or
 # package, and has no publishing credentials. The packaging tool is the portable
 # packaging/lite/ CLI (its own [workspace], independent of this Fork). Fork
@@ -21,6 +23,11 @@ on:
       # Callers pin the source they have already validated (e.g. the dispatch's github.sha).
       expected_source_sha:
         description: Full commit SHA the caller expects this run to build and verify
+        type: string
+        required: false
+        default: ''
+      rehearsal-selected:
+        description: Explicit positive selection output of the reviewed Fork rehearsal gate
         type: string
         required: false
         default: ''
@@ -128,6 +135,12 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REF: ${{ github.head_ref }}
           EXPECTED_REPOSITORY_ID: '1416703228'
+          REHEARSAL_SELECTED: ${{ inputs.rehearsal-selected }}
+          CALLER_WORKFLOW: ${{ github.workflow }}
+          CALLER_WORKFLOW_REF: ${{ github.workflow_ref }}
+          CALLER_ACTOR: ${{ github.actor }}
+          CALLER_ACTOR_ID: ${{ github.actor_id }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           set -euo pipefail
           # In a reusable workflow github.event_name and github.event are the caller's.
@@ -140,9 +153,37 @@ jobs:
             echo "This workflow is only for wojzj57/photocraft" >&2
             exit 1
           fi
+          # Ordinary push remains main-only. The ONLY exception is the reviewed
+          # Fork rehearsal caller: the trusted caller workflow/ref, exact
+          # repository/identity, explicit first-line human selection, the
+          # narrow branch and an exact expected source SHA must ALL hold.
+          # No self-reported boolean alone opens this path.
+          rehearsal=0
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != refs/heads/main ]]; then
-            echo "push is only allowed on refs/heads/main" >&2
-            exit 1
+            if [[ "$REHEARSAL_SELECTED" == yes \
+                  && "$CALLER_WORKFLOW" == 'Fork platforms rehearsal (explicit, no release)' \
+                  && "$CALLER_WORKFLOW_REF" == wojzj57/photocraft/.github/workflows/fork-platforms-rehearsal.yml@"$GITHUB_REF" \
+                  && "$GITHUB_REPOSITORY" == wojzj57/photocraft \
+                  && "$GITHUB_REPOSITORY_ID" == "$EXPECTED_REPOSITORY_ID" \
+                  && "$CALLER_ACTOR" == wojzj57 && "$CALLER_ACTOR_ID" == 44139210 \
+                  && "$GITHUB_REF" == refs/heads/wojzj57/photocraft-lite-distribution ]]; then
+              first_line="${HEAD_COMMIT_MESSAGE%%$'\n'*}"
+              if [[ "$first_line" == *"[lite-platform-rehearsal]"* \
+                    && "$EXPECTED_SOURCE_SHA" == "$GITHUB_SHA" \
+                    && "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+                rehearsal=1
+              fi
+            fi
+            if [[ "$rehearsal" != 1 ]]; then
+              echo "push is only allowed on refs/heads/main" >&2
+              exit 1
+            fi
+          else
+            # On main (or any non-push event) the rehearsal exception is closed.
+            if [[ -n "$REHEARSAL_SELECTED" ]]; then
+              echo "rehearsal selection is only valid for the reviewed caller path" >&2
+              exit 1
+            fi
           fi
           # The declared Fork identity lives only in this adapter; the portable
           # packaging tool never sees a repository name, tag or Release decision.

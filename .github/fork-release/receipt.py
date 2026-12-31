@@ -97,3 +97,69 @@ def receipt_from_inventory(s, inv: dict) -> Receipt:
     return Receipt(s.version, s.run_id, s.run_attempt, s.inventory_id,
                    s.inventory_outer_sha256, s.plan_sha256, s.sums_sha256,
                    s.parity_sha256, fps)
+
+
+def first_pass_evidence(inv: dict) -> dict:
+    """Pure, deterministic evidence from a real first-pass inventory result.
+
+    No inventory ID or outer SHA is invented here: those belong to the
+    OFFLINE simulated 16th carrier only, recorded after its exclusive upload.
+    This produces only the plan/sums bytes and their real SHA256 values, a
+    29-row fingerprint set and the real parity raw-byte SHA, ready for an
+    independent publisher to seal. It is NOT a write authorization.
+    """
+    if not isinstance(inv, dict):
+        raise fr.Refuse("first-pass evidence needs a real inventory result")
+    plan_bytes, sums = inv.get("plan_bytes"), inv.get("sums")
+    if not isinstance(plan_bytes, bytes) or not isinstance(sums, bytes):
+        raise fr.Refuse("first-pass result lacks real plan/sums bytes")
+    plan = fr._json(plan_bytes.decode("utf-8"))
+    rows = plan.get("assets")
+    fps = canonical_fingerprints(inv["assets"])
+    if not isinstance(rows, list) or len(rows) != 29 \
+            or tuple(sorted(rows, key=lambda r: r["name"])) != fps:
+        raise fr.Refuse("first-pass plan does not reproduce the 29 fingerprints")
+    if sums != fr.sums_from_fingerprints(
+            {n: hashlib.sha256(b).hexdigest()
+             for n, b in inv["assets"].items() if n != fr.SHA256SUMS_NAME}):
+        raise fr.Refuse("first-pass sums are not the reviewed 28-line matrix")
+    return {"plan-bytes": plan_bytes, "sums-bytes": sums,
+            "plan-sha256": _sha(plan_bytes), "sums-sha256": _sha(sums),
+            "fingerprints": fps,
+            "parity-sha256": inv["parity-sha256"]}
+
+
+def seal_first_pass_carrier(evidence: dict, *, inventory_id: str,
+                            inventory_outer_sha256: str) -> dict:
+    """OFFLINE SIMULATION ONLY: record the 16th carrier's real immutable ID.
+
+    `inventory_outer_sha256` must be the digest of a ZIP holding exactly the
+    first-pass plan.json and SHA256SUMS.txt bytes. This is a local test-double
+    record for independent sealing; it grants no write authority, approval or
+    external trust. A real production carrier needs its own reviewed path.
+    """
+    fr._check_decimal(inventory_id)
+    fr._check_sha256(inventory_outer_sha256)
+    if not isinstance(evidence, dict) or "plan-bytes" not in evidence \
+            or "sums-bytes" not in evidence:
+        raise fr.Refuse("cannot seal a carrier without first-pass evidence")
+    import io, zipfile
+    if _sha(evidence["plan-bytes"]) != evidence["plan-sha256"] \
+            or _sha(evidence["sums-bytes"]) != evidence["sums-sha256"]:
+        raise fr.Refuse("first-pass evidence is not internally consistent")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in (("plan.json", evidence["plan-bytes"]),
+                           ("SHA256SUMS.txt", evidence["sums-bytes"])):
+            zi = zipfile.ZipInfo(name, date_time=(2026, 12, 20, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o100644 << 16
+            zf.writestr(zi, data)
+    blob = buf.getvalue()
+    if _sha(blob) != inventory_outer_sha256:
+        raise fr.Refuse("16th carrier bytes differ from the recorded outer SHA")
+    return {"inventory-id": inventory_id,
+            "inventory-outer-sha256": inventory_outer_sha256,
+            "carrier-bytes": blob, "members": {"plan.json": evidence["plan-bytes"],
+                                               "SHA256SUMS.txt": evidence["sums-bytes"]},
+            "evidence": evidence}

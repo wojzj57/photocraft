@@ -110,15 +110,17 @@ def provenance(zip_bytes, ident):
             "caller_github_repository": "wojzj57/photocraft",
             "caller_github_repository_id": "1416703228",
             "caller_github_run_id": R, "caller_github_run_attempt": B,
-            "caller_github_event_name": "pull_request"}
+            "caller_github_event_name": "pull_request", "event-name": "pull_request",
+            "source-ref": rehearsal.HEAD_BRANCH, "caller_github_ref": "refs/pull/26/merge",
+            "caller_github_sha": P}
 
 
-def lite_outer(zip_bytes, ident):
+def lite_outer(zip_bytes, ident, prov=None):
     digest = sha(zip_bytes)
     return descriptor_outer({
         f"photocraft-lite-{V}.zip": zip_bytes,
         f"photocraft-lite-{V}.zip.sha256": f"{digest}  photocraft-lite-{V}.zip\n".encode(),
-        "ci-provenance.json": json.dumps(provenance(zip_bytes, ident)).encode(),
+        "ci-provenance.json": json.dumps(provenance(zip_bytes, ident) if prov is None else prov).encode(),
         "verification.json": json.dumps(verdict(zip_bytes, ident)).encode(),
     })
 
@@ -197,6 +199,78 @@ class RehearsalE2ETests(unittest.TestCase):
             if not allow_stale:
                 self.assertFalse((self.out / "rehearsal.json").exists())
         return r
+
+    def test_provenance_is_bound_to_the_actual_entry_even_after_repacking(self):
+        import argparse
+        import entrypoint
+        import identity
+        import rehearsal_caller
+        import rehearsal_identity as resolver
+
+        def compose(event, change=None):
+            branch = {"pull_request": rehearsal.HEAD_BRANCH, "push": "wojzj57/photocraft-lite-distribution",
+                      "workflow_dispatch": "v" + V}[event]
+            ref = {"pull_request": "refs/pull/26/merge", "push": "refs/heads/" + branch,
+                   "workflow_dispatch": "refs/tags/" + branch}[event]
+            pr = event == "pull_request"
+            prov = provenance(self.lite_zip, self.ident)
+            prov.update({"source-ref": branch if pr else ref, "caller_github_ref": ref,
+                         "event-name": event, "caller_github_event_name": event,
+                         "merge-sha": P if pr else "", "caller_github_sha": P if pr else H})
+            if change:
+                key, value = change
+                if value is missing:
+                    del prov[key]
+                else:
+                    prov[key] = value
+            # Recompute the outer digest and REST size so only the inner claim is wrong.
+            lo = lite_outer(self.lite_zip, self.ident, prov)
+            self.l.write_bytes(lo)
+            web = metadata(WID, self.ident["web-artifact-name"] if pr else "release-web",
+                           sha(self.web_outer), len(self.web_outer), branch)
+            lite = metadata(LID, self.ident["lite-artifact-name"], sha(lo), len(lo), branch)
+            self.wm.write_text(json.dumps(web))
+            self.lm.write_text(json.dumps(lite))
+            ident = rehearsal_identity(sha(self.web_outer), sha(lo))
+            if event == "push":
+                ident, _, _ = resolver.resolve([web, lite], {
+                    "VERSION": V, "SOURCE_SHA": H, "TREE_SHA": Y, "GITHUB_RUN_ID": R,
+                    "LITE_ID": LID, "LITE_NAME": lite["name"], "LITE_DIGEST": sha(lo)})
+            elif not pr:
+                ident = {k: ident[k] for k in identity.REQUIRED_KEYS}
+                ident["head-branch"] = branch
+            self.ip.write_text(json.dumps(ident))
+            args = argparse.Namespace(identity=self.ip, web_outer=self.w, lite_outer=self.l,
+                                      web_metadata=self.wm, lite_metadata=self.lm, scratch=self.scratch,
+                                      consumer=self.d, consumer_lock=self.d / "none", fixtures=self.d,
+                                      report_out=self.out, out=self.out / "parity.json")
+            if event == "push":
+                rehearsal_caller.compose(args)
+            else:
+                entrypoint.compose(args, entrypoint.PR_REHEARSAL if pr else entrypoint.PRODUCTION)
+
+        missing = object()
+        for event in ("push", "pull_request", "workflow_dispatch"):
+            # A valid carrier reaches the next independent input. No Node or fake report.
+            with self.subTest(event=event):
+                with self.assertRaises(FileNotFoundError) as error:
+                    compose(event)
+                self.assertEqual(Path(error.exception.filename), self.d / "package.json")
+            wrong_event = "workflow_dispatch" if event == "push" else "push"
+            for key, value in (
+                ("merge-sha", missing), ("merge-sha", None), ("merge-sha", False),
+                ("merge-sha", H), ("merge-sha", "" if event == "pull_request" else P),
+                ("merge-sha", "d" * 40), ("source-ref", "other"), ("source-sha", P),
+                ("source-tree", H), ("caller_github_sha", H if event == "pull_request" else P),
+                ("caller_github_ref", "refs/heads/other"), ("event-name", wrong_event),
+                ("caller_github_event_name", wrong_event), ("caller_github_event_name", "workflow_call"),
+                ("run-id", "123"), ("caller_github_run_id", "123"), ("caller_github_repository", None),
+                ("caller_github_run_attempt", 1), ("zip-sha256", "0" * 64),
+            ):
+                with self.subTest(event=event, key=key, value=value), self.assertRaisesRegex(
+                        identity.Refuse, "Lite provenance disagrees on " + key):
+                    compose(event, (key, value))
+        self.assertEqual(list(self.out.iterdir()), [])
 
     def test_wrong_web_zip_is_nonzero_with_no_success_report(self):
         self.web_zip = infozip_web(parts=("ab",))
